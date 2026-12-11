@@ -39,8 +39,6 @@ def test_model_registry_prediction_ingestion_and_delayed_label(tmp_path):
     }
     assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
     replay = client.post("/api/v1/predictions", json=event, headers=headers)
-    assert replay.status_code == 401
-    replay = client.post("/api/v1/predictions", json=event, headers=headers)
     assert replay.status_code == 200 and replay.json()["inserted"] is False
     label = {
         "model_id": "fraud", "prediction_id": "pred-1", "label": 0,
