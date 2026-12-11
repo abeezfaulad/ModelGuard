@@ -84,10 +84,10 @@ class SQLiteEventStore:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             row = self._connection.execute(
-                "SELECT display_name, created_at, metadata_json FROM models WHERE model_id = ?",
+                "SELECT display_name, metadata_json FROM models WHERE model_id = ?",
                 (model_id,),
             ).fetchone()
-            values = (display_name, created_at, metadata_json)
+            values = (display_name, metadata_json)
             if row is not None:
                 if tuple(row) == values:
                     return False
@@ -115,10 +115,10 @@ class SQLiteEventStore:
             ).fetchone() is None:
                 raise LookupError("model is not registered")
             row = self._connection.execute(
-                "SELECT created_at, metadata_json FROM model_versions "
+                "SELECT metadata_json FROM model_versions "
                 "WHERE model_id = ? AND version = ?", (model_id, version),
             ).fetchone()
-            values = (created_at, metadata_json)
+            values = (metadata_json,)
             if row is not None:
                 if tuple(row) == values:
                     return False
