@@ -36,7 +36,7 @@ def classification_metrics(
     positive_label: Hashable = 1,
 ) -> ClassificationMetrics:
     """Binary classification metrics with zero-division-safe semantics."""
-    if not y_true or not y_pred or len(y_true) != len(y_pred):
+    if len(y_true) == 0 or len(y_pred) == 0 or len(y_true) != len(y_pred):
         raise ValueError("y_true and y_pred must be non-empty and equal length")
     tp = sum(t == positive_label and p == positive_label for t, p in zip(y_true, y_pred))
     fp = sum(t != positive_label and p == positive_label for t, p in zip(y_true, y_pred))
