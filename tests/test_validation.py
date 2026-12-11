@@ -11,3 +11,15 @@ def test_candidate_rejected_for_regression():
 def test_insufficient_data_is_inconclusive():
  r=validate_candidate({"f1":.9},{"f1":.95},{"f1":MetricConstraint()},candidate_sample_size=5,minimum_sample_size=30)
  assert r.status=="inconclusive"
+
+
+def test_non_finite_or_contradictory_policy_is_rejected():
+    import pytest
+    with pytest.raises(ValueError):
+        validate_candidate({"f1": 0.9}, {"f1": 0.95},
+                           {"f1": MetricConstraint(minimum=0.9, maximum=0.8)},
+                           candidate_sample_size=100, minimum_sample_size=10)
+    with pytest.raises(ValueError):
+        validate_candidate({"f1": 0.9}, {"f1": 0.95},
+                           {"f1": MetricConstraint(max_regression=float("nan"))},
+                           candidate_sample_size=100, minimum_sample_size=10)
