@@ -8,6 +8,14 @@ def make_store():
 
 
 def record(store):
+    store.register_model(
+        model_id="fraud", display_name="Fraud detector",
+        created_at="2026-12-11T00:00:00Z",
+    )
+    store.register_model_version(
+        model_id="fraud", version="1.0",
+        created_at="2026-12-11T00:00:00Z",
+    )
     return store.record_prediction(
         event_id="evt-1", model_id="fraud", model_version="1.0",
         prediction_id="pred-1", occurred_at="2026-12-11T10:00:00Z",
