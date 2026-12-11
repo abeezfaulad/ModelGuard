@@ -32,6 +32,5 @@ def test_constant_reference_detects_values_outside_reference_support():
 
 
 def test_js_divergence_rejects_non_finite_probabilities():
-    import pytest
     with pytest.raises(ValueError):
         jensen_shannon_divergence([float("nan"), 0.0], [0.5, 0.5])
