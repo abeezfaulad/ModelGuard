@@ -1,4 +1,6 @@
-from modelguard.decision import Signal,evaluate_signals
+import pytest
+
+from modelguard.decision import Signal, evaluate_signals
 
 def test_drift_warning_does_not_trigger_retraining():
  assert evaluate_signals([Signal("input_drift","warning","PSI=.3")],retraining_enabled=True).action=="open_investigation"
@@ -14,7 +16,6 @@ def test_unknown_signal_preserves_uncertainty():
 
 
 def test_empty_or_invalid_evidence_never_defaults_to_healthy():
-    import pytest
     assert evaluate_signals([]).action == "insufficient_evidence"
     with pytest.raises(ValueError):
         evaluate_signals([Signal("drift", "greenish", "unrecognized status")])
