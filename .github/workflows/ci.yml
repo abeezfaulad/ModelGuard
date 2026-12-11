@@ -24,8 +24,12 @@ jobs:
           git init --object-format=sha256
           git remote add origin https://github.com/${GITHUB_REPOSITORY}.git
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin refs/heads/main
-          git checkout -B main FETCH_HEAD
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "refs/pull/${{ github.event.pull_request.number }}/merge"
+          else
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$GITHUB_SHA"
+          fi
+          git checkout --detach FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
