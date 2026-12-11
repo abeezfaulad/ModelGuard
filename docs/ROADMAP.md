@@ -1,0 +1,55 @@
+# ModelGuard development roadmap
+
+This is a target plan, not a claim that every capability exists.
+
+## Stage 0 — Repository foundation
+- [x] Initialize package metadata and source layout.
+- [x] Add initial dependency-free drift-statistics slice.
+- [x] Add deterministic statistical tests and CI workflow.
+- [ ] Recover and reconcile the historical local prototype.
+- [ ] Record architecture decisions and threat model.
+
+## Stage 1 — Monitoring
+- [ ] Versioned reference profiles and feature schemas.
+- [ ] Numerical, categorical, probability, text, and time-series monitors.
+- [ ] KS tests, assumptions, sample-size and multiple-testing policies.
+- [ ] Historical windows and uncertainty reporting.
+- [ ] Delayed-label association and correction semantics.
+- [ ] Classification/regression metrics and calibration.
+- [ ] Durable event store and idempotent ingestion.
+
+## Stage 2 — Integration
+- [ ] Python SDK with prediction IDs, batch/async logging, and offline buffering.
+- [ ] REST ingestion contract and OpenAPI schema.
+- [ ] Redaction, exclusion, retention, and model adapters.
+
+## Stage 3 — Investigation
+- [ ] Cross-signal correlation and evidence provenance.
+- [ ] Separate measured facts from hypotheses.
+- [ ] Configurable policies with unknown/inconclusive states.
+- [ ] Alerts and audit records.
+
+## Stage 4 — Lifecycle safety
+- [ ] Isolated reproducible retraining.
+- [ ] Candidate-vs-incumbent evaluation with uncertainty.
+- [ ] Hard validation gates and manual approvals.
+- [ ] Artifact provenance and integrity checks.
+- [ ] Transactional promotion, staged rollout, and exact rollback.
+
+## Stage 5 — Product surface
+- [ ] Local API and dashboard.
+- [ ] Registry, monitoring, investigation, and audit views.
+- [ ] Self-hosted Compose deployment.
+- [ ] Authentication, RBAC, workspace isolation, and secrets.
+
+## Stage 6 — Release qualification
+- [ ] End-to-end reliability experiment.
+- [ ] Failure injection, concurrency, and resource-limit tests.
+- [ ] Security and dependency review.
+- [ ] Installation, upgrade, backup, and restore verification.
+- [ ] Independent release-readiness report.
+
+## Stage 7 — Advanced
+- [ ] Text/embedding and multimodal monitoring.
+- [ ] Time-series, fairness, and explainability integrations.
+- [ ] Cloud mode only after self-hosted isolation and scale evidence.
