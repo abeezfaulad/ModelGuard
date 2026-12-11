@@ -17,9 +17,15 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
+      - name: Checkout SHA-256 object-format repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin https://github.com/${GITHUB_REPOSITORY}.git
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin refs/heads/main
+          git checkout -B main FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
