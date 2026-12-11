@@ -54,7 +54,7 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         authorize(authorization)
         try:
-            inserted = store.record_prediction(**payload.model_dump())
+            inserted = store.record_prediction(**payload.dict())
         except EventConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
@@ -65,7 +65,7 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
     def label(payload: LabelIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         authorize(authorization)
         try:
-            inserted = store.attach_label(**payload.model_dump())
+            inserted = store.attach_label(**payload.dict())
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
