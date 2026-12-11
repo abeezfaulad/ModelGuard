@@ -42,6 +42,22 @@ class ModelGuardClient:
             detail = exc.read(2048).decode("utf-8", errors="replace")
             raise RuntimeError(f"ModelGuard API returned HTTP {exc.code}: {detail}") from exc
 
+    def register_model(self, *, display_name: str | None = None,
+                       metadata: dict[str, Any] | None = None) -> None:
+        """Register this external model identity before sending predictions."""
+        self._post("/api/v1/models", {
+            "model_id": self.model_name,
+            "display_name": display_name or self.model_name,
+            "metadata": metadata or {},
+        })
+
+    def register_version(self, *, metadata: dict[str, Any] | None = None) -> None:
+        """Register this immutable model version before sending predictions."""
+        self._post(f"/api/v1/models/{self.model_name}/versions", {
+            "version": self.model_version,
+            "metadata": metadata or {},
+        })
+
     def log_prediction(self, prediction: Any, *, prediction_id: str | None = None,
                        confidence: float | None = None,
                        occurred_at: str | None = None) -> str:
