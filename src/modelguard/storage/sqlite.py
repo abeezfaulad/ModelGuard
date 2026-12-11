@@ -100,7 +100,7 @@ class SQLiteEventStore:
         if not isinstance(source, str) or not source.strip():
             raise ValueError("source must be a non-empty string")
         label_json = self._json(label)
-        with self._connection:
+        with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             event = self._connection.execute(
                 "SELECT event_id FROM prediction_events WHERE model_id = ? AND prediction_id = ?",
@@ -126,7 +126,7 @@ class SQLiteEventStore:
         with self._lock:
             row = self._connection.execute(
                 "SELECT l.label_json, l.observed_at, l.source, l.revision_id "
-            "FROM label_revisions l JOIN prediction_events p ON p.event_id = l.event_id "
+                "FROM label_revisions l JOIN prediction_events p ON p.event_id = l.event_id "
                 "WHERE p.model_id = ? AND p.prediction_id = ? "
                 "ORDER BY l.revision_id DESC LIMIT 1",
                 (model_id, prediction_id),
