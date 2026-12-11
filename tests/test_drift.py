@@ -24,3 +24,14 @@ def test_js_divergence_symmetric_and_bounded():
 def test_invalid_samples_rejected():
     with pytest.raises(ValueError): numeric_drift([], [1])
     with pytest.raises(ValueError): numeric_drift([float('inf')], [1])
+
+
+def test_constant_reference_detects_values_outside_reference_support():
+    result = numeric_drift([5, 5, 5, 5], [-10, 5, 5, 20])
+    assert result.psi > 0
+
+
+def test_js_divergence_rejects_non_finite_probabilities():
+    import pytest
+    with pytest.raises(ValueError):
+        jensen_shannon_divergence([float("nan"), 0.0], [0.5, 0.5])
