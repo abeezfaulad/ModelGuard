@@ -1,6 +1,9 @@
 from __future__ import annotations
+
 from dataclasses import dataclass
+from math import isfinite
 from typing import Mapping
+
 
 @dataclass(frozen=True)
 class MetricConstraint:
@@ -9,30 +12,50 @@ class MetricConstraint:
     higher_is_better: bool = True
     max_regression: float = 0.0
 
+
 @dataclass(frozen=True)
 class ValidationResult:
     status: str
     reasons: tuple[str, ...]
     comparisons: Mapping[str, Mapping[str, float]]
 
-def validate_candidate(incumbent: Mapping[str, float], candidate: Mapping[str, float], constraints: Mapping[str, MetricConstraint], *, candidate_sample_size: int, minimum_sample_size: int) -> ValidationResult:
-    """Evaluate eligibility only; this function never deploys a candidate."""
+
+def validate_candidate(
+    incumbent: Mapping[str, float],
+    candidate: Mapping[str, float],
+    constraints: Mapping[str, MetricConstraint],
+    *,
+    candidate_sample_size: int,
+    minimum_sample_size: int,
+) -> ValidationResult:
+    """Evaluate candidate eligibility only; never deploys a candidate."""
     if minimum_sample_size < 1 or candidate_sample_size < 0:
         raise ValueError("invalid sample sizes")
     if candidate_sample_size < minimum_sample_size:
         return ValidationResult("inconclusive", ("insufficient_validation_samples",), {})
-    reasons=[]; comparisons={}
+    reasons: list[str] = []
+    comparisons: dict[str, dict[str, float]] = {}
     for name, rule in constraints.items():
+        limits = (rule.minimum, rule.maximum, rule.max_regression)
+        if any(value is not None and not isfinite(value) for value in limits):
+            raise ValueError(f"non-finite constraint for metric: {name}")
         if rule.max_regression < 0:
             raise ValueError("max_regression must be non-negative")
+        if rule.minimum is not None and rule.maximum is not None and rule.minimum > rule.maximum:
+            raise ValueError(f"minimum exceeds maximum for metric: {name}")
         if name not in candidate or name not in incumbent:
             return ValidationResult("inconclusive", (f"missing_metric:{name}",), comparisons)
-        old,new=float(incumbent[name]),float(candidate[name])
-        if not (abs(old)<float("inf") and abs(new)<float("inf")):
+        old, new = float(incumbent[name]), float(candidate[name])
+        if not isfinite(old) or not isfinite(new):
             return ValidationResult("inconclusive", (f"non_finite_metric:{name}",), comparisons)
-        change=new-old if rule.higher_is_better else old-new
-        comparisons[name]={"incumbent":old,"candidate":new,"directional_change":change}
-        if rule.minimum is not None and new < rule.minimum: reasons.append(f"minimum_not_met:{name}")
-        if rule.maximum is not None and new > rule.maximum: reasons.append(f"maximum_exceeded:{name}")
-        if change < -rule.max_regression: reasons.append(f"regression_tolerance_exceeded:{name}")
-    return ValidationResult("rejected" if reasons else "approved",tuple(reasons),comparisons)
+        change = new - old if rule.higher_is_better else old - new
+        comparisons[name] = {
+            "incumbent": old, "candidate": new, "directional_change": change
+        }
+        if rule.minimum is not None and new < rule.minimum:
+            reasons.append(f"minimum_not_met:{name}")
+        if rule.maximum is not None and new > rule.maximum:
+            reasons.append(f"maximum_exceeded:{name}")
+        if change < -rule.max_regression:
+            reasons.append(f"regression_tolerance_exceeded:{name}")
+    return ValidationResult("rejected" if reasons else "approved", tuple(reasons), comparisons)
