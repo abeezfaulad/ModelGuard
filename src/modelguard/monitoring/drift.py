@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import log
+from math import isfinite, log
 from typing import Hashable, Sequence
 
 
@@ -31,7 +31,7 @@ def jensen_shannon_divergence(p: Sequence[float], q: Sequence[float]) -> float:
     """Base-2 Jensen-Shannon divergence for probability vectors."""
     if len(p) != len(q) or not p:
         raise ValueError("vectors must have equal non-zero length")
-    if any(x < 0 for x in (*p, *q)) or abs(sum(p)-1) > 1e-9 or abs(sum(q)-1) > 1e-9:
+    if any(not isfinite(x) or x < 0 for x in (*p, *q)) or abs(sum(p)-1) > 1e-9 or abs(sum(q)-1) > 1e-9:
         raise ValueError("vectors must be valid probability distributions")
     m = [(a+b)/2 for a,b in zip(p,q,strict=True)]
     def kl(a: Sequence[float], b: Sequence[float]) -> float:
@@ -47,7 +47,7 @@ def _quantile(values: Sequence[float], fraction: float) -> float:
 
 def numeric_drift(reference: Sequence[float], current: Sequence[float], *, bins: int = 10, smoothing: float = 1e-6) -> DriftResult:
     """Compare numeric samples using reference quantile bins and PSI."""
-    if not reference or not current:
+    if len(reference) == 0 or len(current) == 0:
         raise ValueError("samples must be non-empty")
     if bins < 2 or smoothing <= 0:
         raise ValueError("bins must be >= 2 and smoothing positive")
@@ -57,7 +57,9 @@ def numeric_drift(reference: Sequence[float], current: Sequence[float], *, bins:
     ordered=sorted(float(x) for x in reference)
     edges=sorted(set(_quantile(ordered,i/bins) for i in range(bins+1)))
     if len(edges)==1:
-        edges=[edges[0]-0.5,edges[0]+0.5]
+        center = edges[0]
+        epsilon = max(abs(center), 1.0) * 1e-9
+        edges = [float('-inf'), center - epsilon, center + epsilon, float('inf')]
     else:
         edges[0]=float('-inf'); edges[-1]=float('inf')
     def count(sample: Sequence[float]) -> list[int]:
