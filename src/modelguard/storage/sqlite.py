@@ -66,6 +66,19 @@ class SQLiteEventStore:
                 ON label_revisions(event_id, revision_id);
             """
         )
+        # Upgrade databases created before the registry existed. Preserve historical
+        # events by deriving only the model/version identities already present.
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT OR IGNORE INTO models(model_id, display_name, created_at, metadata_json) "
+                "SELECT model_id, model_id, MIN(occurred_at), '{}' "
+                "FROM prediction_events GROUP BY model_id"
+            )
+            self._connection.execute(
+                "INSERT OR IGNORE INTO model_versions(model_id, version, created_at, metadata_json) "
+                "SELECT model_id, model_version, MIN(occurred_at), '{}' "
+                "FROM prediction_events GROUP BY model_id, model_version"
+            )
 
     @staticmethod
     def _json(value: Any) -> str:
