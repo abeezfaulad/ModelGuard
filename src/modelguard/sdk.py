@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from urllib.parse import quote
 from typing import Any
 
 
@@ -53,7 +54,7 @@ class ModelGuardClient:
 
     def register_version(self, *, metadata: dict[str, Any] | None = None) -> None:
         """Register this immutable model version before sending predictions."""
-        self._post(f"/api/v1/models/{self.model_name}/versions", {
+        self._post(f"/api/v1/models/{quote(self.model_name, safe="")}/versions", {
             "version": self.model_version,
             "metadata": metadata or {},
         })
