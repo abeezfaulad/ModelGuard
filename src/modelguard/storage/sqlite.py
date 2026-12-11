@@ -13,16 +13,9 @@ class EventConflictError(ValueError):
 
 
 class SQLiteEventStore:
-    """Persist predictions and delayed labels without storing feature payloads by default.
-
-    Each write is transactional. Replaying an identical event is a no-op; reusing
-    its event ID or prediction identity with different content is rejected.
-    Label corrections are appended to an immutable history table.
-    """
+    """Persist predictions and delayed labels without storing feature payloads by default."""
 
     def __init__(self, database: str | Path = ":memory:") -> None:
-        # Keep sqlite3's transaction management enabled; each context below commits
-        # or rolls back the complete read/compare/write operation.
         self._connection = sqlite3.connect(str(database), timeout=5.0)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
@@ -58,14 +51,8 @@ class SQLiteEventStore:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     def record_prediction(
-        self,
-        *,
-        event_id: str,
-        model_id: str,
-        model_version: str,
-        prediction_id: str,
-        occurred_at: str,
-        prediction: Any,
+        self, *, event_id: str, model_id: str, model_version: str,
+        prediction_id: str, occurred_at: str, prediction: Any,
         confidence: float | None = None,
     ) -> bool:
         """Insert an event; return False for an exact replay."""
@@ -75,8 +62,9 @@ class SQLiteEventStore:
         if confidence is not None and not 0.0 <= confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
         payload = self._json(prediction)
-        row_values = (model_id, model_version, prediction_id, occurred_at, payload, confidence)
+        values = (model_id, model_version, prediction_id, occurred_at, payload, confidence)
         with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
             existing = self._connection.execute(
                 "SELECT * FROM prediction_events WHERE event_id = ?", (event_id,)
             ).fetchone()
@@ -85,7 +73,7 @@ class SQLiteEventStore:
                     "model_id", "model_version", "prediction_id", "occurred_at",
                     "prediction_json", "confidence"
                 ))
-                if old == row_values:
+                if old == values:
                     return False
                 raise EventConflictError("event_id already exists with different content")
             identity = self._connection.execute(
@@ -96,18 +84,13 @@ class SQLiteEventStore:
                 raise EventConflictError("prediction_id already exists for this model")
             self._connection.execute(
                 "INSERT INTO prediction_events VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (event_id, *row_values),
+                (event_id, *values),
             )
         return True
 
     def attach_label(
-        self,
-        *,
-        model_id: str,
-        prediction_id: str,
-        label: Any,
-        observed_at: str,
-        source: str = "ground-truth",
+        self, *, model_id: str, prediction_id: str, label: Any,
+        observed_at: str, source: str = "ground-truth",
     ) -> bool:
         """Append a delayed label or correction; exact duplicate labels are no-ops."""
         if not isinstance(observed_at, str) or not observed_at.strip():
@@ -116,6 +99,7 @@ class SQLiteEventStore:
             raise ValueError("source must be a non-empty string")
         label_json = self._json(label)
         with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
             event = self._connection.execute(
                 "SELECT event_id FROM prediction_events WHERE model_id = ? AND prediction_id = ?",
                 (model_id, prediction_id),
