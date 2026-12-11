@@ -60,3 +60,13 @@ def test_label_for_unknown_prediction_is_rejected():
             model_id="fraud", prediction_id="missing", label=1,
             observed_at="2026-12-12T10:00:00Z",
         )
+
+
+def test_shared_store_serializes_concurrent_duplicate_events():
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = make_store()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: record(store), range(16)))
+    assert results.count(True) == 1
+    assert results.count(False) == 15
