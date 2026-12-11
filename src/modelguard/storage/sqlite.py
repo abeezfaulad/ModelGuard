@@ -21,7 +21,9 @@ class SQLiteEventStore:
     """
 
     def __init__(self, database: str | Path = ":memory:") -> None:
-        self._connection = sqlite3.connect(str(database), isolation_level=None)
+        # Keep sqlite3's transaction management enabled; each context below commits
+        # or rolls back the complete read/compare/write operation.
+        self._connection = sqlite3.connect(str(database), timeout=5.0)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA busy_timeout = 5000")
@@ -108,8 +110,10 @@ class SQLiteEventStore:
         source: str = "ground-truth",
     ) -> bool:
         """Append a delayed label or correction; exact duplicate labels are no-ops."""
-        if not observed_at.strip() or not source.strip():
-            raise ValueError("observed_at and source must be non-empty")
+        if not isinstance(observed_at, str) or not observed_at.strip():
+            raise ValueError("observed_at must be a non-empty string")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source must be a non-empty string")
         label_json = self._json(label)
         with self._connection:
             event = self._connection.execute(
