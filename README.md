@@ -1,14 +1,177 @@
 # ModelGuard
 
-Machine Learning Reliability & Lifecycle Intelligence Platform. Monitor. Detect. Diagnose. Validate. Recover.
+**Machine Learning Reliability & Lifecycle Intelligence Platform**
 
-ModelGuard is a model-agnostic control plane for observing deployed ML systems, investigating reliability changes, validating candidates, and managing reversible deployments.
+Monitor. Detect. Diagnose. Validate. Recover.
 
-**Status:** initial foundation. The remote repository was empty when inspected; the historical local prototype has not yet been recovered. This README does not claim production readiness.
+ModelGuard is a model-agnostic reliability control layer for deployed machine-learning systems. It is designed to observe input and prediction changes, evaluate outcomes when labels arrive, investigate evidence, validate candidate models, and manage reversible local deployments.
 
-Safety principles: drift is not proof of model failure; monitoring remains useful with retraining disabled; delayed labels link to original predictions; candidates require validation; deployment and rollback are auditable; sensitive features are minimized.
+> **Project status: active foundation / not production-ready.** The current repository contains working statistical primitives, local event persistence, a basic ingestion API and SDK, conservative decision logic, a candidate validation gate, and a checksum-verified local deployment controller. Enterprise multi-tenancy, distributed ingestion, full observability, and production security qualification are not complete.
 
-## Development
-Python 3.10+: `python -m venv .venv`, activate it, then `python -m pip install -e '.[dev]'` and `pytest`.
+## Core safety principles
 
-No GPU or cloud dependency is required for the initial core.
+- Drift is a signal, not proof of model failure.
+- Missing or delayed labels mean performance is unknown, not healthy.
+- Monitoring remains useful when retraining is disabled.
+- A candidate must pass explicit validation before promotion.
+- Deployment approval is explicit and auditable.
+- Rollback restores the exact previously registered artifact and its configuration.
+- Sensitive feature payloads are not collected by the default SDK.
+
+## Implemented capabilities
+
+| Area | Current implementation |
+|---|---|
+| Numeric drift | Reference-quantile PSI |
+| Categorical drift | PSI and base-2 Jensen–Shannon divergence |
+| Distribution statistics | Two-sample empirical KS distance and 1-D Wasserstein distance |
+| Performance | Binary classification and regression metrics |
+| Event storage | SQLite prediction events, idempotency and delayed-label revision history |
+| API | Optional FastAPI prediction/label ingestion and label lookup |
+| SDK | Standard-library synchronous Python client |
+| Decisions | Evidence-aware conservative intervention policy |
+| Candidate gate | Metric thresholds, regression tolerances and minimum sample size |
+| Local deployment | Immutable SHA-256 artifacts, explicit promotion, audit history and exact rollback |
+| CI | Python 3.10–3.12 test, compile and lint matrix |
+
+Statistical outputs are measurements, not universal thresholds. The KS implementation returns the statistic only; it does not claim a p-value. PSI thresholds must be configured for the application and validated against its operating conditions.
+
+## Quick start: core library
+
+Python 3.10 or newer:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+pytest
+```
+
+Example:
+
+```python
+from modelguard.monitoring import numeric_drift, classification_metrics
+
+drift = numeric_drift(
+    reference=[10, 11, 12, 13, 14, 15],
+    current=[10, 12, 14, 18, 20, 22],
+)
+print("PSI:", drift.psi)
+
+quality = classification_metrics(
+    y_true=[1, 0, 1, 0],
+    y_pred=[1, 1, 0, 0],
+)
+print("Recall:", quality.recall)
+```
+
+## Run the local ingestion API
+
+```bash
+python -m pip install -e ".[api]"
+export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
+uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+Keep the API bound to localhost unless it is placed behind a properly secured deployment. Do not expose the unauthenticated local mode to a network. The API key is checked when supplied through the factory or environment variable.
+
+### Python SDK
+
+```python
+from modelguard.sdk import ModelGuardClient
+
+guard = ModelGuardClient(
+    api_url="http://127.0.0.1:8000",
+    model_name="fraud-detector",
+    model_version="1.0.0",
+    api_key="replace-with-a-long-random-secret",
+)
+
+prediction_id = guard.log_prediction(1, confidence=0.91)
+guard.log_label(prediction_id, 0)
+```
+
+The default SDK records prediction metadata, not raw feature vectors. Its synchronous calls raise on network failure; integrate them off the inference critical path or wrap them in your own bounded queue. It does not silently swallow monitoring failures or guarantee offline buffering.
+
+## Local candidate validation and deployment
+
+The validation gate is independent of deployment. A validation result of `approved` means eligible under the supplied rules; it is not an automatic production approval.
+
+```python
+from modelguard.validation import MetricConstraint, validate_candidate
+from modelguard.deployment import DeploymentController
+
+result = validate_candidate(
+    incumbent={"f1": 0.90},
+    candidate={"f1": 0.92},
+    constraints={"f1": MetricConstraint(minimum=0.85, max_regression=0.01)},
+    candidate_sample_size=500,
+    minimum_sample_size=100,
+)
+assert result.status == "approved"
+
+controller = DeploymentController("./modelguard-state")
+controller.register_artifact("fraud", "1.0.0", "./model.bin",
+                             config={"decision_threshold": 0.5})
+controller.promote("fraud", "1.0.0", validation_status=result.status,
+                   approved_by="named-operator")
+# If a later promotion is made, rollback restores the exact prior artifact.
+```
+
+The local deployment controller is single-host infrastructure. It is not a distributed rollout manager and must not be treated as a substitute for Kubernetes, cloud deployment controls, or safety mechanisms in critical inference paths.
+
+## API endpoints
+
+- `GET /health`
+- `POST /api/v1/predictions`
+- `POST /api/v1/labels`
+- `GET /api/v1/models/{model_id}/predictions/{prediction_id}/label`
+
+Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint.
+
+## Repository structure
+
+```text
+src/modelguard/
+  api.py                 Optional FastAPI ingestion service
+  sdk.py                 Standard-library Python SDK
+  decision.py             Evidence-aware intervention policy
+  deployment.py           Local artifact promotion and rollback
+  validation.py           Candidate validation gate
+  monitoring/
+    drift.py              PSI and Jensen–Shannon divergence
+    statistics.py         KS statistic and Wasserstein distance
+    performance.py        Classification and regression metrics
+  storage/
+    sqlite.py             Prediction and delayed-label event store
+tests/
+docs/
+```
+
+## Development and verification
+
+```bash
+python -m pip install -e ".[dev,api]"
+python -m pytest
+python -m compileall -q src tests
+python -m ruff check src tests
+```
+
+GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
+
+## Known limitations and next milestones
+
+- Numeric PSI currently uses reference quantile bins; production-grade statistical calibration, small-sample policy and multiple-testing correction remain future work.
+- Categorical categories are string-normalized; callers should avoid distinct category values with identical string representations.
+- Performance metrics currently cover binary classification and regression, not multiclass, calibration, ROC-AUC or fairness.
+- The event store currently stores prediction outputs and labels, not a complete feature-event warehouse.
+- SDK async batching, retries, offline buffering and queue backpressure are not implemented.
+- API workspace isolation, user identity, RBAC, rate limits, retention controls and production secret rotation are not implemented.
+- Retraining orchestration, MLflow integration, dashboard, distributed workers, cloud mode and staged rollouts remain roadmap work.
+- The historical local prototype has not been recovered or reconciled with this repository.
+
+See [the development roadmap](docs/ROADMAP.md) and [the safety model](docs/SAFETY_MODEL.md).
+
+## License
+
+Apache-2.0.
