@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import os
 import secrets
+from contextlib import asynccontextmanager
 from typing import Any
 
 try:
-    from fastapi import FastAPI, Header, HTTPException
+    from fastapi import FastAPI, Header, HTTPException, Request
+    from fastapi.responses import JSONResponse
     from pydantic import BaseModel, Field
 except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
@@ -34,16 +36,31 @@ class LabelIn(BaseModel):
 
 
 def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -> FastAPI:
-    """Create an API app. Set an API key for non-local deployments."""
+    """Create an API app. Configure an API key before exposing it beyond localhost."""
     store = SQLiteEventStore(database)
-    app = FastAPI(title="ModelGuard API", version="0.1.0")
+    expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        store.close()
+
+    app = FastAPI(title="ModelGuard API", version="0.1.0", lifespan=lifespan)
     app.state.event_store = store
 
+    @app.middleware("http")
+    async def authenticate_api_requests(request: Request, call_next):
+        if expected_key and request.url.path.startswith("/api/v1/"):
+            authorization = request.headers.get("Authorization", "")
+            supplied = authorization.removeprefix("Bearer ").strip()
+            if not secrets.compare_digest(supplied, expected_key):
+                return JSONResponse(status_code=401, content={"detail": "invalid API credentials"})
+        return await call_next(request)
+
     def authorize(authorization: str | None) -> None:
-        expected = api_key or os.environ.get("MODELGUARD_API_KEY")
-        if expected:
+        if expected_key:
             supplied = authorization.removeprefix("Bearer ").strip() if authorization else ""
-            if not secrets.compare_digest(supplied, expected):
+            if not secrets.compare_digest(supplied, expected_key):
                 raise HTTPException(status_code=401, detail="invalid API credentials")
 
     @app.get("/health")
@@ -53,8 +70,9 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
     @app.post("/api/v1/predictions")
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         authorize(authorization)
+        data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
-            inserted = store.record_prediction(**payload.dict())
+            inserted = store.record_prediction(**data)
         except EventConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
@@ -64,8 +82,9 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
     @app.post("/api/v1/labels")
     def label(payload: LabelIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         authorize(authorization)
+        data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
-            inserted = store.attach_label(**payload.dict())
+            inserted = store.attach_label(**data)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
@@ -80,9 +99,5 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
         if result is None:
             raise HTTPException(status_code=404, detail="label not found")
         return result
-
-    @app.on_event("shutdown")
-    def close_store() -> None:
-        store.close()
 
     return app
