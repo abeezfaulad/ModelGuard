@@ -54,7 +54,8 @@ class ModelGuardClient:
 
     def register_version(self, *, metadata: dict[str, Any] | None = None) -> None:
         """Register this immutable model version before sending predictions."""
-        self._post(f"/api/v1/models/{quote(self.model_name, safe="")}/versions", {
+        model_path = quote(self.model_name, safe="")
+        self._post(f"/api/v1/models/{model_path}/versions", {
             "version": self.model_version,
             "metadata": metadata or {},
         })
