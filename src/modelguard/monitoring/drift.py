@@ -29,7 +29,7 @@ def _psi(p: Sequence[float], q: Sequence[float]) -> float:
 
 def jensen_shannon_divergence(p: Sequence[float], q: Sequence[float]) -> float:
     """Base-2 Jensen-Shannon divergence for probability vectors."""
-    if len(p) != len(q) or not p:
+    if len(p) != len(q) or len(p) == 0:
         raise ValueError("vectors must have equal non-zero length")
     if any(not isfinite(x) or x < 0 for x in (*p, *q)) or abs(sum(p)-1) > 1e-9 or abs(sum(q)-1) > 1e-9:
         raise ValueError("vectors must be valid probability distributions")
@@ -76,7 +76,7 @@ def numeric_drift(reference: Sequence[float], current: Sequence[float], *, bins:
 
 def categorical_drift(reference: Sequence[Hashable], current: Sequence[Hashable], *, smoothing: float = 1e-6) -> DriftResult:
     """Compare categorical samples over the union of observed categories."""
-    if not reference or not current:
+    if len(reference) == 0 or len(current) == 0:
         raise ValueError("samples must be non-empty")
     if smoothing <= 0:
         raise ValueError("smoothing must be positive")
