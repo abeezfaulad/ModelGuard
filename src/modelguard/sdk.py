@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from urllib.parse import quote
 from typing import Any
 
 
@@ -41,6 +42,23 @@ class ModelGuardClient:
         except urllib.error.HTTPError as exc:
             detail = exc.read(2048).decode("utf-8", errors="replace")
             raise RuntimeError(f"ModelGuard API returned HTTP {exc.code}: {detail}") from exc
+
+    def register_model(self, *, display_name: str | None = None,
+                       metadata: dict[str, Any] | None = None) -> None:
+        """Register this external model identity before sending predictions."""
+        self._post("/api/v1/models", {
+            "model_id": self.model_name,
+            "display_name": display_name or self.model_name,
+            "metadata": metadata or {},
+        })
+
+    def register_version(self, *, metadata: dict[str, Any] | None = None) -> None:
+        """Register this immutable model version before sending predictions."""
+        model_path = quote(self.model_name, safe="")
+        self._post(f"/api/v1/models/{model_path}/versions", {
+            "version": self.model_version,
+            "metadata": metadata or {},
+        })
 
     def log_prediction(self, prediction: Any, *, prediction_id: str | None = None,
                        confidence: float | None = None,

@@ -26,8 +26,8 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | Categorical drift | PSI and base-2 Jensen–Shannon divergence |
 | Distribution statistics | Two-sample empirical KS distance and 1-D Wasserstein distance |
 | Performance | Binary classification and regression metrics |
-| Event storage | SQLite prediction events, idempotency and delayed-label revision history |
-| API | Optional FastAPI prediction/label ingestion and label lookup |
+| Model registry | SQLite model identities and immutable versions; conflicting identity reuse is rejected |\n| Event storage | SQLite prediction events, idempotency and delayed-label revision history |
+| API | Optional FastAPI model/version registration, registry listing, prediction/label ingestion and label lookup |
 | SDK | Standard-library synchronous Python client |
 | Decisions | Evidence-aware conservative intervention policy |
 | Candidate gate | Metric thresholds, regression tolerances and minimum sample size |
@@ -87,6 +87,8 @@ guard = ModelGuardClient(
     api_key="replace-with-a-long-random-secret",
 )
 
+guard.register_model(display_name="Fraud detector")
+guard.register_version(metadata={"runtime": "external"})
 prediction_id = guard.log_prediction(1, confidence=0.91)
 guard.log_label(prediction_id, 0)
 ```
@@ -123,7 +125,10 @@ The local deployment controller is single-host infrastructure. It is not a distr
 ## API endpoints
 
 - `GET /health`
-- `POST /api/v1/predictions`
+- `POST /api/v1/models` — register an external model identity
+- `POST /api/v1/models/{model_id}/versions` — register an immutable version
+- `GET /api/v1/models` — list registered models and versions
+- `POST /api/v1/predictions` — requires a registered model/version
 - `POST /api/v1/labels`
 - `GET /api/v1/models/{model_id}/predictions/{prediction_id}/label`
 
@@ -143,7 +148,7 @@ src/modelguard/
     statistics.py         KS statistic and Wasserstein distance
     performance.py        Classification and regression metrics
   storage/
-    sqlite.py             Prediction and delayed-label event store
+    sqlite.py             Model registry, prediction and delayed-label event store
 tests/
 docs/
 ```
@@ -164,7 +169,7 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 - Numeric PSI currently uses reference quantile bins; production-grade statistical calibration, small-sample policy and multiple-testing correction remain future work.
 - Categorical categories are string-normalized; callers should avoid distinct category values with identical string representations.
 - Performance metrics currently cover binary classification and regression, not multiclass, calibration, ROC-AUC or fairness.
-- The event store currently stores prediction outputs and labels, not a complete feature-event warehouse.
+- The event store currently stores prediction outputs and labels, not a complete feature-event warehouse. Registry metadata is caller-supplied and should not contain secrets or personal data.
 - SDK async batching, retries, offline buffering and queue backpressure are not implemented.
 - API workspace isolation, user identity, RBAC, rate limits, retention controls and production secret rotation are not implemented.
 - Retraining orchestration, MLflow integration, dashboard, distributed workers, cloud mode and staged rollouts remain roadmap work.

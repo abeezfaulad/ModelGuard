@@ -8,6 +8,14 @@ def make_store():
 
 
 def record(store):
+    store.register_model(
+        model_id="fraud", display_name="Fraud detector",
+        created_at="2026-12-11T00:00:00Z",
+    )
+    store.register_model_version(
+        model_id="fraud", version="1.0",
+        created_at="2026-12-11T00:00:00Z",
+    )
     return store.record_prediction(
         event_id="evt-1", model_id="fraud", model_version="1.0",
         prediction_id="pred-1", occurred_at="2026-12-11T10:00:00Z",
@@ -70,3 +78,38 @@ def test_shared_store_serializes_concurrent_duplicate_events():
         results = list(pool.map(lambda _: record(store), range(16)))
     assert results.count(True) == 1
     assert results.count(False) == 15
+
+def test_existing_event_database_is_migrated_without_losing_identity(tmp_path):
+    import sqlite3
+
+    database = tmp_path / "legacy.db"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE prediction_events (
+            event_id TEXT PRIMARY KEY, model_id TEXT NOT NULL,
+            model_version TEXT NOT NULL, prediction_id TEXT NOT NULL,
+            occurred_at TEXT NOT NULL, prediction_json TEXT NOT NULL,
+            confidence REAL, UNIQUE(model_id, prediction_id)
+        );
+        CREATE TABLE label_revisions (
+            revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL REFERENCES prediction_events(event_id),
+            label_json TEXT NOT NULL, observed_at TEXT NOT NULL, source TEXT NOT NULL
+        );
+        INSERT INTO prediction_events VALUES (
+            'legacy-event', 'legacy-model', 'v1', 'legacy-prediction',
+            '2026-12-10T10:00:00Z', '1', 0.8
+        );
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    store = SQLiteEventStore(database)
+    models = store.list_models()
+    assert models[0]["model_id"] == "legacy-model"
+    assert models[0]["versions"][0]["version"] == "v1"
+    assert store.latest_label(
+        model_id="legacy-model", prediction_id="legacy-prediction"
+    ) is None

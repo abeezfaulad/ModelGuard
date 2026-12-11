@@ -1,9 +1,10 @@
-"""Optional FastAPI ingestion app; install modelguard[api] to use it."""
+"""Optional FastAPI registry and ingestion app; install modelguard[api] to use it."""
 from __future__ import annotations
 
 import os
 import secrets
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 try:
@@ -14,7 +15,22 @@ except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
 from modelguard.storage import SQLiteEventStore
-from modelguard.storage.sqlite import EventConflictError
+from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class ModelIn(BaseModel):
+    model_id: str = Field(min_length=1, max_length=200)
+    display_name: str = Field(min_length=1, max_length=200)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelVersionIn(BaseModel):
+    version: str = Field(min_length=1, max_length=100)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class PredictionIn(BaseModel):
@@ -45,7 +61,7 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
         yield
         store.close()
 
-    app = FastAPI(title="ModelGuard API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
 
     @app.middleware("http")
@@ -67,6 +83,47 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.post("/api/v1/models", status_code=201)
+    def register_model(payload: ModelIn, authorization: str | None = Header(default=None)):
+        authorize(authorization)
+        try:
+            inserted = store.register_model(
+                model_id=payload.model_id, display_name=payload.display_name,
+                created_at=_now(), metadata=payload.metadata,
+            )
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"registered": True, "inserted": inserted, "model_id": payload.model_id}
+
+    @app.post("/api/v1/models/{model_id}/versions", status_code=201)
+    def register_model_version(
+        model_id: str, payload: ModelVersionIn,
+        authorization: str | None = Header(default=None),
+    ):
+        authorize(authorization)
+        try:
+            inserted = store.register_model_version(
+                model_id=model_id, version=payload.version,
+                created_at=_now(), metadata=payload.metadata,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "registered": True, "inserted": inserted,
+            "model_id": model_id, "version": payload.version,
+        }
+
+    @app.get("/api/v1/models")
+    def list_models(authorization: str | None = Header(default=None)):
+        authorize(authorization)
+        return {"models": store.list_models()}
+
     @app.post("/api/v1/predictions")
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         authorize(authorization)
@@ -74,6 +131,8 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
         try:
             inserted = store.record_prediction(**data)
         except EventConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except LookupError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

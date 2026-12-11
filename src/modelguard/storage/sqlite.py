@@ -1,20 +1,24 @@
-"""Small local event store with idempotent ingestion and label corrections."""
+"""Small local event store with an explicit model/version registry."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
 from threading import RLock
+from typing import Any
 
 
 class EventConflictError(ValueError):
     """An identifier was reused for a different event payload."""
 
 
+class RegistryConflictError(ValueError):
+    """A model or version identifier was reused with different metadata."""
+
+
 class SQLiteEventStore:
-    """Persist predictions and delayed labels without storing feature payloads by default."""
+    """Persist model identities, predictions and delayed labels in local SQLite."""
 
     def __init__(self, database: str | Path = ":memory:") -> None:
         self._connection = sqlite3.connect(str(database), timeout=5.0, check_same_thread=False)
@@ -24,6 +28,19 @@ class SQLiteEventStore:
         self._connection.execute("PRAGMA busy_timeout = 5000")
         self._connection.executescript(
             """
+            CREATE TABLE IF NOT EXISTS models (
+                model_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                metadata_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_versions (
+                model_id TEXT NOT NULL REFERENCES models(model_id),
+                version TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                PRIMARY KEY(model_id, version)
+            );
             CREATE TABLE IF NOT EXISTS prediction_events (
                 event_id TEXT PRIMARY KEY,
                 model_id TEXT NOT NULL,
@@ -32,7 +49,9 @@ class SQLiteEventStore:
                 occurred_at TEXT NOT NULL,
                 prediction_json TEXT NOT NULL,
                 confidence REAL,
-                UNIQUE(model_id, prediction_id)
+                UNIQUE(model_id, prediction_id),
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
             );
             CREATE TABLE IF NOT EXISTS label_revisions (
                 revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -47,17 +66,113 @@ class SQLiteEventStore:
                 ON label_revisions(event_id, revision_id);
             """
         )
+        # Upgrade databases created before the registry existed. Preserve historical
+        # events by deriving only the model/version identities already present.
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT OR IGNORE INTO models(model_id, display_name, created_at, metadata_json) "
+                "SELECT model_id, model_id, MIN(occurred_at), '{}' "
+                "FROM prediction_events GROUP BY model_id"
+            )
+            self._connection.execute(
+                "INSERT OR IGNORE INTO model_versions(model_id, version, created_at, metadata_json) "
+                "SELECT model_id, model_version, MIN(occurred_at), '{}' "
+                "FROM prediction_events GROUP BY model_id, model_version"
+            )
 
     @staticmethod
     def _json(value: Any) -> str:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def register_model(
+        self, *, model_id: str, display_name: str, created_at: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Register a stable external model identity; exact replays are idempotent."""
+        if any(not isinstance(v, str) or not v.strip() for v in (model_id, display_name, created_at)):
+            raise ValueError("model_id, display_name and created_at must be non-empty strings")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("metadata must be an object")
+        metadata_json = self._json(metadata or {})
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT display_name, metadata_json FROM models WHERE model_id = ?",
+                (model_id,),
+            ).fetchone()
+            values = (display_name, metadata_json)
+            if row is not None:
+                if tuple(row) == values:
+                    return False
+                raise RegistryConflictError("model_id already exists with different metadata")
+            self._connection.execute(
+                "INSERT INTO models VALUES (?, ?, ?, ?)",
+                (model_id, display_name, created_at, metadata_json),
+            )
+        return True
+
+    def register_model_version(
+        self, *, model_id: str, version: str, created_at: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Register an immutable model version before accepting its predictions."""
+        if any(not isinstance(v, str) or not v.strip() for v in (model_id, version, created_at)):
+            raise ValueError("model_id, version and created_at must be non-empty strings")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("metadata must be an object")
+        metadata_json = self._json(metadata or {})
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if self._connection.execute(
+                "SELECT 1 FROM models WHERE model_id = ?", (model_id,)
+            ).fetchone() is None:
+                raise LookupError("model is not registered")
+            row = self._connection.execute(
+                "SELECT metadata_json FROM model_versions "
+                "WHERE model_id = ? AND version = ?", (model_id, version),
+            ).fetchone()
+            values = (metadata_json,)
+            if row is not None:
+                if tuple(row) == values:
+                    return False
+                raise RegistryConflictError("model version already exists with different metadata")
+            self._connection.execute(
+                "INSERT INTO model_versions VALUES (?, ?, ?, ?)",
+                (model_id, version, created_at, metadata_json),
+            )
+        return True
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """Return registered model identities and their immutable version metadata."""
+        with self._lock:
+            models = self._connection.execute(
+                "SELECT model_id, display_name, created_at, metadata_json FROM models ORDER BY model_id"
+            ).fetchall()
+            result = []
+            for model in models:
+                versions = self._connection.execute(
+                    "SELECT version, created_at, metadata_json FROM model_versions "
+                    "WHERE model_id = ? ORDER BY created_at, version", (model["model_id"],)
+                ).fetchall()
+                result.append({
+                    "model_id": model["model_id"],
+                    "display_name": model["display_name"],
+                    "created_at": model["created_at"],
+                    "metadata": json.loads(model["metadata_json"]),
+                    "versions": [{
+                        "version": item["version"],
+                        "created_at": item["created_at"],
+                        "metadata": json.loads(item["metadata_json"]),
+                    } for item in versions],
+                })
+        return result
 
     def record_prediction(
         self, *, event_id: str, model_id: str, model_version: str,
         prediction_id: str, occurred_at: str, prediction: Any,
         confidence: float | None = None,
     ) -> bool:
-        """Insert an event; return False for an exact replay."""
+        """Insert a registered model event; return False for an exact replay."""
         required = (event_id, model_id, model_version, prediction_id, occurred_at)
         if any(not isinstance(value, str) or not value.strip() for value in required):
             raise ValueError("event and model identifiers and timestamp must be non-empty strings")
@@ -84,6 +199,11 @@ class SQLiteEventStore:
             ).fetchone()
             if identity is not None:
                 raise EventConflictError("prediction_id already exists for this model")
+            if self._connection.execute(
+                "SELECT 1 FROM model_versions WHERE model_id = ? AND version = ?",
+                (model_id, model_version),
+            ).fetchone() is None:
+                raise LookupError("model version is not registered")
             self._connection.execute(
                 "INSERT INTO prediction_events VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (event_id, *values),
