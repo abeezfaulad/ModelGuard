@@ -11,3 +11,10 @@ def test_retraining_requires_explicit_enablement():
 
 def test_unknown_signal_preserves_uncertainty():
  r=evaluate_signals([Signal("labels","unknown","delayed")]); assert r.action=="insufficient_evidence" and r.unknown_signals==("labels",)
+
+
+def test_empty_or_invalid_evidence_never_defaults_to_healthy():
+    import pytest
+    assert evaluate_signals([]).action == "insufficient_evidence"
+    with pytest.raises(ValueError):
+        evaluate_signals([Signal("drift", "greenish", "unrecognized status")])
