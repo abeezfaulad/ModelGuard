@@ -6,6 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any
+from threading import RLock
 
 
 class EventConflictError(ValueError):
@@ -16,8 +17,9 @@ class SQLiteEventStore:
     """Persist predictions and delayed labels without storing feature payloads by default."""
 
     def __init__(self, database: str | Path = ":memory:") -> None:
-        self._connection = sqlite3.connect(str(database), timeout=5.0)
+        self._connection = sqlite3.connect(str(database), timeout=5.0, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
+        self._lock = RLock()
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA busy_timeout = 5000")
         self._connection.executescript(
@@ -63,7 +65,7 @@ class SQLiteEventStore:
             raise ValueError("confidence must be between 0 and 1")
         payload = self._json(prediction)
         values = (model_id, model_version, prediction_id, occurred_at, payload, confidence)
-        with self._connection:
+        with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             existing = self._connection.execute(
                 "SELECT * FROM prediction_events WHERE event_id = ?", (event_id,)
@@ -121,13 +123,14 @@ class SQLiteEventStore:
         return True
 
     def latest_label(self, *, model_id: str, prediction_id: str) -> dict[str, Any] | None:
-        row = self._connection.execute(
-            "SELECT l.label_json, l.observed_at, l.source, l.revision_id "
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT l.label_json, l.observed_at, l.source, l.revision_id "
             "FROM label_revisions l JOIN prediction_events p ON p.event_id = l.event_id "
-            "WHERE p.model_id = ? AND p.prediction_id = ? "
-            "ORDER BY l.revision_id DESC LIMIT 1",
-            (model_id, prediction_id),
-        ).fetchone()
+                "WHERE p.model_id = ? AND p.prediction_id = ? "
+                "ORDER BY l.revision_id DESC LIMIT 1",
+                (model_id, prediction_id),
+            ).fetchone()
         if row is None:
             return None
         return {
@@ -138,4 +141,5 @@ class SQLiteEventStore:
         }
 
     def close(self) -> None:
-        self._connection.close()
+        with self._lock:
+            self._connection.close()
