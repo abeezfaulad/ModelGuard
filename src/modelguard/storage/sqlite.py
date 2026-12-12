@@ -260,6 +260,76 @@ class SQLiteEventStore:
             "revision": row["revision_id"],
         }
 
+    @staticmethod
+    def _parse_timestamp(value: str):
+        from datetime import datetime
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("timestamps must be non-empty ISO-8601 strings")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("timestamps must be valid ISO-8601 values") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("timestamps must include a timezone")
+        return parsed
+
+    def prediction_window(
+        self, *, model_id: str, model_version: str,
+        start: str, end: str, labels_as_of: str,
+    ) -> list[dict[str, Any]]:
+        """Return predictions in [start, end) with only labels known by labels_as_of.
+
+        Timestamps are compared as timezone-aware instants, not lexicographically,
+        so mixed UTC offsets cannot silently corrupt a monitoring window.
+        """
+        start_dt = self._parse_timestamp(start)
+        end_dt = self._parse_timestamp(end)
+        as_of_dt = self._parse_timestamp(labels_as_of)
+        if start_dt >= end_dt:
+            raise ValueError("start must be earlier than end")
+        if as_of_dt < end_dt:
+            raise ValueError("labels_as_of must be at or after the window end")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT event_id, prediction_id, occurred_at, prediction_json, confidence "
+                "FROM prediction_events WHERE model_id = ? AND model_version = ?",
+                (model_id, model_version),
+            ).fetchall()
+            result = []
+            for row in rows:
+                occurred = self._parse_timestamp(row["occurred_at"])
+                if not start_dt <= occurred < end_dt:
+                    continue
+                revisions = self._connection.execute(
+                    "SELECT label_json, observed_at, source, revision_id FROM label_revisions "
+                    "WHERE event_id = ? ORDER BY revision_id",
+                    (row["event_id"],),
+                ).fetchall()
+                eligible = [
+                    revision for revision in revisions
+                    if self._parse_timestamp(revision["observed_at"]) <= as_of_dt
+                ]
+                latest = max(
+                    eligible,
+                    key=lambda revision: (
+                        self._parse_timestamp(revision["observed_at"]),
+                        revision["revision_id"],
+                    ),
+                    default=None,
+                )
+                result.append({
+                    "event_id": row["event_id"],
+                    "prediction_id": row["prediction_id"],
+                    "occurred_at": row["occurred_at"],
+                    "prediction": json.loads(row["prediction_json"]),
+                    "confidence": row["confidence"],
+                    "label": json.loads(latest["label_json"]) if latest else None,
+                    "label_observed_at": latest["observed_at"] if latest else None,
+                    "label_source": latest["source"] if latest else None,
+                    "label_revision": latest["revision_id"] if latest else None,
+                })
+        return result
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
