@@ -118,13 +118,14 @@ def test_existing_event_database_is_migrated_without_losing_identity(tmp_path):
 def test_prediction_window_excludes_future_labels_and_uses_latest_known_revision():
     store = make_store()
     record(store)
-    store.attach_label(
-        model_id="fraud", prediction_id="pred-1", label=0,
-        observed_at="2026-12-12T12:00:00Z",
-    )
+    # Simulate out-of-order label delivery: the later observation arrives first.
     store.attach_label(
         model_id="fraud", prediction_id="pred-1", label=1,
         observed_at="2026-12-14T12:00:00Z", source="later-correction",
+    )
+    store.attach_label(
+        model_id="fraud", prediction_id="pred-1", label=0,
+        observed_at="2026-12-12T12:00:00Z",
     )
     events = store.prediction_window(
         model_id="fraud", model_version="1.0",
@@ -134,7 +135,7 @@ def test_prediction_window_excludes_future_labels_and_uses_latest_known_revision
     )
     assert len(events) == 1
     assert events[0]["label"] == 0
-    assert events[0]["label_revision"] == 1
+    assert events[0]["label_revision"] == 2
 
 
 def test_prediction_window_validates_timezone_and_order():
