@@ -309,7 +309,14 @@ class SQLiteEventStore:
                     revision for revision in revisions
                     if self._parse_timestamp(revision["observed_at"]) <= as_of_dt
                 ]
-                latest = eligible[-1] if eligible else None
+                latest = max(
+                    eligible,
+                    key=lambda revision: (
+                        self._parse_timestamp(revision["observed_at"]),
+                        revision["revision_id"],
+                    ),
+                    default=None,
+                )
                 result.append({
                     "event_id": row["event_id"],
                     "prediction_id": row["prediction_id"],
