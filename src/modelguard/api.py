@@ -159,4 +159,66 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
             raise HTTPException(status_code=404, detail="label not found")
         return result
 
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/monitoring/performance")
+    def monitoring_performance(
+        model_id: str,
+        model_version: str,
+        start: str,
+        end: str,
+        labels_as_of: str,
+        min_samples: int = 30,
+        positive_label: int = 1,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Evaluate a closed prediction window using only labels known by labels_as_of."""
+        authorize(authorization)
+        if not 1 <= min_samples <= 10000:
+            raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
+        try:
+            events = store.prediction_window(
+                model_id=model_id, model_version=model_version,
+                start=start, end=end, labels_as_of=labels_as_of,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        labeled = [event for event in events if event["label"] is not None]
+        result: dict[str, Any] = {
+            "model_id": model_id,
+            "model_version": model_version,
+            "window": {"start": start, "end_exclusive": end, "labels_as_of": labels_as_of},
+            "prediction_count": len(events),
+            "labeled_count": len(labeled),
+            "unlabeled_count": len(events) - len(labeled),
+            "minimum_labeled_samples": min_samples,
+            "status": "insufficient_evidence",
+            "reason": None,
+            "metrics": None,
+        }
+        if len(labeled) < min_samples:
+            result["reason"] = "not_enough_labels_available_as_of_evaluation_time"
+            return result
+        from modelguard.monitoring.performance import classification_metrics
+        try:
+            metrics = classification_metrics(
+                [event["label"] for event in labeled],
+                [event["prediction"] for event in labeled],
+                positive_label=positive_label,
+            )
+        except (TypeError, ValueError) as exc:
+            result["reason"] = "incompatible_or_invalid_classification_labels"
+            return result
+        result["status"] = "measured"
+        result["metrics"] = {
+            "count": metrics.count,
+            "accuracy": metrics.accuracy,
+            "precision": metrics.precision,
+            "recall": metrics.recall,
+            "f1": metrics.f1,
+            "true_positive": metrics.true_positive,
+            "false_positive": metrics.false_positive,
+            "true_negative": metrics.true_negative,
+            "false_negative": metrics.false_negative,
+        }
+        return result
+
     return app
