@@ -142,6 +142,14 @@ class SQLiteEventStore:
             )
         return True
 
+    def has_model_version(self, *, model_id: str, version: str) -> bool:
+        """Return whether a model/version identity is registered."""
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM model_versions WHERE model_id = ? AND version = ?",
+                (model_id, version),
+            ).fetchone() is not None
+
     def list_models(self) -> list[dict[str, Any]]:
         """Return registered model identities and their immutable version metadata."""
         with self._lock:
