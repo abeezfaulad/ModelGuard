@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from math import isfinite
 from contextlib import asynccontextmanager
@@ -373,11 +374,15 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
     ) -> dict[str, Any]:
         """Store aggregate feature histograms; raw feature rows are not accepted."""
         authorize(authorization)
+        if not payload.features or len(payload.features) > 500:
+            raise HTTPException(status_code=422, detail="features must contain between 1 and 500 aggregate feature profiles")
         for name, feature in payload.features.items():
+            if not isinstance(name, str) or not name or len(name) > 200:
+                raise HTTPException(status_code=422, detail="feature names must be non-empty strings of at most 200 characters")
             if not isinstance(feature, dict) or feature.get("kind") not in {"numeric", "categorical"}:
                 raise HTTPException(status_code=422, detail=f"feature {name!r} must define numeric or categorical counts")
             counts = feature.get("counts")
-            if not isinstance(counts, list) or not counts or any(type(value) is not int or value < 0 for value in counts):
+            if not isinstance(counts, list) or not counts or len(counts) > 1000 or any(type(value) is not int or value < 0 for value in counts):
                 raise HTTPException(status_code=422, detail=f"feature {name!r} counts must be non-negative integers")
             if sum(counts) == 0:
                 raise HTTPException(status_code=422, detail=f"feature {name!r} must contain observations")
@@ -536,6 +541,12 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
     ) -> dict[str, Any]:
         """Persist a traceable snapshot of supplied signal states and evidence references."""
         authorize(authorization)
+        if any(
+            not isinstance(reference, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", reference)
+            for reference in payload.evidence_refs
+        ):
+            raise HTTPException(status_code=422, detail="evidence_refs must be opaque identifiers, not free text")
         correlated = correlate_evidence(payload.signals)
         evidence = {
             "signals": correlated["signals"],
