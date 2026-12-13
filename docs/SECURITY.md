@@ -6,7 +6,7 @@ ModelGuard currently supports machine/service API credentials, role permissions,
 
 ## Bootstrap credential
 
-Set `MODELGUARD_API_KEY` to a long, random secret before starting the API. The value is used to bootstrap the owner credential for the configured workspace. Only its SHA-256 digest is stored in SQLite. Changing the environment secret rotates the bootstrap credential at application startup.
+Set `MODELGUARD_API_KEY` to a cryptographically random secret of at least 32 characters before starting the API. The value is used to bootstrap the owner credential for the configured workspace. Only its SHA-256 digest is stored in SQLite. Changing the environment secret rotates the bootstrap credential at application startup.
 
 Do not use a short or human-memorable bootstrap secret. Keep it in a deployment secret manager, restrict access to the process environment, and do not expose it in logs, shell history, source control or support tickets. Bind the local API to localhost unless it is protected by a separately hardened TLS ingress.
 
