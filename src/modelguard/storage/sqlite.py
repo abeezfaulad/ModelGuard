@@ -199,8 +199,13 @@ class SQLiteEventStore:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     def create_workspace(self, *, workspace_id: str, name: str, created_at: str) -> bool:
-        if any(not isinstance(v, str) or not v.strip() for v in (workspace_id, name, created_at)):
-            raise ValueError("workspace identity, name and timestamp must be non-empty")
+        if (
+            not isinstance(workspace_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", workspace_id)
+            or not isinstance(name, str) or not name.strip()
+            or not isinstance(created_at, str) or not created_at.strip()
+        ):
+            raise ValueError("workspace id must be a safe identifier and name/timestamp must be non-empty")
         with self._lock, self._connection:
             cursor = self._connection.execute(
                 "INSERT OR IGNORE INTO workspaces(workspace_id, name, created_at) VALUES (?, ?, ?)",
@@ -248,6 +253,12 @@ class SQLiteEventStore:
         self, *, credential_id: str, key_hash: str, workspace_id: str,
         role: str, created_at: str, expires_at: str | None = None,
     ) -> None:
+        if role not in {"owner", "admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported credential role")
+        if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
+            raise ValueError("credential key hash must be a SHA-256 hex digest")
+        if expires_at is not None:
+            self._parse_timestamp(expires_at)
         if not self.workspace_exists(workspace_id):
             raise LookupError("workspace not found")
         with self._lock, self._connection:
@@ -272,6 +283,15 @@ class SQLiteEventStore:
             if current >= expiry:
                 return None
         return dict(row)
+
+    def get_api_credential(self, *, credential_id: str, workspace_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT credential_id, role, created_at, expires_at, revoked_at "
+                "FROM api_credentials WHERE credential_id = ? AND workspace_id = ?",
+                (credential_id, workspace_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     def revoke_api_credential(
         self, *, credential_id: str, workspace_id: str, revoked_at: str,
