@@ -287,6 +287,11 @@ class SQLiteEventStore:
         self, *, workspace_id: str, occurred_at: str, actor_credential_id: str,
         action: str, target_id: str, details: dict[str, Any],
     ) -> int:
+        if not isinstance(details, dict):
+            raise ValueError("security audit details must be an object")
+        identity = (workspace_id, actor_credential_id, action, target_id, occurred_at)
+        if any(not isinstance(value, str) or not value.strip() for value in identity):
+            raise ValueError("security audit identity fields must be non-empty")
         details_json = self._json(details)
         previous = self._connection.execute(
             "SELECT entry_hash FROM security_audit_events "
