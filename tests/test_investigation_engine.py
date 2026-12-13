@@ -220,6 +220,27 @@ def test_audit_events_are_append_only_and_hash_chain_detects_tampering(tmp_path)
     store.register_model_version(
         model_id="m", version="v1", created_at="2026-12-11T00:00:00Z",
     )
+    store.save_investigation_policy(
+        model_id="m", model_version="v1", policy_id="p", policy_version="1",
+        created_at="2026-12-11T00:00:00Z",
+        policy={"classification_min_accuracy": 0.9},
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        store._connection.execute("UPDATE investigation_policies SET policy_json = '{}'")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        store._connection.execute("DELETE FROM investigation_policies")
+    store.record_investigation(
+        investigation_id="case", model_id="m", model_version="v1",
+        created_at="2026-12-11T00:00:00Z",
+        window_start="2026-12-10T00:00:00Z",
+        window_end="2026-12-11T00:00:00Z",
+        status="warning", rationale="drift signal",
+        evidence={"provenance": "test"},
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        store._connection.execute("UPDATE investigations SET status = 'healthy'")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        store._connection.execute("DELETE FROM investigations")
     store.record_audit_event(
         occurred_at="2026-12-11T00:00:00Z", actor="local_process",
         action="test.created", model_id="m", model_version="v1",
