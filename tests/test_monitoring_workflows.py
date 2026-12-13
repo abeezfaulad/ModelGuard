@@ -218,3 +218,40 @@ def test_operational_events_are_idempotent_and_bound_error_code_length(tmp_path)
     assert second.json()["inserted"] is False
     invalid = {**event, "event_id": "ops-raw", "error_code": "sensitive raw exception text " * 10}
     assert client.post("/api/v1/operational-events", json=invalid, headers=headers).status_code == 422
+
+
+def test_reference_profile_rejects_unhashable_categorical_categories(tmp_path):
+    client = _test_client(tmp_path / "events.db")
+    headers = {"Authorization": "Bearer secret"}
+    _register_model(client, headers)
+    response = client.post(
+        "/api/v1/models/fraud/versions/1/reference-profiles",
+        json={
+            "profile_id": "bad-categories",
+            "features": {
+                "segment": {
+                    "kind": "categorical",
+                    "categories": [["not-a-string"]],
+                    "counts": [10],
+                },
+            },
+        },
+        headers=headers,
+    )
+    assert response.status_code == 422
+
+
+def test_operational_event_timestamp_must_be_timezone_aware(tmp_path):
+    client = _test_client(tmp_path / "events.db")
+    headers = {"Authorization": "Bearer secret"}
+    _register_model(client, headers)
+    response = client.post(
+        "/api/v1/operational-events",
+        json={
+            "event_id": "ops-bad-time", "model_id": "fraud", "model_version": "1",
+            "component": "loader", "status": "ok",
+            "occurred_at": "2026-12-11T10:00:00",
+        },
+        headers=headers,
+    )
+    assert response.status_code == 422
