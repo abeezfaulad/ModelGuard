@@ -74,7 +74,7 @@ export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
 uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-Keep the API bound to localhost unless it is placed behind a properly secured deployment. Do not expose the unauthenticated local mode to a network. The API key is checked when supplied through the factory or environment variable.
+**Security warning:** the current API only enforces authentication when `api_key` or `MODELGUARD_API_KEY` is configured. If neither is set, API routes are unauthenticated. Bind to localhost for isolated development, always configure a strong random key, and do not expose this API to a network. This is a known security gap; production identity, RBAC and workspace isolation are not implemented.
 
 ### Python SDK
 
@@ -193,7 +193,7 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 - Retraining orchestration, MLflow integration, dashboard, distributed workers, cloud mode and staged rollouts remain roadmap work.
 - The historical local prototype has not been recovered or reconciled with this repository.
 
-See [the development roadmap](docs/ROADMAP.md) and [the safety model](docs/SAFETY_MODEL.md).
+See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), and [the threat model](docs/THREAT_MODEL.md).
 
 ## License
 
