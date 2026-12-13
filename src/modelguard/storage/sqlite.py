@@ -46,6 +46,26 @@ class SQLiteEventStore:
             );
             CREATE INDEX IF NOT EXISTS idx_api_credentials_workspace
                 ON api_credentials(workspace_id, credential_id);
+            CREATE TABLE IF NOT EXISTS security_audit_events (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                occurred_at TEXT NOT NULL,
+                actor_credential_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                previous_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL UNIQUE,
+                UNIQUE(workspace_id, audit_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_security_audit_workspace
+                ON security_audit_events(workspace_id, audit_id);
+            CREATE TRIGGER IF NOT EXISTS security_audit_no_update
+                BEFORE UPDATE ON security_audit_events
+                BEGIN SELECT RAISE(ABORT, 'security audit events are append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS security_audit_no_delete
+                BEFORE DELETE ON security_audit_events
+                BEGIN SELECT RAISE(ABORT, 'security audit events are append-only'); END;
             CREATE TABLE IF NOT EXISTS models (
                 model_id TEXT PRIMARY KEY,
                 workspace_id TEXT NOT NULL DEFAULT 'default' REFERENCES workspaces(workspace_id),
@@ -219,6 +239,110 @@ class SQLiteEventStore:
                     raise RegistryConflictError("workspace id already exists with different metadata")
                 return False
         return True
+
+    def create_workspace_with_credential(
+        self, *, workspace_id: str, name: str, created_at: str,
+        credential_id: str, key_hash: str, role: str = "admin",
+    ) -> None:
+        if (
+            not isinstance(workspace_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", workspace_id)
+            or not isinstance(name, str) or not name.strip()
+        ):
+            raise ValueError("workspace id must be a safe identifier and name must be non-empty")
+        if role not in {"admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported initial workspace role")
+        if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
+            raise ValueError("credential key hash must be a SHA-256 hex digest")
+        self._parse_timestamp(created_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._connection.execute(
+                "INSERT INTO workspaces(workspace_id, name, created_at) VALUES (?, ?, ?)",
+                (workspace_id, name, created_at),
+            )
+            self._connection.execute(
+                "INSERT INTO api_credentials "
+                "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
+                (credential_id, key_hash, workspace_id, role, created_at),
+            )
+
+    def record_security_audit_event(
+        self, *, workspace_id: str, occurred_at: str, actor_credential_id: str,
+        action: str, target_id: str, details: dict[str, Any],
+    ) -> int:
+        self._parse_timestamp(occurred_at)
+        if not isinstance(details, dict):
+            raise ValueError("security audit details must be an object")
+        values = (actor_credential_id, action, target_id)
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError("security audit identity fields must be non-empty")
+        details_json = self._json(details)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            previous = self._connection.execute(
+                "SELECT entry_hash FROM security_audit_events "
+                "WHERE workspace_id = ? ORDER BY audit_id DESC LIMIT 1",
+                (workspace_id,),
+            ).fetchone()
+            previous_hash = previous["entry_hash"] if previous else "0" * 64
+            canonical = self._json({
+                "workspace_id": workspace_id, "occurred_at": occurred_at,
+                "actor_credential_id": actor_credential_id, "action": action,
+                "target_id": target_id, "details": json.loads(details_json),
+                "previous_hash": previous_hash,
+            })
+            entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            cursor = self._connection.execute(
+                "INSERT INTO security_audit_events "
+                "(workspace_id, occurred_at, actor_credential_id, action, target_id, "
+                "details_json, previous_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (workspace_id, occurred_at, actor_credential_id, action, target_id,
+                 details_json, previous_hash, entry_hash),
+            )
+            return int(cursor.lastrowid)
+
+    def list_security_audit_events(
+        self, *, workspace_id: str, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT audit_id, occurred_at, actor_credential_id, action, target_id, "
+                "details_json, previous_hash, entry_hash FROM security_audit_events "
+                "WHERE workspace_id = ? ORDER BY audit_id DESC LIMIT ?",
+                (workspace_id, limit),
+            ).fetchall()
+        return [{
+            "audit_id": row["audit_id"], "occurred_at": row["occurred_at"],
+            "actor_credential_id": row["actor_credential_id"], "action": row["action"],
+            "target_id": row["target_id"], "details": json.loads(row["details_json"]),
+            "previous_hash": row["previous_hash"], "entry_hash": row["entry_hash"],
+        } for row in rows]
+
+    def verify_security_audit_chain(self, *, workspace_id: str) -> dict[str, Any]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT audit_id, workspace_id, occurred_at, actor_credential_id, action, "
+                "target_id, details_json, previous_hash, entry_hash "
+                "FROM security_audit_events WHERE workspace_id = ? ORDER BY audit_id",
+                (workspace_id,),
+            ).fetchall()
+        previous_hash = "0" * 64
+        for row in rows:
+            canonical = self._json({
+                "workspace_id": workspace_id, "occurred_at": row["occurred_at"],
+                "actor_credential_id": row["actor_credential_id"], "action": row["action"],
+                "target_id": row["target_id"], "details": json.loads(row["details_json"]),
+                "previous_hash": previous_hash,
+            })
+            expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if row["previous_hash"] != previous_hash or row["entry_hash"] != expected:
+                return {"valid": False, "event_count": len(rows), "broken_at": row["audit_id"]}
+            previous_hash = row["entry_hash"]
+        return {"valid": True, "event_count": len(rows), "broken_at": None}
 
     def workspace_exists(self, workspace_id: str) -> bool:
         with self._lock:
