@@ -74,7 +74,7 @@ export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
 uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-**Security warning:** the current API only enforces authentication when `api_key` or `MODELGUARD_API_KEY` is configured. If neither is set, API routes are unauthenticated. Bind to localhost for isolated development, always configure a strong random key, and do not expose this API to a network. This is a known security gap; production identity, RBAC and workspace isolation are not implemented.
+**Security warning:** the API now refuses to start unless `api_key` or `MODELGUARD_API_KEY` is configured. Unauthenticated operation is available only through the explicit `allow_unauthenticated=True` development/test opt-in and must never be exposed to a network. Production identity, RBAC and workspace isolation are not implemented.
 
 ### Python SDK
 
