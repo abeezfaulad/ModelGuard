@@ -235,7 +235,7 @@ def create_app(
         model_id: str, payload: ModelVersionIn,
         authorization: str | None = Header(default=None),
     ):
-        principal = authorize(authorization, permission="model:write", model_id=model_id)
+        authorize(authorization, permission="model:write", model_id=model_id)
         try:
             inserted = store.register_model_version(
                 model_id=model_id, version=payload.version,
@@ -259,7 +259,7 @@ def create_app(
 
     @app.post("/api/v1/predictions")
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        principal = authorize(authorization, permission="ingest:write", model_id=payload.model_id)
+        authorize(authorization, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.record_prediction(**data)
@@ -273,7 +273,7 @@ def create_app(
 
     @app.post("/api/v1/labels")
     def label(payload: LabelIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        principal = authorize(authorization, permission="ingest:write", model_id=payload.model_id)
+        authorize(authorization, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.attach_label(**data)
@@ -286,7 +286,7 @@ def create_app(
     @app.get("/api/v1/models/{model_id}/predictions/{prediction_id}/label")
     def latest_label(model_id: str, prediction_id: str,
                      authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         result = store.latest_label(model_id=model_id, prediction_id=prediction_id)
         if result is None:
             raise HTTPException(status_code=404, detail="label not found")
@@ -304,7 +304,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Evaluate a closed prediction window using only labels known by labels_as_of."""
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -369,7 +369,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Evaluate numeric regression predictions using delayed labels."""
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -423,7 +423,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Measure predicted-class confidence reliability against observed correctness."""
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -469,7 +469,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Store aggregate feature histograms; raw feature rows are not accepted."""
-        principal = authorize(authorization, permission="model:write", model_id=model_id)
+        authorize(authorization, permission="model:write", model_id=model_id)
         if not payload.features or len(payload.features) > 500:
             raise HTTPException(status_code=422, detail="features must contain between 1 and 500 aggregate feature profiles")
         for name, feature in payload.features.items():
@@ -516,7 +516,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Compare current aggregate feature counts with a versioned reference profile."""
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         profile = store.get_reference_profile(
             model_id=model_id, model_version=model_version, profile_id=payload.profile_id,
         )
@@ -572,7 +572,7 @@ def create_app(
         payload: OperationalEventIn,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="ingest:write", model_id=payload.model_id)
+        authorize(authorization, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.record_operational_event(**data)
@@ -589,7 +589,7 @@ def create_app(
         max_p95_latency_ms: float | None = None,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_events <= 100000:
             raise HTTPException(status_code=422, detail="min_events must be between 1 and 100000")
         if not 0 <= failure_rate_threshold <= 1:
@@ -687,7 +687,7 @@ def create_app(
         model_id: str, model_version: str, policy_id: str, policy_version: str,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         result = store.get_investigation_policy(
@@ -707,7 +707,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Recompute an investigation from one consistent persisted-data snapshot."""
-        principal = authorize(authorization, permission="investigation:write", model_id=payload.model_id)
+        authorize(authorization, permission="investigation:write", model_id=payload.model_id)
         if payload.performance_kind not in {"classification", "regression"}:
             raise HTTPException(status_code=422, detail="performance_kind must be classification or regression")
         try:
@@ -920,7 +920,7 @@ def create_app(
         model_id: str, model_version: str, limit: int = 100,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="audit:read", model_id=model_id)
+        authorize(authorization, permission="audit:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         if not 1 <= limit <= 1000:
@@ -931,7 +931,7 @@ def create_app(
 
     @app.get("/api/v1/audit/verify")
     def verify_audit_chain(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        principal = authorize(authorization, permission="audit:read")
+        authorize(authorization, permission="audit:read")
         return store.verify_audit_chain()
 
     @app.post("/api/v1/investigations", status_code=201)
@@ -940,7 +940,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Persist a traceable snapshot of supplied signal states and evidence references."""
-        principal = authorize(authorization, permission="investigation:write", model_id=payload.model_id)
+        authorize(authorization, permission="investigation:write", model_id=payload.model_id)
         if any(
             not isinstance(reference, str)
             or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", reference)
@@ -978,7 +978,7 @@ def create_app(
         model_id: str, model_version: str,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, permission="monitor:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         return {"investigations": store.list_investigations(
