@@ -393,3 +393,52 @@ def test_security_audit_events_are_append_only(tmp_path):
             )
     finally:
         store.close()
+
+
+def test_authenticated_api_requests_are_rate_limited_per_credential(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    client = TestClient(create_app(
+        str(tmp_path / "rate-limit.db"),
+        api_key="secret",
+        rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+    ))
+    headers = {"Authorization": "Bearer secret"}
+    assert client.get("/api/v1/models", headers=headers).status_code == 200
+    assert client.get("/api/v1/models", headers=headers).status_code == 200
+    limited = client.get("/api/v1/models", headers=headers)
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) >= 1
+
+
+def test_unauthenticated_api_requests_are_rate_limited_by_client_ip(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    client = TestClient(create_app(
+        str(tmp_path / "unauth-rate-limit.db"),
+        api_key="secret",
+        unauthenticated_rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+    ))
+    assert client.get("/api/v1/models").status_code == 401
+    assert client.get("/api/v1/models").status_code == 401
+    assert client.get("/api/v1/models").status_code == 429
+
+
+def test_rate_limit_configuration_rejects_invalid_values(tmp_path):
+    pytest.importorskip("fastapi")
+    from modelguard.api import create_app
+
+    with pytest.raises(ValueError, match="positive integers"):
+        create_app(
+            str(tmp_path / "bad-rate-limit.db"),
+            api_key="secret",
+            rate_limit_requests=0,
+        )
