@@ -463,3 +463,11 @@ def test_generated_api_key_is_verified_against_its_credential_id(tmp_path):
     assert client.get(
         "/api/v1/models", headers={"Authorization": f"Bearer {tampered}"},
     ).status_code == 401
+
+
+def test_api_rejects_short_bootstrap_secret(tmp_path):
+    pytest.importorskip("fastapi")
+    from modelguard.api import create_app
+
+    with pytest.raises(ValueError, match="at least 32 characters"):
+        create_app(str(tmp_path / "weak-bootstrap.db"), api_key="short-secret")
