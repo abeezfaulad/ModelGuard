@@ -57,8 +57,9 @@ This is a target plan, not a claim that every capability exists.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
 - [x] Workspace-scoped append-only security audit events for workspace and credential lifecycle actions.
 - [x] SQLite-backed fixed-window request limits per credential and unauthenticated client IP.
-- [ ] Human identity/OIDC/MFA, distributed ingress abuse controls and production secret-manager integration.
-- [ ] Human identity/SSO, MFA, secret-manager integration, rate limiting and production multi-tenant qualification.
+- [x] Optional OIDC RS256 access-token verification against configured HTTPS issuer, audience and JWKS.
+- [x] Workspace-scoped OIDC membership RBAC with audited grant/change/revoke and last-owner protection.
+- [ ] MFA enforcement/step-up claims, SAML/SCIM, multi-issuer trust, distributed ingress abuse controls and production secret-manager integration.
 
 ## Stage 6 — Release qualification
 - [ ] End-to-end reliability experiment.
