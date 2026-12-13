@@ -226,9 +226,11 @@ def test_audit_events_are_append_only_and_hash_chain_detects_tampering(tmp_path)
         policy={"classification_min_accuracy": 0.9},
     )
     with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-        store._connection.execute("UPDATE investigation_policies SET policy_json = '{}'")
+        with store._connection:
+            store._connection.execute("UPDATE investigation_policies SET policy_json = '{}'")
     with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-        store._connection.execute("DELETE FROM investigation_policies")
+        with store._connection:
+            store._connection.execute("DELETE FROM investigation_policies")
     store.record_investigation(
         investigation_id="case", model_id="m", model_version="v1",
         created_at="2026-12-11T00:00:00Z",
@@ -238,9 +240,11 @@ def test_audit_events_are_append_only_and_hash_chain_detects_tampering(tmp_path)
         evidence={"provenance": "test"},
     )
     with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-        store._connection.execute("UPDATE investigations SET status = 'healthy'")
+        with store._connection:
+            store._connection.execute("UPDATE investigations SET status = 'healthy'")
     with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-        store._connection.execute("DELETE FROM investigations")
+        with store._connection:
+            store._connection.execute("DELETE FROM investigations")
     store.record_audit_event(
         occurred_at="2026-12-11T00:00:00Z", actor="local_process",
         action="test.created", model_id="m", model_version="v1",
@@ -248,14 +252,13 @@ def test_audit_events_are_append_only_and_hash_chain_detects_tampering(tmp_path)
     )
     assert store.verify_audit_chain()["valid"] is True
     with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-        store._connection.execute("UPDATE audit_events SET action = 'tampered'")
+        with store._connection:
+            store._connection.execute("UPDATE audit_events SET action = 'tampered'")
     with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-        store._connection.execute("DELETE FROM audit_events")
-    store._connection.execute(
-        "DROP TRIGGER audit_events_no_update"
-    )
-    store._connection.execute(
-        "UPDATE audit_events SET action = 'tampered'"
-    )
+        with store._connection:
+            store._connection.execute("DELETE FROM audit_events")
+    with store._connection:
+        store._connection.execute("DROP TRIGGER audit_events_no_update")
+        store._connection.execute("UPDATE audit_events SET action = 'tampered'")
     assert store.verify_audit_chain()["valid"] is False
     store.close()
