@@ -74,7 +74,7 @@ export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
 uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service API keys, role permissions, revocation, expiry and API-boundary workspace isolation are implemented. This is not yet human identity/SSO, and the local SQLite deployment is not yet qualified for production multi-tenant hosting. Use a long random bootstrap secret and keep the API bound to localhost until deployment hardening is complete.
+**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service API keys, role permissions, revocation, expiry and API-boundary workspace isolation are implemented. This is not yet human identity/SSO, and the local SQLite deployment is not yet qualified for production multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters and keep the API bound to localhost until deployment hardening is complete.
 
 ### Python SDK
 
