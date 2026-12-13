@@ -207,3 +207,101 @@ def test_unauthenticated_mode_requires_explicit_opt_in(tmp_path, monkeypatch):
         str(tmp_path / "events.db"), allow_unauthenticated=True,
     ))
     assert client.get("/api/v1/models").status_code == 200
+
+
+def test_scoped_api_key_role_permissions_and_revocation(tmp_path):
+    client = _test_client(tmp_path / "security.db")
+    owner = {"Authorization": "Bearer secret"}
+    _register_model(client, owner)
+
+    issued = client.post(
+        "/api/v1/security/api-keys",
+        json={"role": "ingestor"},
+        headers=owner,
+    )
+    assert issued.status_code == 201
+    body = issued.json()
+    key = body["api_key"]
+    credential_id = body["credential_id"]
+    ingestor = {"Authorization": f"Bearer {key}"}
+
+    # A scoped ingestor can submit telemetry for its workspace but cannot
+    # mutate the model registry or mint further credentials.
+    event = {
+        "event_id": "evt-ingestor", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "pred-ingestor", "occurred_at": "2026-12-11T10:00:00Z",
+        "prediction": 1,
+    }
+    assert client.post("/api/v1/predictions", json=event, headers=ingestor).status_code == 200
+    assert client.post(
+        "/api/v1/models",
+        json={"model_id": "blocked", "display_name": "Blocked"},
+        headers=ingestor,
+    ).status_code == 403
+    assert client.post(
+        "/api/v1/security/api-keys", json={"role": "owner"}, headers=ingestor,
+    ).status_code == 403
+
+    revoked = client.delete(
+        f"/api/v1/security/api-keys/{credential_id}", headers=owner,
+    )
+    assert revoked.status_code == 200
+    assert client.get("/api/v1/models", headers=ingestor).status_code == 401
+
+
+def test_workspace_isolation_hides_foreign_models_and_filters_registry(tmp_path):
+    client = _test_client(tmp_path / "workspaces.db")
+    owner = {"Authorization": "Bearer secret"}
+    created = client.post(
+        "/api/v1/workspaces",
+        json={"workspace_id": "team-b", "name": "Team B"},
+        headers=owner,
+    )
+    assert created.status_code == 201
+    team_b_key = created.json()["initial_admin_api_key"]
+    team_b = {"Authorization": f"Bearer {team_b_key}"}
+
+    model = client.post(
+        "/api/v1/models",
+        json={"model_id": "team-b-model", "display_name": "Team B model"},
+        headers=team_b,
+    )
+    assert model.status_code == 201
+    assert [item["model_id"] for item in client.get("/api/v1/models", headers=team_b).json()["models"]] == ["team-b-model"]
+    assert client.get("/api/v1/models/team-b-model/predictions/nope/label", headers=owner).status_code == 404
+    assert client.get("/api/v1/models", headers=owner).json()["models"] == []
+
+
+def test_api_key_secret_is_not_persisted_in_plaintext(tmp_path):
+    from modelguard.storage import SQLiteEventStore
+
+    database = tmp_path / "hashed-keys.db"
+    client = _test_client(database)
+    owner = {"Authorization": "Bearer secret"}
+    response = client.post(
+        "/api/v1/security/api-keys",
+        json={"role": "reader"},
+        headers=owner,
+    )
+    assert response.status_code == 201
+    plaintext = response.json()["api_key"]
+    store = SQLiteEventStore(database)
+    try:
+        rows = store._connection.execute(
+            "SELECT key_hash FROM api_credentials"
+        ).fetchall()
+        assert plaintext not in [row["key_hash"] for row in rows]
+        assert all(len(row["key_hash"]) == 64 for row in rows)
+    finally:
+        store.close()
+
+
+def test_expired_api_key_cannot_authenticate(tmp_path):
+    client = _test_client(tmp_path / "expired.db")
+    owner = {"Authorization": "Bearer secret"}
+    issued = client.post(
+        "/api/v1/security/api-keys",
+        json={"role": "reader", "expires_at": "2000-01-01T00:00:00Z"},
+        headers=owner,
+    )
+    assert issued.status_code == 422
