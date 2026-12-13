@@ -17,6 +17,7 @@ try:
 except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
+from modelguard.oidc import OIDCAuthenticationError, OIDCVerifier
 from modelguard.storage import SQLiteEventStore
 from modelguard.security import (
     Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
@@ -133,6 +134,11 @@ class WorkspaceCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
 
+class WorkspaceMembershipIn(BaseModel):
+    subject: str = Field(min_length=1, max_length=255)
+    role: str = Field(min_length=1, max_length=32)
+
+
 def create_app(
     database: str = "modelguard.db",
     *,
@@ -143,9 +149,22 @@ def create_app(
     rate_limit_requests: int = 300,
     unauthenticated_rate_limit_requests: int = 30,
     rate_limit_window_seconds: int = 60,
+    oidc_issuer: str | None = None,
+    oidc_audience: str | None = None,
+    oidc_jwks_url: str | None = None,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
+    oidc_issuer = oidc_issuer or os.environ.get("MODELGUARD_OIDC_ISSUER")
+    oidc_audience = oidc_audience or os.environ.get("MODELGUARD_OIDC_AUDIENCE")
+    oidc_jwks_url = oidc_jwks_url or os.environ.get("MODELGUARD_OIDC_JWKS_URL")
+    oidc_values = (oidc_issuer, oidc_audience, oidc_jwks_url)
+    if any(value is not None for value in oidc_values) and not all(oidc_values):
+        raise ValueError("OIDC issuer, audience and JWKS URL must be configured together")
+    oidc_verifier = (
+        OIDCVerifier(issuer=oidc_issuer, audience=oidc_audience, jwks_url=oidc_jwks_url)
+        if all(oidc_values) else None
+    )
     if any(type(value) is not int or value < 1 for value in (
         rate_limit_requests, unauthenticated_rate_limit_requests, rate_limit_window_seconds,
     )):
@@ -160,6 +179,7 @@ def create_app(
             "MODELGUARD_API_KEY. For isolated tests only, explicitly set "
             "allow_unauthenticated=True."
         )
+    default_workspace_id = workspace_id
     store = SQLiteEventStore(database)
     store.create_workspace(workspace_id=workspace_id, name=workspace_name, created_at=_now())
     if expected_key is not None:
@@ -175,20 +195,52 @@ def create_app(
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
 
+    def authenticate_bearer(
+        supplied: str, selected_workspace: str | None,
+    ) -> dict[str, Any] | None:
+        if not supplied:
+            return None
+        try:
+            credential = store.authenticate_api_key(
+                key_hash=hash_api_key(supplied), now=_now(),
+                credential_id=api_key_id(supplied),
+            )
+        except (TypeError, ValueError):
+            credential = None
+        if credential is not None:
+            if selected_workspace and selected_workspace != credential["workspace_id"]:
+                return None
+            return credential
+        if oidc_verifier is None or selected_workspace is None:
+            return None
+        try:
+            claims = oidc_verifier.verify(supplied)
+        except OIDCAuthenticationError:
+            return None
+        membership = store.get_workspace_membership(
+            issuer=claims["iss"], subject=claims["sub"], workspace_id=selected_workspace,
+        )
+        if membership is None:
+            return None
+        identity_digest = hashlib.sha256(
+            (claims["iss"] + "\\0" + claims["sub"]).encode("utf-8")
+        ).hexdigest()[:32]
+        return {
+            "credential_id": "oidc:" + identity_digest,
+            "workspace_id": selected_workspace,
+            "role": membership["role"],
+            "is_oidc": True,
+        }
+
     @app.middleware("http")
     async def authenticate_before_body_validation(request: Request, call_next):
         if request.url.path.startswith("/api/v1/"):
             authorization = request.headers.get("Authorization", "")
             supplied = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+            selected_workspace = request.headers.get("X-ModelGuard-Workspace")
             credential = None
-            if supplied and not allow_unauthenticated:
-                try:
-                    credential = store.authenticate_api_key(
-                        key_hash=hash_api_key(supplied), now=_now(),
-                        credential_id=api_key_id(supplied),
-                    )
-                except (TypeError, ValueError):
-                    credential = None
+            if not allow_unauthenticated:
+                credential = authenticate_bearer(supplied, selected_workspace)
 
             if credential is not None:
                 subject = f"credential:{credential['credential_id']}"
@@ -223,24 +275,17 @@ def create_app(
         *,
         permission: str = "workspace:read",
         model_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> Principal:
         if allow_unauthenticated:
-            principal = Principal("unsafe-local", workspace_id, "owner", True)
+            principal = Principal("unsafe-local", workspace_id or default_workspace_id, "owner", True)
         else:
             supplied = ""
             if authorization and authorization.startswith("Bearer "):
                 supplied = authorization[7:].strip()
-            if not supplied:
-                raise HTTPException(status_code=401, detail="invalid API credentials")
-            try:
-                key_hash = hash_api_key(supplied)
-                credential = store.authenticate_api_key(
-                    key_hash=key_hash, now=_now(), credential_id=api_key_id(supplied),
-                )
-            except (TypeError, ValueError):
-                credential = None
+            credential = authenticate_bearer(supplied, workspace_id)
             if credential is None:
-                raise HTTPException(status_code=401, detail="invalid API credentials")
+                raise HTTPException(status_code=401, detail="invalid API credentials or workspace membership")
             principal = Principal(
                 credential["credential_id"], credential["workspace_id"], credential["role"],
                 credential["credential_id"] == "bootstrap",
