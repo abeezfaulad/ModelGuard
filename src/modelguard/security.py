@@ -69,6 +69,12 @@ def issue_api_key() -> tuple[str, str]:
     return f"mgk_{credential_id}_{secret}", credential_id
 
 
+def api_key_id(secret: str) -> str | None:
+    """Extract the public lookup identifier from a generated key, if present."""
+    match = KEY_RE.fullmatch(secret)
+    return match.group(1) if match else None
+
+
 def verify_key_hash(candidate: str, stored_hash: str) -> bool:
     """Constant-time digest comparison after credential-id indexed lookup."""
     return hmac.compare_digest(hash_api_key(candidate), stored_hash)
