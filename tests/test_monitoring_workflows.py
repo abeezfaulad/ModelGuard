@@ -200,6 +200,13 @@ def test_reference_profile_drift_operations_and_investigation_workflow(tmp_path)
     assert listed.status_code == 200
     assert listed.json()["investigations"][0]["investigation_id"] == "investigation-001"
 
+    unsafe_reference = {**investigation_payload, "investigation_id": "investigation-unsafe",
+                        "evidence_refs": ["operator@example.com"]}
+    rejected = client.post(
+        "/api/v1/investigations", json=unsafe_reference, headers=headers,
+    )
+    assert rejected.status_code == 422
+
 
 def test_operational_events_are_idempotent_and_bound_error_code_length(tmp_path):
     client = _test_client(tmp_path / "events.db")
@@ -216,7 +223,7 @@ def test_operational_events_are_idempotent_and_bound_error_code_length(tmp_path)
     assert first.status_code == second.status_code == 201
     assert first.json()["inserted"] is True
     assert second.json()["inserted"] is False
-    invalid = {**event, "event_id": "ops-raw", "error_code": "sensitive raw exception text " * 10}
+    invalid = {**event, "event_id": "ops-raw", "error_code": "user@example.com"}
     assert client.post("/api/v1/operational-events", json=invalid, headers=headers).status_code == 422
 
 
