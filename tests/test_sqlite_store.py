@@ -214,3 +214,67 @@ def test_credential_creation_rolls_back_if_security_audit_cannot_be_written():
         credential_id="orphan-key", workspace_id="default",
     ) is None
     assert store.list_security_audit_events(workspace_id="default") == []
+
+
+def test_workspace_membership_is_idempotent_audited_and_revocable():
+    store = make_store()
+    kwargs = {
+        "issuer": "https://identity.example.test/",
+        "subject": "user-1",
+        "workspace_id": "default",
+        "role": "reader",
+        "occurred_at": "2026-12-11T00:00:00Z",
+        "actor_credential_id": "bootstrap",
+    }
+    assert store.set_workspace_membership(**kwargs) is True
+    assert store.set_workspace_membership(**kwargs) is False
+    membership = store.get_workspace_membership(
+        issuer=kwargs["issuer"], subject=kwargs["subject"], workspace_id="default",
+    )
+    assert membership["role"] == "reader"
+    assert len(store.list_security_audit_events(workspace_id="default")) == 1
+    assert store.revoke_workspace_membership(
+        issuer=kwargs["issuer"], subject=kwargs["subject"],
+        workspace_id="default", occurred_at="2026-12-12T00:00:00Z",
+        actor_credential_id="bootstrap",
+    ) is True
+    assert store.get_workspace_membership(
+        issuer=kwargs["issuer"], subject=kwargs["subject"], workspace_id="default",
+    ) is None
+    assert store.verify_security_audit_chain(workspace_id="default")["valid"] is True
+
+
+def test_workspace_membership_prevents_removing_last_owner():
+    store = make_store()
+    issuer = "https://identity.example.test/"
+    store.set_workspace_membership(
+        issuer=issuer, subject="owner-1", workspace_id="default", role="owner",
+        occurred_at="2026-12-11T00:00:00Z", actor_credential_id="bootstrap",
+    )
+    with pytest.raises(ValueError, match="last active workspace owner"):
+        store.revoke_workspace_membership(
+            issuer=issuer, subject="owner-1", workspace_id="default",
+            occurred_at="2026-12-12T00:00:00Z", actor_credential_id="bootstrap",
+        )
+    with pytest.raises(ValueError, match="last active workspace owner"):
+        store.set_workspace_membership(
+            issuer=issuer, subject="owner-1", workspace_id="default", role="reader",
+            occurred_at="2026-12-12T00:00:00Z", actor_credential_id="bootstrap",
+        )
+
+
+def test_membership_roles_are_validated_and_workspace_scoped():
+    store = make_store()
+    store.create_workspace(
+        workspace_id="second", name="Second", created_at="2026-12-11T00:00:00Z",
+    )
+    with pytest.raises(ValueError, match="unsupported membership role"):
+        store.set_workspace_membership(
+            issuer="https://identity.example.test/", subject="user-1",
+            workspace_id="default", role="superuser",
+            occurred_at="2026-12-11T00:00:00Z", actor_credential_id="bootstrap",
+        )
+    assert store.get_workspace_membership(
+        issuer="https://identity.example.test/", subject="user-1",
+        workspace_id="second",
+    ) is None
