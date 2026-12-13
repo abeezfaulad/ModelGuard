@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 try:
-    from fastapi import FastAPI, Header, HTTPException
+    from fastapi import FastAPI, Header, HTTPException, Request
+    from fastapi.responses import JSONResponse
     from pydantic import BaseModel, Field
 except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
@@ -158,6 +159,23 @@ def create_app(
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
+
+    @app.middleware("http")
+    async def authenticate_before_body_validation(request: Request, call_next):
+        if request.url.path.startswith("/api/v1/") and not allow_unauthenticated:
+            authorization = request.headers.get("Authorization", "")
+            supplied = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+            if not supplied:
+                return JSONResponse(status_code=401, content={"detail": "invalid API credentials"})
+            try:
+                credential = store.authenticate_api_key(
+                    key_hash=hash_api_key(supplied), now=_now(),
+                )
+            except (TypeError, ValueError):
+                credential = None
+            if credential is None:
+                return JSONResponse(status_code=401, content={"detail": "invalid API credentials"})
+        return await call_next(request)
 
     def authorize(
         authorization: str | None,
