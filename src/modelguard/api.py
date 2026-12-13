@@ -304,8 +304,8 @@ def create_app(
         return {"status": "ok"}
 
     @app.post("/api/v1/models", status_code=201)
-    def register_model(payload: ModelIn, authorization: str | None = Header(default=None)):
-        principal = authorize(authorization, permission="model:write")
+    def register_model(payload: ModelIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
+        principal = authorize(authorization, workspace_id=workspace, permission="model:write")
         try:
             inserted = store.register_model(
                 model_id=payload.model_id, display_name=payload.display_name,
@@ -321,9 +321,9 @@ def create_app(
     @app.post("/api/v1/models/{model_id}/versions", status_code=201)
     def register_model_version(
         model_id: str, payload: ModelVersionIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ):
-        authorize(authorization, permission="model:write", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="model:write", model_id=model_id)
         try:
             inserted = store.register_model_version(
                 model_id=model_id, version=payload.version,
@@ -341,13 +341,13 @@ def create_app(
         }
 
     @app.get("/api/v1/models")
-    def list_models(authorization: str | None = Header(default=None)):
-        principal = authorize(authorization, permission="model:read")
+    def list_models(authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
+        principal = authorize(authorization, workspace_id=workspace, permission="model:read")
         return {"models": store.list_models(workspace_id=principal.workspace_id)}
 
     @app.post("/api/v1/predictions")
-    def prediction(payload: PredictionIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization, permission="ingest:write", model_id=payload.model_id)
+    def prediction(payload: PredictionIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
+        authorize(authorization, workspace_id=workspace, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.record_prediction(**data)
@@ -360,8 +360,8 @@ def create_app(
         return {"accepted": True, "inserted": inserted, "prediction_id": payload.prediction_id}
 
     @app.post("/api/v1/labels")
-    def label(payload: LabelIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization, permission="ingest:write", model_id=payload.model_id)
+    def label(payload: LabelIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
+        authorize(authorization, workspace_id=workspace, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.attach_label(**data)
@@ -373,8 +373,8 @@ def create_app(
 
     @app.get("/api/v1/models/{model_id}/predictions/{prediction_id}/label")
     def latest_label(model_id: str, prediction_id: str,
-                     authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+                     authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         result = store.latest_label(model_id=model_id, prediction_id=prediction_id)
         if result is None:
             raise HTTPException(status_code=404, detail="label not found")
@@ -389,10 +389,10 @@ def create_app(
         labels_as_of: str,
         min_samples: int = 30,
         positive_label: int = 1,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Evaluate a closed prediction window using only labels known by labels_as_of."""
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -454,10 +454,10 @@ def create_app(
     def monitoring_regression(
         model_id: str, model_version: str, start: str, end: str,
         labels_as_of: str, min_samples: int = 30,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Evaluate numeric regression predictions using delayed labels."""
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -508,10 +508,10 @@ def create_app(
     def monitoring_confidence(
         model_id: str, model_version: str, start: str, end: str,
         labels_as_of: str, min_samples: int = 30, bins: int = 10,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Measure predicted-class confidence reliability against observed correctness."""
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -554,10 +554,10 @@ def create_app(
     @app.post("/api/v1/models/{model_id}/versions/{model_version}/reference-profiles", status_code=201)
     def create_reference_profile(
         model_id: str, model_version: str, payload: ReferenceProfileIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Store aggregate feature histograms; raw feature rows are not accepted."""
-        authorize(authorization, permission="model:write", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="model:write", model_id=model_id)
         if not payload.features or len(payload.features) > 500:
             raise HTTPException(status_code=422, detail="features must contain between 1 and 500 aggregate feature profiles")
         for name, feature in payload.features.items():
@@ -601,10 +601,10 @@ def create_app(
     @app.post("/api/v1/models/{model_id}/versions/{model_version}/monitoring/drift")
     def monitoring_drift(
         model_id: str, model_version: str, payload: DriftCompareIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Compare current aggregate feature counts with a versioned reference profile."""
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         profile = store.get_reference_profile(
             model_id=model_id, model_version=model_version, profile_id=payload.profile_id,
         )
@@ -658,9 +658,9 @@ def create_app(
     @app.post("/api/v1/operational-events", status_code=201)
     def operational_event(
         payload: OperationalEventIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(authorization, permission="ingest:write", model_id=payload.model_id)
+        authorize(authorization, workspace_id=workspace, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.record_operational_event(**data)
@@ -675,9 +675,9 @@ def create_app(
         model_id: str, model_version: str, start: str, end: str,
         min_events: int = 1, failure_rate_threshold: float = 0.05,
         max_p95_latency_ms: float | None = None,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if not 1 <= min_events <= 100000:
             raise HTTPException(status_code=422, detail="min_events must be between 1 and 100000")
         if not 0 <= failure_rate_threshold <= 1:
@@ -724,9 +724,9 @@ def create_app(
     )
     def create_investigation_policy(
         model_id: str, model_version: str, payload: InvestigationPolicyIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="investigation:write", model_id=model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=model_id)
         policy = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         policy.pop("policy_id")
         policy.pop("policy_version")
@@ -773,9 +773,9 @@ def create_app(
     )
     def get_investigation_policy(
         model_id: str, model_version: str, policy_id: str, policy_version: str,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         result = store.get_investigation_policy(
@@ -792,10 +792,10 @@ def create_app(
     @app.post("/api/v1/investigations/evaluate", status_code=201)
     def evaluate_investigation(
         payload: EvidenceInvestigationIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Recompute an investigation from one consistent persisted-data snapshot."""
-        authorize(authorization, permission="investigation:write", model_id=payload.model_id)
+        authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=payload.model_id)
         if payload.performance_kind not in {"classification", "regression"}:
             raise HTTPException(status_code=422, detail="performance_kind must be classification or regression")
         try:
@@ -1006,9 +1006,9 @@ def create_app(
     @app.get("/api/v1/models/{model_id}/versions/{model_version}/audit")
     def list_audit_events(
         model_id: str, model_version: str, limit: int = 100,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(authorization, permission="audit:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="audit:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         if not 1 <= limit <= 1000:
@@ -1018,17 +1018,17 @@ def create_app(
         )}
 
     @app.get("/api/v1/audit/verify")
-    def verify_audit_chain(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization, permission="audit:read")
+    def verify_audit_chain(authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
+        authorize(authorization, workspace_id=workspace, permission="audit:read")
         return store.verify_audit_chain()
 
     @app.post("/api/v1/investigations", status_code=201)
     def create_investigation(
         payload: InvestigationIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Persist a traceable snapshot of supplied signal states and evidence references."""
-        authorize(authorization, permission="investigation:write", model_id=payload.model_id)
+        authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=payload.model_id)
         if any(
             not isinstance(reference, str)
             or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", reference)
@@ -1064,9 +1064,9 @@ def create_app(
     @app.get("/api/v1/models/{model_id}/versions/{model_version}/investigations")
     def list_investigations(
         model_id: str, model_version: str,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(authorization, permission="monitor:read", model_id=model_id)
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         return {"investigations": store.list_investigations(
@@ -1076,9 +1076,9 @@ def create_app(
     @app.post("/api/v1/security/api-keys", status_code=201)
     def create_api_key(
         payload: APIKeyCreateIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="credential:admin")
+        principal = authorize(authorization, workspace_id=workspace, permission="credential:admin")
         try:
             require_role(payload.role)
             if not ROLE_PERMISSIONS[payload.role].issubset(principal.permissions):
@@ -1108,15 +1108,15 @@ def create_app(
         }
 
     @app.get("/api/v1/security/api-keys")
-    def list_api_keys(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        principal = authorize(authorization, permission="credential:admin")
+    def list_api_keys(authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
+        principal = authorize(authorization, workspace_id=workspace, permission="credential:admin")
         return {"credentials": store.list_api_credentials(workspace_id=principal.workspace_id)}
 
     @app.delete("/api/v1/security/api-keys/{credential_id}")
     def revoke_api_key(
-        credential_id: str, authorization: str | None = Header(default=None),
+        credential_id: str, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="credential:admin")
+        principal = authorize(authorization, workspace_id=workspace, permission="credential:admin")
         if credential_id in {"bootstrap", principal.credential_id}:
             raise HTTPException(status_code=409, detail="cannot revoke the active or bootstrap credential")
         target = store.get_api_credential(
@@ -1140,9 +1140,9 @@ def create_app(
     @app.post("/api/v1/workspaces", status_code=201)
     def create_workspace(
         payload: WorkspaceCreateIn,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="workspace:admin")
+        principal = authorize(authorization, workspace_id=workspace, permission="workspace:admin")
         if principal.role != "owner":
             raise HTTPException(status_code=403, detail="only the bootstrap owner can create workspaces")
         try:
@@ -1173,9 +1173,9 @@ def create_app(
     @app.get("/api/v1/security/audit")
     def list_security_audit(
         limit: int = 100,
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="audit:read")
+        principal = authorize(authorization, workspace_id=workspace, permission="audit:read")
         try:
             events = store.list_security_audit_events(
                 workspace_id=principal.workspace_id, limit=limit,
@@ -1186,9 +1186,9 @@ def create_app(
 
     @app.get("/api/v1/security/audit/verify")
     def verify_security_audit(
-        authorization: str | None = Header(default=None),
+        authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, permission="audit:read")
+        principal = authorize(authorization, workspace_id=workspace, permission="audit:read")
         return store.verify_security_audit_chain(workspace_id=principal.workspace_id)
 
     return app
