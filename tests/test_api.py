@@ -124,6 +124,7 @@ def test_monitoring_performance_window_respects_label_as_of_and_reports_sufficie
 def test_monitoring_performance_requires_timezone_aware_window(tmp_path):
     client = _test_client(tmp_path / "events.db")
     headers = {"Authorization": "Bearer secret"}
+    _register_model(client, headers)
     response = client.get(
         "/api/v1/models/fraud/versions/1/monitoring/performance",
         params={
