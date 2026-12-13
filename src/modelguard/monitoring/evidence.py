@@ -124,3 +124,74 @@ def correlate_evidence(signals: Mapping[str, str]) -> dict[str, object]:
         status = "insufficient_evidence"
         rationale = "Required evidence is missing, inconclusive, or below configured sample sufficiency."
     return {"status": status, "rationale": rationale, "signals": dict(signals)}
+
+
+def compare_aggregate_profiles(
+    reference_features: Mapping[str, object],
+    current_features: Mapping[str, object],
+    *,
+    min_samples: int,
+    warning_psi: float,
+    critical_psi: float,
+) -> dict[str, object]:
+    """Compare privacy-safe, pre-aggregated feature histograms on fixed bins."""
+    if type(min_samples) is not int or min_samples < 1:
+        raise ValueError("min_samples must be a positive integer")
+    if (
+        not isfinite(warning_psi) or not isfinite(critical_psi)
+        or warning_psi < 0 or critical_psi < warning_psi
+    ):
+        raise ValueError("drift thresholds must be finite and critical_psi >= warning_psi")
+    if not isinstance(reference_features, Mapping) or not reference_features:
+        raise ValueError("reference profile must contain features")
+    if not isinstance(current_features, Mapping) or set(current_features) != set(reference_features):
+        raise ValueError("current feature names must exactly match reference profile")
+    results: dict[str, object] = {}
+    for name, reference in reference_features.items():
+        current = current_features[name]
+        if not isinstance(reference, Mapping) or not isinstance(current, Mapping):
+            raise ValueError(f"feature {name!r} must be an object")
+        kind = reference.get("kind")
+        if current.get("kind") != kind or kind not in {"numeric", "categorical"}:
+            raise ValueError(f"feature {name!r} kind does not match reference")
+        key = "edges" if kind == "numeric" else "categories"
+        if current.get(key) != reference.get(key):
+            raise ValueError(f"feature {name!r} must use the reference {key}")
+        reference_counts = reference.get("counts")
+        current_counts = current.get("counts")
+        if (
+            not isinstance(reference_counts, list) or not isinstance(current_counts, list)
+            or len(reference_counts) != len(current_counts)
+            or not reference_counts
+        ):
+            raise ValueError(f"feature {name!r} requires aligned count vectors")
+        try:
+            result = distribution_drift(reference_counts, current_counts)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"feature {name!r}: {exc}") from exc
+        if result["reference_count"] < min_samples or result["current_count"] < min_samples:
+            state = "insufficient_evidence"
+        elif result["psi"] >= critical_psi:
+            state = "high_shift"
+        elif result["psi"] >= warning_psi:
+            state = "drift_detected"
+        else:
+            state = "within_threshold"
+        results[str(name)] = {**result, "status": state}
+    states = [item["status"] for item in results.values()]
+    overall = (
+        "insufficient_evidence" if all(state == "insufficient_evidence" for state in states)
+        else "drift_detected" if any(state in {"drift_detected", "high_shift"} for state in states)
+        else "within_threshold" if all(state == "within_threshold" for state in states)
+        else "mixed_evidence"
+    )
+    return {
+        "status": overall,
+        "thresholds": {
+            "min_samples": min_samples,
+            "warning_psi": warning_psi,
+            "critical_psi": critical_psi,
+        },
+        "features": results,
+        "interpretation": "distribution shift is not proof of model-quality degradation",
+    }
