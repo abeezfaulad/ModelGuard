@@ -168,3 +168,19 @@ def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
     assert response.json()["status"] == "insufficient_evidence"
     assert response.json()["metrics"] is None
     assert response.json()["reason"] == "incompatible_or_invalid_binary_classification_labels"
+
+
+def test_monitoring_performance_distinguishes_unknown_version_from_empty_window(tmp_path):
+    client = _test_client(tmp_path / "events.db")
+    headers = {"Authorization": "Bearer secret"}
+    _register_model(client, headers)
+    response = client.get(
+        "/api/v1/models/fraud/versions/does-not-exist/monitoring/performance",
+        params={
+            "start": "2026-12-11T00:00:00Z",
+            "end": "2026-12-12T00:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+        },
+        headers=headers,
+    )
+    assert response.status_code == 404
