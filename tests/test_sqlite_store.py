@@ -195,3 +195,22 @@ def test_model_ownership_is_workspace_scoped():
     assert store.model_in_workspace(model_id="fraud", workspace_id="default") is True
     assert store.model_in_workspace(model_id="fraud", workspace_id="other") is False
     assert store.list_models(workspace_id="other") == []
+
+
+def test_credential_creation_rolls_back_if_security_audit_cannot_be_written():
+    from modelguard.security import hash_api_key
+
+    store = make_store()
+    with pytest.raises(ValueError, match="identity fields"):
+        store.create_api_credential_with_audit(
+            credential_id="orphan-key",
+            key_hash=hash_api_key("orphan-secret"),
+            workspace_id="default",
+            role="reader",
+            created_at="2026-12-11T00:00:00Z",
+            actor_credential_id="",
+        )
+    assert store.get_api_credential(
+        credential_id="orphan-key", workspace_id="default",
+    ) is None
+    assert store.list_security_audit_events(workspace_id="default") == []
