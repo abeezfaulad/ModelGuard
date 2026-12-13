@@ -29,3 +29,8 @@ def test_regression_metrics():
 def test_invalid_regression_input(values):
     with pytest.raises(ValueError):
         regression_metrics(*values)
+
+
+def test_regression_metrics_reject_finite_inputs_that_overflow_errors():
+    with pytest.raises(ValueError, match="finite"):
+        regression_metrics([1e308], [-1e308])

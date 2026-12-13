@@ -6,7 +6,7 @@ caller is responsible for choosing a valid temporal evaluation window.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import sqrt
+from math import isfinite, sqrt
 from typing import Hashable, Sequence
 
 
@@ -57,6 +57,14 @@ def regression_metrics(y_true: Sequence[float], y_pred: Sequence[float]) -> Regr
     if any(not (abs(a) < float("inf") and abs(b) < float("inf")) for a, b in pairs):
         raise ValueError("values must be finite")
     errors = [a - b for a, b in pairs]
-    mse = sum(e * e for e in errors) / len(errors)
-    return RegressionMetrics(len(errors), sum(abs(e) for e in errors) / len(errors),
-                              mse, sqrt(mse))
+    if any(not isfinite(error) for error in errors):
+        raise ValueError("prediction errors must be finite")
+    squared_errors = [error * error for error in errors]
+    if any(not isfinite(error) for error in squared_errors):
+        raise ValueError("squared prediction errors must be finite")
+    mae = sum(abs(error) for error in errors) / len(errors)
+    mse = sum(squared_errors) / len(errors)
+    rmse = sqrt(mse)
+    if not all(isfinite(value) for value in (mae, mse, rmse)):
+        raise ValueError("regression metrics must be finite")
+    return RegressionMetrics(len(errors), mae, mse, rmse)

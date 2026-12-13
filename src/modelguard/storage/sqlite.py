@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from threading import RLock
@@ -59,6 +60,43 @@ class SQLiteEventStore:
                 label_json TEXT NOT NULL,
                 observed_at TEXT NOT NULL,
                 source TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS reference_profiles (
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                features_json TEXT NOT NULL,
+                PRIMARY KEY(model_id, model_version, profile_id),
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS operational_events (
+                event_id TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                component TEXT NOT NULL,
+                status TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                latency_ms REAL,
+                error_code TEXT,
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
+            CREATE INDEX IF NOT EXISTS idx_operational_model_time
+                ON operational_events(model_id, model_version, occurred_at);
+            CREATE TABLE IF NOT EXISTS investigations (
+                investigation_id TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
             );
             CREATE INDEX IF NOT EXISTS idx_prediction_model_time
                 ON prediction_events(model_id, occurred_at);
@@ -337,6 +375,163 @@ class SQLiteEventStore:
                     "label_revision": latest["revision_id"] if latest else None,
                 })
         return result
+
+    def save_reference_profile(
+        self, *, model_id: str, model_version: str, profile_id: str,
+        created_at: str, features: dict[str, Any],
+    ) -> bool:
+        """Persist caller-supplied aggregate reference counts, never raw feature rows."""
+        if any(not isinstance(value, str) or not value.strip()
+               for value in (model_id, model_version, profile_id, created_at)):
+            raise ValueError("profile identity and timestamp must be non-empty strings")
+        if not isinstance(features, dict) or not features:
+            raise ValueError("features must be a non-empty object")
+        payload = self._json(features)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version is not registered")
+            row = self._connection.execute(
+                "SELECT features_json FROM reference_profiles "
+                "WHERE model_id = ? AND model_version = ? AND profile_id = ?",
+                (model_id, model_version, profile_id),
+            ).fetchone()
+            if row is not None:
+                if row["features_json"] == payload:
+                    return False
+                raise RegistryConflictError("reference profile identity already exists with different content")
+            self._connection.execute(
+                "INSERT INTO reference_profiles VALUES (?, ?, ?, ?, ?)",
+                (model_id, model_version, profile_id, created_at, payload),
+            )
+        return True
+
+    def get_reference_profile(
+        self, *, model_id: str, model_version: str, profile_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT created_at, features_json FROM reference_profiles "
+                "WHERE model_id = ? AND model_version = ? AND profile_id = ?",
+                (model_id, model_version, profile_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"created_at": row["created_at"], "features": json.loads(row["features_json"])}
+
+    def record_operational_event(
+        self, *, event_id: str, model_id: str, model_version: str,
+        component: str, status: str, occurred_at: str,
+        latency_ms: float | None = None, error_code: str | None = None,
+    ) -> bool:
+        """Persist bounded operational metadata without raw exception messages."""
+        if any(not isinstance(value, str) or not value.strip()
+               for value in (event_id, model_id, model_version, component, occurred_at)):
+            raise ValueError("event identity, component and timestamp must be non-empty strings")
+        if status not in {"ok", "degraded", "failed"}:
+            raise ValueError("status must be ok, degraded or failed")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", component):
+            raise ValueError("component must be a short opaque identifier")
+        if error_code is not None and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", error_code):
+            raise ValueError("error_code must be a short opaque code, not free text")
+        self._parse_timestamp(occurred_at)
+        if latency_ms is not None and (
+            isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float))
+            or not 0 <= latency_ms < float("inf")
+        ):
+            raise ValueError("latency_ms must be finite and non-negative")
+        if error_code is not None and (not isinstance(error_code, str) or len(error_code) > 100):
+            raise ValueError("error_code must be a string of at most 100 characters")
+        values = (model_id, model_version, component, status, occurred_at, latency_ms, error_code)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            existing = self._connection.execute(
+                "SELECT model_id, model_version, component, status, occurred_at, latency_ms, error_code "
+                "FROM operational_events WHERE event_id = ?", (event_id,),
+            ).fetchone()
+            if existing is not None:
+                if tuple(existing) == values:
+                    return False
+                raise EventConflictError("operational event_id already exists with different content")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version is not registered")
+            self._connection.execute(
+                "INSERT INTO operational_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (event_id, *values),
+            )
+        return True
+
+    def operational_window(
+        self, *, model_id: str, model_version: str, start: str, end: str,
+    ) -> list[dict[str, Any]]:
+        start_dt = self._parse_timestamp(start)
+        end_dt = self._parse_timestamp(end)
+        if start_dt >= end_dt:
+            raise ValueError("start must be earlier than end")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT event_id, component, status, occurred_at, latency_ms, error_code "
+                "FROM operational_events WHERE model_id = ? AND model_version = ?",
+                (model_id, model_version),
+            ).fetchall()
+        result = []
+        for row in rows:
+            occurred = self._parse_timestamp(row["occurred_at"])
+            if start_dt <= occurred < end_dt:
+                result.append(dict(row))
+        return result
+
+    def record_investigation(
+        self, *, investigation_id: str, model_id: str, model_version: str,
+        created_at: str, window_start: str, window_end: str,
+        status: str, rationale: str, evidence: dict[str, Any],
+    ) -> bool:
+        if status not in {"healthy", "warning", "degraded", "insufficient_evidence"}:
+            raise ValueError("invalid investigation status")
+        start_dt = self._parse_timestamp(window_start)
+        end_dt = self._parse_timestamp(window_end)
+        self._parse_timestamp(created_at)
+        if start_dt >= end_dt:
+            raise ValueError("investigation window_start must be earlier than window_end")
+        if not isinstance(evidence, dict):
+            raise ValueError("evidence must be an object")
+        payload = self._json(evidence)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version is not registered")
+            existing = self._connection.execute(
+                "SELECT model_id, model_version, window_start, window_end, status, rationale, evidence_json "
+                "FROM investigations WHERE investigation_id = ?", (investigation_id,),
+            ).fetchone()
+            values = (model_id, model_version, window_start, window_end, status, rationale, payload)
+            if existing is not None:
+                if tuple(existing) == values:
+                    return False
+                raise EventConflictError("investigation_id already exists with different content")
+            self._connection.execute(
+                "INSERT INTO investigations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (investigation_id, model_id, model_version, created_at,
+                 window_start, window_end, status, rationale, payload),
+            )
+        return True
+
+    def list_investigations(
+        self, *, model_id: str, model_version: str,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT investigation_id, created_at, window_start, window_end, status, rationale, evidence_json "
+                "FROM investigations WHERE model_id = ? AND model_version = ? ORDER BY created_at DESC",
+                (model_id, model_version),
+            ).fetchall()
+        return [{
+            "investigation_id": row["investigation_id"],
+            "created_at": row["created_at"],
+            "window": {"start": row["window_start"], "end": row["window_end"]},
+            "status": row["status"], "rationale": row["rationale"],
+            "evidence": json.loads(row["evidence_json"]),
+        } for row in rows]
 
     def close(self) -> None:
         with self._lock:
