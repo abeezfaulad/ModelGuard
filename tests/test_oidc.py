@@ -4,11 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 
-jwt = pytest.importorskip("jwt")
-cryptography = pytest.importorskip("cryptography")
-from cryptography.hazmat.primitives.asymmetric import rsa
-
 from modelguard.oidc import OIDCAuthenticationError, OIDCConfigurationError, OIDCVerifier
+
+
+jwt = pytest.importorskip("jwt")
+rsa = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.rsa")
 
 
 def _keys(monkeypatch):
@@ -78,7 +78,7 @@ def test_oidc_verifier_rejects_non_rs256_algorithm(monkeypatch):
             "iat": int(time.time()),
             "exp": int(time.time()) + 300,
         },
-        "not-a-valid-rsa-secret",
+        "not-a-valid-rsa-secret-with-at-least-32-bytes",
         algorithm="HS256",
     )
     with pytest.raises(OIDCAuthenticationError):
