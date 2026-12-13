@@ -429,6 +429,7 @@ class SQLiteEventStore:
             raise ValueError("event identity, component and timestamp must be non-empty strings")
         if status not in {"ok", "degraded", "failed"}:
             raise ValueError("status must be ok, degraded or failed")
+        self._parse_timestamp(occurred_at)
         if latency_ms is not None and (
             isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float))
             or not 0 <= latency_ms < float("inf")
