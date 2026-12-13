@@ -113,3 +113,42 @@ def test_existing_event_database_is_migrated_without_losing_identity(tmp_path):
     assert store.latest_label(
         model_id="legacy-model", prediction_id="legacy-prediction"
     ) is None
+
+
+def test_prediction_window_excludes_future_labels_and_uses_latest_known_revision():
+    store = make_store()
+    record(store)
+    # Simulate out-of-order label delivery: the later observation arrives first.
+    store.attach_label(
+        model_id="fraud", prediction_id="pred-1", label=1,
+        observed_at="2026-12-14T12:00:00Z", source="later-correction",
+    )
+    store.attach_label(
+        model_id="fraud", prediction_id="pred-1", label=0,
+        observed_at="2026-12-12T12:00:00Z",
+    )
+    events = store.prediction_window(
+        model_id="fraud", model_version="1.0",
+        start="2026-12-11T00:00:00+00:00",
+        end="2026-12-12T00:00:00+00:00",
+        labels_as_of="2026-12-13T00:00:00+00:00",
+    )
+    assert len(events) == 1
+    assert events[0]["label"] == 0
+    assert events[0]["label_revision"] == 2
+
+
+def test_prediction_window_validates_timezone_and_order():
+    store = make_store()
+    with pytest.raises(ValueError, match="timezone"):
+        store.prediction_window(
+            model_id="fraud", model_version="1.0",
+            start="2026-12-11T00:00:00", end="2026-12-12T00:00:00Z",
+            labels_as_of="2026-12-13T00:00:00Z",
+        )
+    with pytest.raises(ValueError, match="earlier"):
+        store.prediction_window(
+            model_id="fraud", model_version="1.0",
+            start="2026-12-12T00:00:00Z", end="2026-12-11T00:00:00Z",
+            labels_as_of="2026-12-13T00:00:00Z",
+        )

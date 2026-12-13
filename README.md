@@ -180,3 +180,27 @@ See [the development roadmap](docs/ROADMAP.md) and [the safety model](docs/SAFET
 ## License
 
 Apache-2.0.
+
+
+### Historical delayed-label performance windows
+
+The authenticated monitoring endpoint evaluates predictions in a timezone-aware
+half-open interval `[start, end)`. Labels are selected only when their
+`observed_at` timestamp is no later than the explicit `labels_as_of` cutoff.
+This prevents later-arriving labels or corrections from leaking into a past
+evaluation. Responses distinguish prediction, labeled, and unlabeled counts.
+If fewer than `min_samples` labels are available (default 30), the response is
+`insufficient_evidence` and metrics are omitted.
+
+```http
+GET /api/v1/models/{model_id}/versions/{model_version}/monitoring/performance
+    ?start=2026-12-01T00:00:00Z
+    &end=2026-12-02T00:00:00Z
+    &labels_as_of=2026-12-05T00:00:00Z
+    &min_samples=30
+Authorization: Bearer <api-key>
+```
+
+This initial endpoint reports binary classification metrics only. It does not
+infer degradation, trigger retraining, or authorize deployment. Callers must
+choose an evaluation window and positive label appropriate to their task.
