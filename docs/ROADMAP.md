@@ -10,12 +10,14 @@ This is a target plan, not a claim that every capability exists.
 - [ ] Record architecture decisions and threat model.
 
 ## Stage 1 — Monitoring
-- [ ] Versioned reference profiles and feature schemas.
+- [x] Versioned aggregate reference profiles with numeric edges and categorical category counts.
+- [ ] Feature schema registry and automated feature extraction from external adapters.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
 - [ ] Historical windows and uncertainty reporting.
 - [ ] Delayed-label association and correction semantics.
-- [ ] Classification/regression metrics and calibration.
+- [x] Binary classification and regression window metrics with delayed-label cutoffs.
+- [x] Predicted-class confidence reliability (ECE/Brier); positive-class probability-vector calibration remains open.
 - [ ] Durable event store and idempotent ingestion.
 
 ## Stage 2 — Integration
@@ -24,10 +26,14 @@ This is a target plan, not a claim that every capability exists.
 - [ ] Redaction, exclusion, retention, and model adapters.
 
 ## Stage 3 — Investigation
-- [ ] Cross-signal correlation and evidence provenance.
+- [x] Conservative correlation of supplied performance, drift and operations signal states; drift alone cannot produce degraded status.
+- [x] Persisted investigation snapshots with evidence references and explicit caller-supplied provenance.
+- [ ] Independent source recomputation, evidence provenance verification and policy-managed thresholds.
 - [ ] Separate measured facts from hypotheses.
-- [ ] Configurable policies with unknown/inconclusive states.
-- [ ] Alerts and audit records.
+- [x] Monitoring endpoints distinguish measured, warning/shift and insufficient-evidence states.
+- [ ] Persisted workspace policies and full warning/degraded/healthy decision governance.
+- [x] Initial investigation history and operational event persistence.
+- [ ] Alert delivery, actor identity, append-only audit log and notification routing.
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining.
