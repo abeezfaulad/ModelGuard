@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -98,6 +99,38 @@ class SQLiteEventStore:
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
             );
+            CREATE TABLE IF NOT EXISTS investigation_policies (
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                policy_id TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                policy_json TEXT NOT NULL,
+                PRIMARY KEY(model_id, model_version, policy_id, policy_version),
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                previous_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL UNIQUE
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_model_order
+                ON audit_events(model_id, model_version, audit_id);
+            CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+                BEFORE UPDATE ON audit_events
+                BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+                BEFORE DELETE ON audit_events
+                BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
             CREATE INDEX IF NOT EXISTS idx_prediction_model_time
                 ON prediction_events(model_id, occurred_at);
             CREATE INDEX IF NOT EXISTS idx_label_event
@@ -532,6 +565,170 @@ class SQLiteEventStore:
             "status": row["status"], "rationale": row["rationale"],
             "evidence": json.loads(row["evidence_json"]),
         } for row in rows]
+
+    def save_investigation_policy(
+        self, *, model_id: str, model_version: str, policy_id: str,
+        policy_version: str, created_at: str, policy: dict[str, Any],
+    ) -> bool:
+        """Store immutable, versioned investigation thresholds."""
+        if any(
+            not isinstance(value, str) or not value.strip()
+            for value in (model_id, model_version, policy_id, policy_version, created_at)
+        ):
+            raise ValueError("policy identity and timestamp must be non-empty strings")
+        self._parse_timestamp(created_at)
+        if not isinstance(policy, dict) or not policy:
+            raise ValueError("policy must be a non-empty object")
+        payload = self._json(policy)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version is not registered")
+            existing = self._connection.execute(
+                "SELECT policy_json FROM investigation_policies "
+                "WHERE model_id = ? AND model_version = ? AND policy_id = ? AND policy_version = ?",
+                (model_id, model_version, policy_id, policy_version),
+            ).fetchone()
+            if existing is not None:
+                if existing["policy_json"] == payload:
+                    return False
+                raise RegistryConflictError("policy identity/version already exists with different content")
+            self._connection.execute(
+                "INSERT INTO investigation_policies VALUES (?, ?, ?, ?, ?, ?)",
+                (model_id, model_version, policy_id, policy_version, created_at, payload),
+            )
+        return True
+
+    def get_investigation_policy(
+        self, *, model_id: str, model_version: str,
+        policy_id: str, policy_version: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT created_at, policy_json FROM investigation_policies "
+                "WHERE model_id = ? AND model_version = ? AND policy_id = ? AND policy_version = ?",
+                (model_id, model_version, policy_id, policy_version),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"created_at": row["created_at"], "policy": json.loads(row["policy_json"])}
+
+    def investigation_inputs(
+        self, *, model_id: str, model_version: str, policy_id: str,
+        policy_version: str, profile_id: str, start: str, end: str,
+        labels_as_of: str,
+    ) -> dict[str, Any]:
+        """Read policy, profile and both event windows from one SQLite snapshot."""
+        with self._lock:
+            self._connection.execute("BEGIN")
+            try:
+                if not self.has_model_version(model_id=model_id, version=model_version):
+                    raise LookupError("model version is not registered")
+                policy = self.get_investigation_policy(
+                    model_id=model_id, model_version=model_version,
+                    policy_id=policy_id, policy_version=policy_version,
+                )
+                if policy is None:
+                    raise LookupError("investigation policy version not found")
+                profile = self.get_reference_profile(
+                    model_id=model_id, model_version=model_version, profile_id=profile_id,
+                )
+                if profile is None:
+                    raise LookupError("reference profile not found")
+                predictions = self.prediction_window(
+                    model_id=model_id, model_version=model_version,
+                    start=start, end=end, labels_as_of=labels_as_of,
+                )
+                operations = self.operational_window(
+                    model_id=model_id, model_version=model_version, start=start, end=end,
+                )
+                return {
+                    "policy": policy, "profile": profile,
+                    "predictions": predictions, "operations": operations,
+                }
+            finally:
+                if self._connection.in_transaction:
+                    self._connection.rollback()
+
+    def record_audit_event(
+        self, *, occurred_at: str, actor: str, action: str,
+        model_id: str, model_version: str, entity_type: str,
+        entity_id: str, details: dict[str, Any],
+    ) -> int:
+        """Append a hash-linked audit event; updates and deletes are blocked by triggers."""
+        self._parse_timestamp(occurred_at)
+        strings = (actor, action, model_id, model_version, entity_type, entity_id)
+        if any(not isinstance(value, str) or not value.strip() for value in strings):
+            raise ValueError("audit identity fields must be non-empty strings")
+        if not isinstance(details, dict):
+            raise ValueError("audit details must be an object")
+        details_json = self._json(details)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            previous = self._connection.execute(
+                "SELECT entry_hash FROM audit_events ORDER BY audit_id DESC LIMIT 1"
+            ).fetchone()
+            previous_hash = previous["entry_hash"] if previous else "0" * 64
+            canonical = self._json({
+                "occurred_at": occurred_at, "actor": actor, "action": action,
+                "model_id": model_id, "model_version": model_version,
+                "entity_type": entity_type, "entity_id": entity_id,
+                "details": json.loads(details_json), "previous_hash": previous_hash,
+            })
+            entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            cursor = self._connection.execute(
+                "INSERT INTO audit_events "
+                "(occurred_at, actor, action, model_id, model_version, entity_type, entity_id, "
+                "details_json, previous_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (occurred_at, actor, action, model_id, model_version, entity_type,
+                 entity_id, details_json, previous_hash, entry_hash),
+            )
+            return int(cursor.lastrowid)
+
+    def list_audit_events(
+        self, *, model_id: str, model_version: str, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT audit_id, occurred_at, actor, action, entity_type, entity_id, "
+                "details_json, previous_hash, entry_hash FROM audit_events "
+                "WHERE model_id = ? AND model_version = ? ORDER BY audit_id DESC LIMIT ?",
+                (model_id, model_version, limit),
+            ).fetchall()
+        return [{
+            "audit_id": row["audit_id"], "occurred_at": row["occurred_at"],
+            "actor": row["actor"], "action": row["action"],
+            "entity_type": row["entity_type"], "entity_id": row["entity_id"],
+            "details": json.loads(row["details_json"]),
+            "previous_hash": row["previous_hash"], "entry_hash": row["entry_hash"],
+        } for row in rows]
+
+    def verify_audit_chain(self) -> dict[str, Any]:
+        """Verify the complete append-only audit hash chain."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT audit_id, occurred_at, actor, action, model_id, model_version, "
+                "entity_type, entity_id, details_json, previous_hash, entry_hash "
+                "FROM audit_events ORDER BY audit_id"
+            ).fetchall()
+        previous_hash = "0" * 64
+        for row in rows:
+            if row["previous_hash"] != previous_hash:
+                return {"valid": False, "event_count": len(rows), "broken_at": row["audit_id"]}
+            canonical = self._json({
+                "occurred_at": row["occurred_at"], "actor": row["actor"],
+                "action": row["action"], "model_id": row["model_id"],
+                "model_version": row["model_version"], "entity_type": row["entity_type"],
+                "entity_id": row["entity_id"], "details": json.loads(row["details_json"]),
+                "previous_hash": previous_hash,
+            })
+            expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if row["entry_hash"] != expected:
+                return {"valid": False, "event_count": len(rows), "broken_at": row["audit_id"]}
+            previous_hash = row["entry_hash"]
+        return {"valid": True, "event_count": len(rows), "broken_at": None}
 
     def close(self) -> None:
         with self._lock:
