@@ -27,7 +27,7 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | Distribution statistics | Two-sample empirical KS distance and 1-D Wasserstein distance |
 | Performance | Delayed-label binary classification and regression windows; predicted-class confidence reliability |
 | Model registry | SQLite model identities and immutable versions; conflicting identity reuse is rejected |\n| Event storage | SQLite prediction events, idempotency, delayed-label revision history, aggregate reference profiles, operational events and investigation snapshots |
-| API | Optional FastAPI model/version registration, registry listing, prediction/label ingestion and label lookup |
+| API | Optional FastAPI registry, prediction/label ingestion, historical performance, confidence, reference-profile drift, operations and investigations |
 | SDK | Standard-library synchronous Python client |
 | Decisions | Evidence-aware conservative intervention policy |
 | Candidate gate | Metric thresholds, regression tolerances and minimum sample size |
