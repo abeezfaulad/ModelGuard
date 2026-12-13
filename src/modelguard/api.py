@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from math import isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -16,6 +17,7 @@ except ImportError as exc:  # pragma: no cover - exercised in minimal installs
 
 from modelguard.storage import SQLiteEventStore
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
+from modelguard.monitoring.evidence import confidence_reliability, correlate_evidence, distribution_drift
 
 
 def _now() -> str:
@@ -49,6 +51,40 @@ class LabelIn(BaseModel):
     label: Any
     observed_at: str = Field(min_length=1, max_length=64)
     source: str = Field(default="ground-truth", min_length=1, max_length=200)
+
+
+class ReferenceProfileIn(BaseModel):
+    profile_id: str = Field(min_length=1, max_length=200)
+    features: dict[str, Any]
+
+
+class DriftCompareIn(BaseModel):
+    profile_id: str = Field(min_length=1, max_length=200)
+    current_features: dict[str, Any]
+    min_samples: int = Field(default=30, ge=1, le=100000)
+    warning_psi: float = Field(default=0.1, ge=0)
+    critical_psi: float = Field(default=0.25, ge=0)
+
+
+class OperationalEventIn(BaseModel):
+    event_id: str = Field(min_length=1, max_length=200)
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    component: str = Field(min_length=1, max_length=100)
+    status: str
+    occurred_at: str = Field(min_length=1, max_length=64)
+    latency_ms: float | None = Field(default=None, ge=0)
+    error_code: str | None = Field(default=None, max_length=100)
+
+
+class InvestigationIn(BaseModel):
+    investigation_id: str = Field(min_length=1, max_length=200)
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    window_start: str = Field(min_length=1, max_length=64)
+    window_end: str = Field(min_length=1, max_length=64)
+    signals: dict[str, str]
+    evidence_refs: list[str] = Field(default_factory=list)
 
 
 def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -> FastAPI:
@@ -228,5 +264,308 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
             "false_negative": metrics.false_negative,
         }
         return result
+
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/monitoring/regression")
+    def monitoring_regression(
+        model_id: str, model_version: str, start: str, end: str,
+        labels_as_of: str, min_samples: int = 30,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Evaluate numeric regression predictions using delayed labels."""
+        authorize(authorization)
+        if not 1 <= min_samples <= 10000:
+            raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
+        if not store.has_model_version(model_id=model_id, version=model_version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        try:
+            events = store.prediction_window(
+                model_id=model_id, model_version=model_version,
+                start=start, end=end, labels_as_of=labels_as_of,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        labeled = [event for event in events if event["label"] is not None]
+        response: dict[str, Any] = {
+            "model_id": model_id, "model_version": model_version,
+            "window": {"start": start, "end_exclusive": end, "labels_as_of": labels_as_of},
+            "prediction_count": len(events), "labeled_count": len(labeled),
+            "unlabeled_count": len(events) - len(labeled),
+            "minimum_labeled_samples": min_samples,
+            "status": "insufficient_evidence", "reason": None, "metrics": None,
+        }
+        if len(labeled) < min_samples:
+            response["reason"] = "not_enough_labels_available_as_of_evaluation_time"
+            return response
+        pairs = [(event["label"], event["prediction"]) for event in labeled]
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
+            for pair in pairs for value in pair
+        ):
+            response["reason"] = "regression_values_must_be_finite_numbers"
+            return response
+        from modelguard.monitoring.performance import regression_metrics
+        try:
+            metrics = regression_metrics(
+                [float(pair[0]) for pair in pairs],
+                [float(pair[1]) for pair in pairs],
+            )
+        except (TypeError, ValueError, OverflowError):
+            response["reason"] = "invalid_regression_evidence"
+            return response
+        response["status"] = "measured"
+        response["metrics"] = {
+            "count": metrics.count, "mae": metrics.mae,
+            "mse": metrics.mse, "rmse": metrics.rmse,
+        }
+        return response
+
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/monitoring/confidence")
+    def monitoring_confidence(
+        model_id: str, model_version: str, start: str, end: str,
+        labels_as_of: str, min_samples: int = 30, bins: int = 10,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Measure predicted-class confidence reliability against observed correctness."""
+        authorize(authorization)
+        if not 1 <= min_samples <= 10000:
+            raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
+        if not store.has_model_version(model_id=model_id, version=model_version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        try:
+            events = store.prediction_window(
+                model_id=model_id, model_version=model_version,
+                start=start, end=end, labels_as_of=labels_as_of,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        labeled = [event for event in events if event["label"] is not None]
+        response: dict[str, Any] = {
+            "model_id": model_id, "model_version": model_version,
+            "window": {"start": start, "end_exclusive": end, "labels_as_of": labels_as_of},
+            "prediction_count": len(events), "labeled_count": len(labeled),
+            "unlabeled_count": len(events) - len(labeled),
+            "minimum_labeled_samples": min_samples,
+            "status": "insufficient_evidence", "reason": None, "metrics": None,
+            "interpretation": "predicted-class confidence reliability; not positive-class probability calibration",
+        }
+        if len(labeled) < min_samples:
+            response["reason"] = "not_enough_labels_available_as_of_evaluation_time"
+            return response
+        if any(event["confidence"] is None for event in labeled):
+            response["reason"] = "confidence_missing_for_one_or_more_labeled_predictions"
+            return response
+        try:
+            metrics = confidence_reliability(
+                [event["confidence"] for event in labeled],
+                [event["prediction"] == event["label"] for event in labeled],
+                bins=bins,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        response["status"] = "measured"
+        response["metrics"] = metrics
+        return response
+
+    @app.post("/api/v1/models/{model_id}/versions/{model_version}/reference-profiles", status_code=201)
+    def create_reference_profile(
+        model_id: str, model_version: str, payload: ReferenceProfileIn,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Store aggregate feature histograms; raw feature rows are not accepted."""
+        authorize(authorization)
+        for name, feature in payload.features.items():
+            if not isinstance(feature, dict) or feature.get("kind") not in {"numeric", "categorical"}:
+                raise HTTPException(status_code=422, detail=f"feature {name!r} must define numeric or categorical counts")
+            counts = feature.get("counts")
+            if not isinstance(counts, list) or not counts or any(type(value) is not int or value < 0 for value in counts):
+                raise HTTPException(status_code=422, detail=f"feature {name!r} counts must be non-negative integers")
+            if sum(counts) == 0:
+                raise HTTPException(status_code=422, detail=f"feature {name!r} must contain observations")
+            if feature["kind"] == "numeric":
+                edges = feature.get("edges")
+                if not isinstance(edges, list) or len(edges) != len(counts) + 1:
+                    raise HTTPException(status_code=422, detail=f"numeric feature {name!r} requires len(edges) = len(counts) + 1")
+                if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) for value in edges):
+                    raise HTTPException(status_code=422, detail=f"numeric feature {name!r} edges must be finite numbers")
+                if any(left >= right for left, right in zip(edges, edges[1:])):
+                    raise HTTPException(status_code=422, detail=f"numeric feature {name!r} edges must be strictly increasing")
+            else:
+                categories = feature.get("categories")
+                if not isinstance(categories, list) or len(categories) != len(counts) or len(set(categories)) != len(categories) or any(not isinstance(value, str) for value in categories):
+                    raise HTTPException(status_code=422, detail=f"categorical feature {name!r} categories must be unique strings aligned with counts")
+        try:
+            inserted = store.save_reference_profile(
+                model_id=model_id, model_version=model_version,
+                profile_id=payload.profile_id, created_at=_now(), features=payload.features,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"stored": True, "inserted": inserted, "profile_id": payload.profile_id}
+
+    @app.post("/api/v1/models/{model_id}/versions/{model_version}/monitoring/drift")
+    def monitoring_drift(
+        model_id: str, model_version: str, payload: DriftCompareIn,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Compare current aggregate feature counts with a versioned reference profile."""
+        authorize(authorization)
+        profile = store.get_reference_profile(
+            model_id=model_id, model_version=model_version, profile_id=payload.profile_id,
+        )
+        if profile is None:
+            raise HTTPException(status_code=404, detail="reference profile not found")
+        if payload.critical_psi < payload.warning_psi:
+            raise HTTPException(status_code=422, detail="critical_psi must be >= warning_psi")
+        if set(payload.current_features) != set(profile["features"]):
+            raise HTTPException(status_code=422, detail="current feature names must exactly match reference profile")
+        results = {}
+        for name, baseline in profile["features"].items():
+            current = payload.current_features[name]
+            if not isinstance(current, dict) or current.get("kind") != baseline["kind"]:
+                raise HTTPException(status_code=422, detail=f"feature {name!r} kind does not match reference")
+            if baseline["kind"] == "numeric":
+                if current.get("edges") != baseline["edges"]:
+                    raise HTTPException(status_code=422, detail=f"numeric feature {name!r} must use reference edges")
+            elif current.get("categories") != baseline["categories"]:
+                raise HTTPException(status_code=422, detail=f"categorical feature {name!r} must use reference categories")
+            try:
+                result = distribution_drift(baseline["counts"], current.get("counts", []))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"feature {name!r}: {exc}") from exc
+            if result["reference_count"] < payload.min_samples or result["current_count"] < payload.min_samples:
+                state = "insufficient_evidence"
+            elif result["psi"] >= payload.critical_psi:
+                state = "high_shift"
+            elif result["psi"] >= payload.warning_psi:
+                state = "drift_detected"
+            else:
+                state = "within_threshold"
+            results[name] = {**result, "status": state}
+        states = [item["status"] for item in results.values()]
+        overall = (
+            "insufficient_evidence" if all(state == "insufficient_evidence" for state in states)
+            else "drift_detected" if any(state in {"drift_detected", "high_shift"} for state in states)
+            else "within_threshold" if all(state == "within_threshold" for state in states)
+            else "mixed_evidence"
+        )
+        return {
+            "model_id": model_id, "model_version": model_version,
+            "reference_profile_id": payload.profile_id,
+            "status": overall, "thresholds": {
+                "warning_psi": payload.warning_psi, "critical_psi": payload.critical_psi,
+                "minimum_samples_per_distribution": payload.min_samples,
+            },
+            "features": results,
+            "interpretation": "distribution shift is a monitoring signal, not proof of model-quality degradation",
+        }
+
+    @app.post("/api/v1/operational-events", status_code=201)
+    def operational_event(
+        payload: OperationalEventIn,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        authorize(authorization)
+        try:
+            inserted = store.record_operational_event(**payload.model_dump())
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"accepted": True, "inserted": inserted, "event_id": payload.event_id}
+
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/monitoring/operations")
+    def monitoring_operations(
+        model_id: str, model_version: str, start: str, end: str,
+        min_events: int = 1, failure_rate_threshold: float = 0.05,
+        max_p95_latency_ms: float | None = None,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        authorize(authorization)
+        if not 1 <= min_events <= 100000:
+            raise HTTPException(status_code=422, detail="min_events must be between 1 and 100000")
+        if not 0 <= failure_rate_threshold <= 1:
+            raise HTTPException(status_code=422, detail="failure_rate_threshold must be between 0 and 1")
+        if max_p95_latency_ms is not None and (not isfinite(max_p95_latency_ms) or max_p95_latency_ms < 0):
+            raise HTTPException(status_code=422, detail="max_p95_latency_ms must be finite and non-negative")
+        if not store.has_model_version(model_id=model_id, version=model_version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        try:
+            events = store.operational_window(
+                model_id=model_id, model_version=model_version, start=start, end=end,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        count = len(events)
+        failed = sum(event["status"] == "failed" for event in events)
+        degraded = sum(event["status"] == "degraded" for event in events)
+        latencies = sorted(event["latency_ms"] for event in events if event["latency_ms"] is not None)
+        p95 = latencies[max(0, int(0.95 * len(latencies) + 0.999999) - 1)] if latencies else None
+        if count < min_events:
+            status = "insufficient_evidence"
+        elif failed / count > failure_rate_threshold or (
+            max_p95_latency_ms is not None and p95 is not None and p95 > max_p95_latency_ms
+        ):
+            status = "failed"
+        elif degraded or failed:
+            status = "degraded"
+        else:
+            status = "healthy"
+        return {
+            "model_id": model_id, "model_version": model_version,
+            "window": {"start": start, "end_exclusive": end},
+            "event_count": count, "failed_count": failed, "degraded_count": degraded,
+            "failure_rate": failed / count if count else None,
+            "latency_sample_count": len(latencies), "p95_latency_ms": p95,
+            "status": status,
+            "thresholds": {"minimum_events": min_events, "failure_rate": failure_rate_threshold,
+                           "max_p95_latency_ms": max_p95_latency_ms},
+        }
+
+    @app.post("/api/v1/investigations", status_code=201)
+    def create_investigation(
+        payload: InvestigationIn,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Persist a traceable snapshot of supplied signal states and evidence references."""
+        authorize(authorization)
+        correlated = correlate_evidence(payload.signals)
+        evidence = {
+            "signals": correlated["signals"],
+            "evidence_refs": payload.evidence_refs,
+            "provenance": "caller_supplied_signal_snapshot",
+            "limitations": "Signal states are supplied by the caller; this record does not independently re-run source monitors.",
+        }
+        try:
+            inserted = store.record_investigation(
+                investigation_id=payload.investigation_id,
+                model_id=payload.model_id, model_version=payload.model_version,
+                created_at=_now(), window_start=payload.window_start,
+                window_end=payload.window_end, status=correlated["status"],
+                rationale=correlated["rationale"], evidence=evidence,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "created": True, "inserted": inserted,
+            "investigation_id": payload.investigation_id,
+            "status": correlated["status"], "rationale": correlated["rationale"],
+            "evidence": evidence,
+        }
+
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/investigations")
+    def list_investigations(
+        model_id: str, model_version: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        authorize(authorization)
+        if not store.has_model_version(model_id=model_id, version=model_version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        return {"investigations": store.list_investigations(
+            model_id=model_id, model_version=model_version,
+        )}
 
     return app
