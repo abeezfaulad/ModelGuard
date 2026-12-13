@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import re
+import hashlib
+import time
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -136,9 +138,16 @@ def create_app(
     allow_unauthenticated: bool = False,
     workspace_id: str = "default",
     workspace_name: str = "Default workspace",
+    rate_limit_requests: int = 300,
+    unauthenticated_rate_limit_requests: int = 30,
+    rate_limit_window_seconds: int = 60,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
+    if any(type(value) is not int or value < 1 for value in (
+        rate_limit_requests, unauthenticated_rate_limit_requests, rate_limit_window_seconds,
+    )):
+        raise ValueError("rate-limit values must be positive integers")
     if expected_key is None and not allow_unauthenticated:
         raise RuntimeError(
             "ModelGuard API authentication is not configured. Set api_key or "
@@ -162,18 +171,43 @@ def create_app(
 
     @app.middleware("http")
     async def authenticate_before_body_validation(request: Request, call_next):
-        if request.url.path.startswith("/api/v1/") and not allow_unauthenticated:
+        if request.url.path.startswith("/api/v1/"):
             authorization = request.headers.get("Authorization", "")
             supplied = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
-            if not supplied:
-                return JSONResponse(status_code=401, content={"detail": "invalid API credentials"})
-            try:
-                credential = store.authenticate_api_key(
-                    key_hash=hash_api_key(supplied), now=_now(),
+            credential = None
+            if supplied and not allow_unauthenticated:
+                try:
+                    credential = store.authenticate_api_key(
+                        key_hash=hash_api_key(supplied), now=_now(),
+                    )
+                except (TypeError, ValueError):
+                    credential = None
+
+            if credential is not None:
+                subject = f"credential:{credential['credential_id']}"
+                limit = rate_limit_requests
+            else:
+                # Never trust X-Forwarded-For here. Configure a trusted proxy/rate
+                # limiter at the edge if client-IP attribution is required.
+                client_host = request.client.host if request.client else "unknown"
+                subject = f"ip:{client_host}"
+                limit = unauthenticated_rate_limit_requests
+
+            subject_hash = hashlib.sha256(subject.encode("utf-8")).hexdigest()
+            current_bucket = int(time.time()) // rate_limit_window_seconds
+            count = store.consume_rate_limit(
+                subject_hash=subject_hash,
+                window_bucket=current_bucket,
+                limit=limit,
+            )
+            if count > limit:
+                retry_after = rate_limit_window_seconds - (int(time.time()) % rate_limit_window_seconds)
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "request rate limit exceeded"},
+                    headers={"Retry-After": str(max(1, retry_after))},
                 )
-            except (TypeError, ValueError):
-                credential = None
-            if credential is None:
+            if credential is None and not allow_unauthenticated:
                 return JSONResponse(status_code=401, content={"detail": "invalid API credentials"})
         return await call_next(request)
 
