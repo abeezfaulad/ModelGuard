@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from threading import RLock
@@ -429,6 +430,10 @@ class SQLiteEventStore:
             raise ValueError("event identity, component and timestamp must be non-empty strings")
         if status not in {"ok", "degraded", "failed"}:
             raise ValueError("status must be ok, degraded or failed")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", component):
+            raise ValueError("component must be a short opaque identifier")
+        if error_code is not None and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", error_code):
+            raise ValueError("error_code must be a short opaque code, not free text")
         self._parse_timestamp(occurred_at)
         if latency_ms is not None and (
             isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float))
