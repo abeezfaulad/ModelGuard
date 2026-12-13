@@ -1,0 +1,93 @@
+# Evidence-driven investigations
+
+ModelGuard exposes two investigation paths with deliberately different trust semantics.
+
+## Legacy caller-supplied snapshots
+
+`POST /api/v1/investigations` records signal states supplied by the caller. The stored evidence labels its provenance as `caller_supplied_signal_snapshot`. This endpoint is useful for importing external conclusions but must not be treated as an independently verified ModelGuard assessment.
+
+## Recomputed investigation workflow
+
+The preferred path is:
+
+1. Register the model and immutable version.
+2. Ingest prediction events and delayed labels.
+3. Store a version-scoped reference profile containing aggregate histogram counts.
+4. Ingest bounded operational events.
+5. Create an immutable investigation policy version.
+6. Submit an evaluation referencing the exact policy and profile versions, time window, label cutoff, task type and current aggregate histogram counts.
+7. Inspect the persisted investigation and its audit record.
+
+`POST /api/v1/models/{model_id}/versions/{version}/investigation-policies` creates an immutable policy version. A policy identity/version cannot be reused with different content.
+
+Example policy:
+
+```json
+{
+  "policy_id": "production",
+  "policy_version": "1",
+  "min_labeled_samples": 100,
+  "min_operational_events": 50,
+  "min_drift_samples": 100,
+  "drift_warning_psi": 0.1,
+  "drift_critical_psi": 0.25,
+  "failure_rate_warning": 0.02,
+  "failure_rate_critical": 0.1,
+  "max_p95_latency_ms": 250,
+  "classification_min_accuracy": 0.9,
+  "regression_max_mae": null
+}
+```
+
+A task-specific performance threshold is mandatory for an investigation. Classification uses binary labels `0` and `1` and the configured minimum accuracy. Regression uses finite numeric labels and the configured maximum MAE. If the selected task has no corresponding threshold, performance evidence remains insufficient rather than being treated as healthy.
+
+`POST /api/v1/investigations/evaluate` accepts:
+
+```json
+{
+  "investigation_id": "case-2026-001",
+  "model_id": "risk",
+  "model_version": "v1",
+  "policy_id": "production",
+  "policy_version": "1",
+  "profile_id": "baseline-2026-01",
+  "performance_kind": "classification",
+  "window_start": "2026-01-01T00:00:00Z",
+  "window_end": "2026-01-02T00:00:00Z",
+  "labels_as_of": "2026-01-05T00:00:00Z",
+  "current_features": {
+    "amount": {
+      "kind": "numeric",
+      "edges": [0, 1, 2],
+      "counts": [80, 20]
+    }
+  }
+}
+```
+
+The server reads the selected policy, reference profile, prediction/label window and operational window in one SQLite read transaction. The client supplies only aggregate current histogram counts, not raw feature records. The server independently computes the supported metrics from the persisted event store and returns the selected policy version, measured evidence, sample counts, decision rationale and limitations.
+
+## Decision semantics
+
+- `healthy`: required performance, drift and operational evidence is sufficient and within the selected policy.
+- `warning`: at least one signal warrants investigation, including drift without measured performance degradation.
+- `degraded`: measured performance breaches its task-specific threshold, or critical operational evidence is present.
+- `insufficient_evidence`: one or more required domains lack sufficient samples, compatible labels, a task threshold or latency observations required by policy.
+
+A high PSI or other drift measurement alone is never enough to produce `degraded`. No investigation result triggers retraining, candidate validation, promotion or deployment.
+
+The returned confidence field is explicitly `not_statistically_calibrated`; this version does not calculate confidence intervals or statistical power for the combined decision. Operational evidence represents submitted telemetry, not an independently probed infrastructure agent.
+
+## Audit history
+
+Policy creation and newly persisted recomputed investigations append audit events. Each event includes an actor class, action, model/version, entity reference, structured details, previous hash and SHA-256 entry hash. SQLite triggers reject row updates and deletes, and `GET /api/v1/audit/verify` recomputes the chain.
+
+Actor attribution is currently coarse: `api_key_holder` when the shared API key is configured, otherwise `local_process`. It is not per-user identity or RBAC. Hash chaining detects row tampering while the schema and chain remain intact; it is not a signed, externally anchored audit log and cannot protect against a privileged administrator replacing the database or dropping triggers.
+
+## Operational safeguards
+
+- Keep the API on localhost until a proper authentication and network security layer is deployed.
+- Do not place secrets or personal data in model metadata, policy content, error codes or evidence references.
+- Choose windows and sample thresholds based on the task and data-generation process.
+- Review policy changes as controlled configuration changes; a new policy version does not automatically activate for prior investigations.
+- Treat every decision as evidence for a human investigation, not authorization for an automated lifecycle action.
