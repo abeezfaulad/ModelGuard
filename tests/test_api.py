@@ -185,3 +185,25 @@ def test_monitoring_performance_distinguishes_unknown_version_from_empty_window(
         headers=headers,
     )
     assert response.status_code == 404
+
+
+def test_api_refuses_to_start_without_authentication_by_default(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from modelguard.api import create_app
+
+    monkeypatch.delenv("MODELGUARD_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="authentication is not configured"):
+        create_app(str(tmp_path / "events.db"))
+
+
+def test_unauthenticated_mode_requires_explicit_opt_in(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    monkeypatch.delenv("MODELGUARD_API_KEY", raising=False)
+    client = TestClient(create_app(
+        str(tmp_path / "events.db"), allow_unauthenticated=True,
+    ))
+    assert client.get("/api/v1/models").status_code == 200
