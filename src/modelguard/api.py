@@ -1012,6 +1012,13 @@ def create_app(
         principal = authorize(authorization, permission="credential:admin")
         if credential_id in {"bootstrap", principal.credential_id}:
             raise HTTPException(status_code=409, detail="cannot revoke the active or bootstrap credential")
+        target = store.get_api_credential(
+            credential_id=credential_id, workspace_id=principal.workspace_id,
+        )
+        if target is None:
+            raise HTTPException(status_code=404, detail="credential not found or already revoked")
+        if not ROLE_PERMISSIONS[target["role"]].issubset(principal.permissions):
+            raise HTTPException(status_code=403, detail="cannot revoke a credential with greater permissions")
         revoked = store.revoke_api_credential(
             credential_id=credential_id, workspace_id=principal.workspace_id, revoked_at=_now(),
         )
