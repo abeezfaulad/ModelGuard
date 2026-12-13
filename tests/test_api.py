@@ -442,3 +442,21 @@ def test_rate_limit_configuration_rejects_invalid_values(tmp_path):
             api_key="secret",
             rate_limit_requests=0,
         )
+
+
+def test_generated_api_key_is_verified_against_its_credential_id(tmp_path):
+    client = _test_client(tmp_path / "key-id-verification.db")
+    owner = {"Authorization": "Bearer secret"}
+    issued = client.post(
+        "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
+    )
+    assert issued.status_code == 201
+    key = issued.json()["api_key"]
+    assert client.get("/api/v1/models", headers={"Authorization": f"Bearer {key}"}).status_code == 200
+
+    prefix, credential_id, secret = key.split("_", 2)
+    replacement = "A" if secret[-1] != "A" else "B"
+    tampered = f"{prefix}_{credential_id}_{secret[:-1]}{replacement}"
+    assert client.get(
+        "/api/v1/models", headers={"Authorization": f"Bearer {tampered}"},
+    ).status_code == 401
