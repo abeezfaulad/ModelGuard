@@ -526,10 +526,16 @@ class SQLiteEventStore:
                     "SELECT credential_id, key_hash, workspace_id, role, expires_at, revoked_at "
                     "FROM api_credentials WHERE credential_id = ?", (credential_id,)
                 ).fetchone()
+            if row is not None and not hmac.compare_digest(key_hash, row["key_hash"]):
+                return None
             if row is None:
-                return None
-            if not hmac.compare_digest(key_hash, row["key_hash"]):
-                return None
+                # Preserve bootstrap compatibility even if its operator-chosen
+                # secret happens to match the generated-key textual format.
+                with self._lock:
+                    row = self._connection.execute(
+                        "SELECT credential_id, key_hash, workspace_id, role, expires_at, revoked_at "
+                        "FROM api_credentials WHERE key_hash = ?", (key_hash,)
+                    ).fetchone()
         else:
             # The bootstrap key may be an operator-supplied legacy secret without
             # an embedded public credential id. Generated keys use the branch above.
