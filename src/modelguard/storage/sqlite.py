@@ -306,14 +306,14 @@ class SQLiteEventStore:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             row = self._connection.execute(
-                "SELECT display_name, metadata_json FROM models WHERE model_id = ?",
+                "SELECT display_name, metadata_json, workspace_id FROM models WHERE model_id = ?",
                 (model_id,),
             ).fetchone()
             values = (display_name, metadata_json)
             if row is not None:
-                if tuple(row) == values:
+                if row["workspace_id"] == workspace_id and tuple(row[:2]) == values:
                     return False
-                raise RegistryConflictError("model_id already exists with different metadata")
+                raise RegistryConflictError("model_id already exists or is not available in this workspace")
             if self._connection.execute(
                 "SELECT 1 FROM workspaces WHERE workspace_id = ?", (workspace_id,)
             ).fetchone() is None:
