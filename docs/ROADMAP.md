@@ -55,6 +55,7 @@ This is a target plan, not a claim that every capability exists.
 - [ ] Self-hosted Compose deployment.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
+- [x] Workspace-scoped append-only security audit events for workspace and credential lifecycle actions.
 - [ ] Human identity/SSO, MFA, secret-manager integration, rate limiting and production multi-tenant qualification.
 
 ## Stage 6 — Release qualification
