@@ -482,6 +482,11 @@ class SQLiteEventStore:
     ) -> bool:
         if status not in {"healthy", "warning", "degraded", "insufficient_evidence"}:
             raise ValueError("invalid investigation status")
+        start_dt = self._parse_timestamp(window_start)
+        end_dt = self._parse_timestamp(window_end)
+        self._parse_timestamp(created_at)
+        if start_dt >= end_dt:
+            raise ValueError("investigation window_start must be earlier than window_end")
         if not isinstance(evidence, dict):
             raise ValueError("evidence must be an object")
         payload = self._json(evidence)
@@ -490,11 +495,10 @@ class SQLiteEventStore:
             if not self.has_model_version(model_id=model_id, version=model_version):
                 raise LookupError("model version is not registered")
             existing = self._connection.execute(
-                "SELECT model_id, model_version, created_at, window_start, window_end, status, rationale, evidence_json "
+                "SELECT model_id, model_version, window_start, window_end, status, rationale, evidence_json "
                 "FROM investigations WHERE investigation_id = ?", (investigation_id,),
             ).fetchone()
-            values = (model_id, model_version, created_at, window_start, window_end,
-                      status, rationale, payload)
+            values = (model_id, model_version, window_start, window_end, status, rationale, payload)
             if existing is not None:
                 if tuple(existing) == values:
                     return False
