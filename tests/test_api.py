@@ -305,3 +305,41 @@ def test_expired_api_key_cannot_authenticate(tmp_path):
         headers=owner,
     )
     assert issued.status_code == 422
+
+
+def test_admin_cannot_revoke_higher_privilege_owner_credential(tmp_path):
+    client = _test_client(tmp_path / "credential-hierarchy.db")
+    owner = {"Authorization": "Bearer secret"}
+    issued_owner = client.post(
+        "/api/v1/security/api-keys", json={"role": "owner"}, headers=owner,
+    )
+    assert issued_owner.status_code == 201
+    owner_id = issued_owner.json()["credential_id"]
+
+    issued_admin = client.post(
+        "/api/v1/security/api-keys", json={"role": "admin"}, headers=owner,
+    )
+    assert issued_admin.status_code == 201
+    admin = {"Authorization": f"Bearer {issued_admin.json()['api_key']}"}
+    response = client.delete(
+        f"/api/v1/security/api-keys/{owner_id}", headers=admin,
+    )
+    assert response.status_code == 403
+
+
+def test_model_id_cannot_be_claimed_by_another_workspace(tmp_path):
+    client = _test_client(tmp_path / "model-collision.db")
+    owner = {"Authorization": "Bearer secret"}
+    _register_model(client, owner)
+    created = client.post(
+        "/api/v1/workspaces",
+        json={"workspace_id": "other", "name": "Other"},
+        headers=owner,
+    )
+    other = {"Authorization": f"Bearer {created.json()['initial_admin_api_key']}"}
+    response = client.post(
+        "/api/v1/models",
+        json={"model_id": "fraud", "display_name": "Fraud detector"},
+        headers=other,
+    )
+    assert response.status_code == 409
