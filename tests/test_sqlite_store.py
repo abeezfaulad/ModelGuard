@@ -188,6 +188,7 @@ def test_api_credentials_expire_and_revoke_at_storage_boundary():
 
 def test_model_ownership_is_workspace_scoped():
     store = make_store()
+    record(store)
     store.create_workspace(
         workspace_id="other", name="Other", created_at="2026-12-11T00:00:00Z",
     )
