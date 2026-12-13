@@ -259,6 +259,8 @@ class SQLiteEventStore:
         if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
             raise ValueError("credential key hash must be a SHA-256 hex digest")
         self._parse_timestamp(created_at)
+        if not self.workspace_exists(actor_workspace_id):
+            raise LookupError("audit actor workspace not found")
         try:
             with self._lock, self._connection:
                 self._connection.execute("BEGIN IMMEDIATE")
@@ -338,6 +340,8 @@ class SQLiteEventStore:
         if expires_at is not None:
             self._parse_timestamp(expires_at)
         self._parse_timestamp(created_at)
+        if not self.workspace_exists(workspace_id):
+            raise LookupError("workspace not found")
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
