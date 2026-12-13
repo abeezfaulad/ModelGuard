@@ -110,6 +110,18 @@ class SQLiteEventStore:
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
             );
+            CREATE TRIGGER IF NOT EXISTS investigation_policies_no_update
+                BEFORE UPDATE ON investigation_policies
+                BEGIN SELECT RAISE(ABORT, 'investigation policies are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS investigation_policies_no_delete
+                BEFORE DELETE ON investigation_policies
+                BEGIN SELECT RAISE(ABORT, 'investigation policies are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS investigations_no_update
+                BEFORE UPDATE ON investigations
+                BEGIN SELECT RAISE(ABORT, 'investigations are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS investigations_no_delete
+                BEFORE DELETE ON investigations
+                BEGIN SELECT RAISE(ABORT, 'investigations are immutable'); END;
             CREATE TABLE IF NOT EXISTS audit_events (
                 audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 occurred_at TEXT NOT NULL,
