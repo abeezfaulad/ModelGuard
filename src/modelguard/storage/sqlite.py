@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -527,8 +528,7 @@ class SQLiteEventStore:
                 ).fetchone()
             if row is None:
                 return None
-            from modelguard.security import verify_key_hash
-            if not verify_key_hash(key_hash, row["key_hash"]):
+            if not hmac.compare_digest(key_hash, row["key_hash"]):
                 return None
         else:
             # The bootstrap key may be an operator-supplied legacy secret without
