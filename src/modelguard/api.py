@@ -1000,24 +1000,17 @@ def create_app(
                 if expiry <= store._parse_timestamp(_now()):
                     raise HTTPException(status_code=422, detail="expires_at must be in the future")
             raw_key, credential_id = issue_api_key()
-            store.create_api_credential(
+            store.create_api_credential_with_audit(
                 credential_id=credential_id,
                 key_hash=hash_api_key(raw_key),
                 workspace_id=principal.workspace_id,
                 role=payload.role,
                 created_at=_now(),
                 expires_at=payload.expires_at,
+                actor_credential_id=principal.credential_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        store.record_security_audit_event(
-            workspace_id=principal.workspace_id,
-            occurred_at=_now(),
-            actor_credential_id=principal.credential_id,
-            action="credential.created",
-            target_id=credential_id,
-            details={"role": payload.role, "expires_at": payload.expires_at},
-        )
         return {
             "credential_id": credential_id,
             "workspace_id": principal.workspace_id,
@@ -1045,19 +1038,15 @@ def create_app(
             raise HTTPException(status_code=404, detail="credential not found or already revoked")
         if not ROLE_PERMISSIONS[target["role"]].issubset(principal.permissions):
             raise HTTPException(status_code=403, detail="cannot revoke a credential with greater permissions")
-        revoked = store.revoke_api_credential(
-            credential_id=credential_id, workspace_id=principal.workspace_id, revoked_at=_now(),
+        revoked = store.revoke_api_credential_with_audit(
+            credential_id=credential_id,
+            workspace_id=principal.workspace_id,
+            revoked_at=_now(),
+            actor_credential_id=principal.credential_id,
+            role=target["role"],
         )
         if not revoked:
             raise HTTPException(status_code=404, detail="credential not found or already revoked")
-        store.record_security_audit_event(
-            workspace_id=principal.workspace_id,
-            occurred_at=_now(),
-            actor_credential_id=principal.credential_id,
-            action="credential.revoked",
-            target_id=credential_id,
-            details={"role": target["role"]},
-        )
         return {"revoked": True, "credential_id": credential_id}
 
     @app.post("/api/v1/workspaces", status_code=201)
@@ -1078,14 +1067,8 @@ def create_app(
                 credential_id=credential_id,
                 key_hash=hash_api_key(raw_key),
                 role="admin",
-            )
-            store.record_security_audit_event(
-                workspace_id=principal.workspace_id,
-                occurred_at=_now(),
+                actor_workspace_id=principal.workspace_id,
                 actor_credential_id=principal.credential_id,
-                action="workspace.created",
-                target_id=payload.workspace_id,
-                details={"initial_admin_credential_id": credential_id},
             )
         except RegistryConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
