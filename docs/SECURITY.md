@@ -16,8 +16,8 @@ The explicit `allow_unauthenticated=True` option disables authentication and gra
 
 | Role | Permissions |
 |---|---|
-| owner | Workspace administration, model management, ingestion, monitoring, investigation, audit and credential administration |
-| admin | Model management, ingestion, monitoring, investigation, audit and credential administration within its workspace |
+| owner | Workspace administration, model management, ingestion, monitoring, investigation, audit, credential administration and identity membership administration |
+| admin | Model management, ingestion, monitoring, investigation, audit, credential administration and identity membership administration within its workspace |
 | operator | Model management, ingestion, monitoring, investigation and audit |
 | analyst | Read models, monitoring and audit; create investigations |
 | ingestor | Read model identity and submit prediction/label/operational telemetry |
