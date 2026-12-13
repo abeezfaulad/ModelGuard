@@ -1137,6 +1137,72 @@ def create_app(
             raise HTTPException(status_code=404, detail="credential not found or already revoked")
         return {"revoked": True, "credential_id": credential_id}
 
+    @app.post("/api/v1/identity/memberships", status_code=201)
+    def grant_identity_membership(
+        payload: WorkspaceMembershipIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="identity:admin",
+        )
+        if oidc_verifier is None or oidc_issuer is None:
+            raise HTTPException(status_code=503, detail="OIDC identity provider is not configured")
+        try:
+            require_role(payload.role)
+            if not ROLE_PERMISSIONS[payload.role].issubset(principal.permissions):
+                raise HTTPException(status_code=403, detail="cannot grant a role with greater permissions")
+            changed = store.set_workspace_membership(
+                issuer=oidc_issuer, subject=payload.subject,
+                workspace_id=principal.workspace_id, role=payload.role,
+                occurred_at=_now(), actor_credential_id=principal.credential_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "membership_updated": changed,
+            "workspace_id": principal.workspace_id,
+            "subject": payload.subject,
+            "role": payload.role,
+        }
+
+    @app.get("/api/v1/identity/memberships")
+    def list_identity_memberships(
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="identity:admin",
+        )
+        return {
+            "memberships": store.list_workspace_memberships(
+                workspace_id=principal.workspace_id,
+            )
+        }
+
+    @app.delete("/api/v1/identity/memberships")
+    def revoke_identity_membership(
+        subject: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="identity:admin",
+        )
+        if oidc_issuer is None:
+            raise HTTPException(status_code=503, detail="OIDC identity provider is not configured")
+        try:
+            revoked = store.revoke_workspace_membership(
+                issuer=oidc_issuer, subject=subject,
+                workspace_id=principal.workspace_id, occurred_at=_now(),
+                actor_credential_id=principal.credential_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not revoked:
+            raise HTTPException(status_code=404, detail="workspace membership not found")
+        return {"revoked": True, "workspace_id": principal.workspace_id, "subject": subject}
+
     @app.post("/api/v1/workspaces", status_code=201)
     def create_workspace(
         payload: WorkspaceCreateIn,
