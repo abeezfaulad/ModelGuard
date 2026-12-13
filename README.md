@@ -27,7 +27,7 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | Distribution statistics | Two-sample empirical KS distance and 1-D Wasserstein distance |
 | Performance | Delayed-label binary classification and regression windows; predicted-class confidence reliability |
 | Model registry | SQLite model identities and immutable versions; conflicting identity reuse is rejected |\n| Event storage | SQLite prediction events, idempotency, delayed-label revision history, aggregate reference profiles, operational events and investigation snapshots |
-| API | Optional FastAPI registry, prediction/label ingestion, historical performance, confidence, reference-profile drift, operations and investigations |
+| API | Optional FastAPI registry, ingestion, historical performance, drift, operations, policy-backed investigations and audit verification |
 | SDK | Standard-library synchronous Python client |
 | Decisions | Evidence-aware conservative intervention policy |
 | Candidate gate | Metric thresholds, regression tolerances and minimum sample size |
@@ -137,7 +137,11 @@ The local deployment controller is single-host infrastructure. It is not a distr
 - `POST /api/v1/models/{model_id}/versions/{version}/reference-profiles` — store aggregate histogram counts
 - `POST /api/v1/models/{model_id}/versions/{version}/monitoring/drift` — compare current counts with a reference profile
 - `POST /api/v1/operational-events` and `GET .../monitoring/operations` — bounded operational telemetry and window summaries
-- `POST /api/v1/investigations` and `GET .../investigations` — persist evidence snapshots and conservative signal correlation
+- `POST /api/v1/models/{model_id}/versions/{version}/investigation-policies` — create immutable, versioned decision thresholds
+- `GET /api/v1/models/{model_id}/versions/{version}/investigation-policies/{policy_id}/{policy_version}` — retrieve a policy version
+- `POST /api/v1/investigations/evaluate` — recompute performance, drift and operations from a consistent SQLite read snapshot
+- `POST /api/v1/investigations` and `GET .../investigations` — legacy caller-supplied signal snapshots, explicitly marked as such
+- `GET /api/v1/models/{model_id}/versions/{version}/audit` and `GET /api/v1/audit/verify` — inspect and verify the append-only hash-linked audit chain
 
 Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint.
 
@@ -178,7 +182,10 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 - Performance endpoints cover binary classification, regression and predicted-class confidence reliability. Confidence reliability is not positive-class probability calibration; multiclass, ROC-AUC, fairness and probability-vector calibration are not implemented.
 - Reference-profile drift compares caller-supplied aggregate histogram counts on fixed numeric edges or categorical categories. It does not extract features from prediction payloads or claim that drift proves model degradation.
 - Operational telemetry stores bounded component/status/latency/error-code metadata, not raw exception messages. Its initial health summary is event-window based and not a full infrastructure observability agent.
-- Investigation records preserve caller-supplied signal snapshots and evidence references. They are auditable records, not yet an independent evidence-correlation engine that recomputes every source signal.
+- The new `/investigations/evaluate` workflow recomputes delayed-label performance, aggregate profile drift and operational health from a consistent local SQLite read snapshot under an immutable policy version. It requires caller-supplied aggregate current-feature counts; it does not extract raw features.
+- Investigation policies currently support binary accuracy or regression MAE thresholds, PSI drift thresholds, operational failure-rate thresholds and optional p95 latency. They are model/version scoped, immutable by policy ID/version, and require explicit selection for each evaluation.
+- Audit events are append-only through SQLite triggers and linked with SHA-256 hashes. This detects accidental or direct row tampering while the schema remains intact; it is not a signed external log and cannot protect against a privileged database administrator replacing the database or dropping triggers.
+- Audit actor attribution is currently `api_key_holder` or `local_process`; per-user identity and RBAC are not implemented. The legacy `/investigations` endpoint remains caller-supplied and is explicitly labeled with its provenance.
 - The event store currently stores prediction outputs and labels, not a complete feature-event warehouse. Registry metadata is caller-supplied and should not contain secrets or personal data.
 - SDK async batching, retries, offline buffering and queue backpressure are not implemented.
 - API workspace isolation, user identity, RBAC, rate limits, retention controls and production secret rotation are not implemented.
