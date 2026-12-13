@@ -199,6 +199,9 @@ class SQLiteEventStore:
                 "INSERT OR IGNORE INTO workspaces(workspace_id, name, created_at) "
                 "VALUES ('default', 'Default workspace', '1970-01-01T00:00:00Z')"
             )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
+            )
 
         # Upgrade databases created before the registry existed. Preserve historical
         # events by deriving only the model/version identities already present.
