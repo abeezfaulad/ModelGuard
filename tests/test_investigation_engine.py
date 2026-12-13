@@ -6,13 +6,16 @@ from modelguard.api import create_app
 from modelguard.storage.sqlite import SQLiteEventStore
 
 
+TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
+
+
 def _client(path):
     from fastapi.testclient import TestClient
-    return TestClient(create_app(str(path), api_key="secret"))
+    return TestClient(create_app(str(path), api_key=TEST_API_KEY))
 
 
 def _headers():
-    return {"Authorization": "Bearer secret"}
+    return {"Authorization": f"Bearer {TEST_API_KEY}"}
 
 
 def _register(client):
