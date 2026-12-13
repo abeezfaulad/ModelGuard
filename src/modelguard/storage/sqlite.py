@@ -228,6 +228,22 @@ class SQLiteEventStore:
                 (model_id, workspace_id),
             ).fetchone() is not None
 
+    def upsert_bootstrap_credential(
+        self, *, key_hash: str, workspace_id: str, created_at: str,
+    ) -> None:
+        if not self.workspace_exists(workspace_id):
+            raise LookupError("bootstrap workspace not found")
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO api_credentials "
+                "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                "VALUES ('bootstrap', ?, ?, 'owner', ?, NULL, NULL) "
+                "ON CONFLICT(credential_id) DO UPDATE SET "
+                "key_hash=excluded.key_hash, workspace_id=excluded.workspace_id, "
+                "role='owner', created_at=excluded.created_at, expires_at=NULL, revoked_at=NULL",
+                (key_hash, workspace_id, created_at),
+            )
+
     def create_api_credential(
         self, *, credential_id: str, key_hash: str, workspace_id: str,
         role: str, created_at: str, expires_at: str | None = None,
