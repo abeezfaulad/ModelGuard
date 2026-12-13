@@ -59,7 +59,8 @@ def test_prediction_requires_registered_model_version(tmp_path):
         "prediction_id": "pred-1", "occurred_at": "2026-12-11T10:00:00Z",
         "prediction": 1,
     }
-    assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 409
+    # Unknown and foreign-workspace model identities are deliberately indistinguishable.
+    assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 404
 
 
 def test_registry_rejects_conflicting_model_identity(tmp_path):
