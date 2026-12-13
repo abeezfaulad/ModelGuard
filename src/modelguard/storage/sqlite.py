@@ -36,6 +36,18 @@ class SQLiteEventStore:
                 name TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS workspace_memberships (
+                issuer TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                revoked_at TEXT,
+                PRIMARY KEY(issuer, subject, workspace_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_workspace_memberships_workspace
+                ON workspace_memberships(workspace_id, revoked_at, subject);
             CREATE TABLE IF NOT EXISTS api_credentials (
                 credential_id TEXT PRIMARY KEY,
                 key_hash TEXT NOT NULL UNIQUE,
@@ -581,6 +593,111 @@ class SQLiteEventStore:
                 (workspace_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_workspace_membership(
+        self, *, issuer: str, subject: str, workspace_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT issuer, subject, workspace_id, role, created_at, updated_at "
+                "FROM workspace_memberships WHERE issuer = ? AND subject = ? "
+                "AND workspace_id = ? AND revoked_at IS NULL",
+                (issuer, subject, workspace_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_workspace_memberships(self, *, workspace_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT issuer, subject, workspace_id, role, created_at, updated_at, revoked_at "
+                "FROM workspace_memberships WHERE workspace_id = ? "
+                "ORDER BY subject, issuer",
+                (workspace_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_workspace_membership(
+        self, *, issuer: str, subject: str, workspace_id: str, role: str,
+        occurred_at: str, actor_credential_id: str,
+    ) -> bool:
+        if not isinstance(issuer, str) or not issuer.startswith("https://") or len(issuer) > 500:
+            raise ValueError("membership issuer must be a valid HTTPS issuer")
+        if not isinstance(subject, str) or not subject or len(subject) > 255:
+            raise ValueError("membership subject must be non-empty and at most 255 characters")
+        if role not in {"owner", "admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported membership role")
+        self._parse_timestamp(occurred_at)
+        if not isinstance(actor_credential_id, str) or not actor_credential_id.strip():
+            raise ValueError("membership actor must be non-empty")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            existing = self._connection.execute(
+                "SELECT role, revoked_at FROM workspace_memberships "
+                "WHERE issuer = ? AND subject = ? AND workspace_id = ?",
+                (issuer, subject, workspace_id),
+            ).fetchone()
+            if existing is not None and existing["revoked_at"] is None and existing["role"] == role:
+                return False
+            if existing is not None and existing["revoked_at"] is None and existing["role"] == "owner" and role != "owner":
+                owners = self._connection.execute(
+                    "SELECT COUNT(*) FROM workspace_memberships "
+                    "WHERE workspace_id = ? AND role = 'owner' AND revoked_at IS NULL",
+                    (workspace_id,),
+                ).fetchone()[0]
+                if owners <= 1:
+                    raise ValueError("cannot remove the last active workspace owner")
+            self._connection.execute(
+                "INSERT INTO workspace_memberships "
+                "(issuer, subject, workspace_id, role, created_at, updated_at, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL) "
+                "ON CONFLICT(issuer, subject, workspace_id) DO UPDATE SET "
+                "role = excluded.role, updated_at = excluded.updated_at, revoked_at = NULL",
+                (issuer, subject, workspace_id, role, occurred_at, occurred_at),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=occurred_at,
+                actor_credential_id=actor_credential_id,
+                action="workspace.membership.granted" if existing is None or existing["revoked_at"] else "workspace.membership.changed",
+                target_id=hashlib.sha256((issuer + "\\0" + subject).encode("utf-8")).hexdigest(),
+                details={"role": role},
+            )
+            return True
+
+    def revoke_workspace_membership(
+        self, *, issuer: str, subject: str, workspace_id: str,
+        occurred_at: str, actor_credential_id: str,
+    ) -> bool:
+        self._parse_timestamp(occurred_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            existing = self._connection.execute(
+                "SELECT role, revoked_at FROM workspace_memberships "
+                "WHERE issuer = ? AND subject = ? AND workspace_id = ?",
+                (issuer, subject, workspace_id),
+            ).fetchone()
+            if existing is None or existing["revoked_at"] is not None:
+                return False
+            if existing["role"] == "owner":
+                owners = self._connection.execute(
+                    "SELECT COUNT(*) FROM workspace_memberships "
+                    "WHERE workspace_id = ? AND role = 'owner' AND revoked_at IS NULL",
+                    (workspace_id,),
+                ).fetchone()[0]
+                if owners <= 1:
+                    raise ValueError("cannot revoke the last active workspace owner")
+            self._connection.execute(
+                "UPDATE workspace_memberships SET revoked_at = ?, updated_at = ? "
+                "WHERE issuer = ? AND subject = ? AND workspace_id = ? AND revoked_at IS NULL",
+                (occurred_at, occurred_at, issuer, subject, workspace_id),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=occurred_at,
+                actor_credential_id=actor_credential_id,
+                action="workspace.membership.revoked",
+                target_id=hashlib.sha256((issuer + "\\0" + subject).encode("utf-8")).hexdigest(),
+                details={"role": existing["role"]},
+            )
+            return True
 
     def register_model(
         self, *, model_id: str, display_name: str, created_at: str,
