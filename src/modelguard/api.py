@@ -278,7 +278,9 @@ def create_app(
         workspace_id: str | None = None,
     ) -> Principal:
         if allow_unauthenticated:
-            principal = Principal("unsafe-local", workspace_id or default_workspace_id, "owner", True)
+            if workspace_id and workspace_id != default_workspace_id:
+                raise HTTPException(status_code=401, detail="invalid workspace selection")
+            principal = Principal("unsafe-local", default_workspace_id, "owner", True)
         else:
             supplied = ""
             if authorization and authorization.startswith("Bearer "):
@@ -1209,8 +1211,8 @@ def create_app(
         authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         principal = authorize(authorization, workspace_id=workspace, permission="workspace:admin")
-        if principal.role != "owner":
-            raise HTTPException(status_code=403, detail="only the bootstrap owner can create workspaces")
+        if not principal.is_bootstrap:
+            raise HTTPException(status_code=403, detail="only the bootstrap credential can create workspaces")
         try:
             raw_key, credential_id = issue_api_key()
             created_at = _now()
