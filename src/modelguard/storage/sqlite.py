@@ -274,6 +274,33 @@ class SQLiteEventStore:
         except sqlite3.IntegrityError as exc:
             raise RegistryConflictError("workspace or initial credential already exists") from exc
 
+    def _append_security_audit_event_locked(
+        self, *, workspace_id: str, occurred_at: str, actor_credential_id: str,
+        action: str, target_id: str, details: dict[str, Any],
+    ) -> int:
+        details_json = self._json(details)
+        previous = self._connection.execute(
+            "SELECT entry_hash FROM security_audit_events "
+            "WHERE workspace_id = ? ORDER BY audit_id DESC LIMIT 1",
+            (workspace_id,),
+        ).fetchone()
+        previous_hash = previous["entry_hash"] if previous else "0" * 64
+        canonical = self._json({
+            "workspace_id": workspace_id, "occurred_at": occurred_at,
+            "actor_credential_id": actor_credential_id, "action": action,
+            "target_id": target_id, "details": json.loads(details_json),
+            "previous_hash": previous_hash,
+        })
+        entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        cursor = self._connection.execute(
+            "INSERT INTO security_audit_events "
+            "(workspace_id, occurred_at, actor_credential_id, action, target_id, "
+            "details_json, previous_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (workspace_id, occurred_at, actor_credential_id, action, target_id,
+             details_json, previous_hash, entry_hash),
+        )
+        return int(cursor.lastrowid)
+
     def record_security_audit_event(
         self, *, workspace_id: str, occurred_at: str, actor_credential_id: str,
         action: str, target_id: str, details: dict[str, Any],
@@ -284,30 +311,65 @@ class SQLiteEventStore:
         values = (actor_credential_id, action, target_id)
         if any(not isinstance(value, str) or not value.strip() for value in values):
             raise ValueError("security audit identity fields must be non-empty")
-        details_json = self._json(details)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            previous = self._connection.execute(
-                "SELECT entry_hash FROM security_audit_events "
-                "WHERE workspace_id = ? ORDER BY audit_id DESC LIMIT 1",
-                (workspace_id,),
-            ).fetchone()
-            previous_hash = previous["entry_hash"] if previous else "0" * 64
-            canonical = self._json({
-                "workspace_id": workspace_id, "occurred_at": occurred_at,
-                "actor_credential_id": actor_credential_id, "action": action,
-                "target_id": target_id, "details": json.loads(details_json),
-                "previous_hash": previous_hash,
-            })
-            entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            cursor = self._connection.execute(
-                "INSERT INTO security_audit_events "
-                "(workspace_id, occurred_at, actor_credential_id, action, target_id, "
-                "details_json, previous_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (workspace_id, occurred_at, actor_credential_id, action, target_id,
-                 details_json, previous_hash, entry_hash),
+            return self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=occurred_at,
+                actor_credential_id=actor_credential_id, action=action,
+                target_id=target_id, details=details,
             )
-            return int(cursor.lastrowid)
+
+    def create_api_credential_with_audit(
+        self, *, credential_id: str, key_hash: str, workspace_id: str,
+        role: str, created_at: str, actor_credential_id: str,
+        expires_at: str | None = None,
+    ) -> None:
+        if role not in {"owner", "admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported credential role")
+        if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
+            raise ValueError("credential key hash must be a SHA-256 hex digest")
+        if expires_at is not None:
+            self._parse_timestamp(expires_at)
+        self._parse_timestamp(created_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    "INSERT INTO api_credentials "
+                    "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    (credential_id, key_hash, workspace_id, role, created_at, expires_at),
+                )
+                self._append_security_audit_event_locked(
+                    workspace_id=workspace_id, occurred_at=created_at,
+                    actor_credential_id=actor_credential_id,
+                    action="credential.created", target_id=credential_id,
+                    details={"role": role, "expires_at": expires_at},
+                )
+            except sqlite3.IntegrityError as exc:
+                raise RegistryConflictError("credential identity or workspace is invalid") from exc
+
+    def revoke_api_credential_with_audit(
+        self, *, credential_id: str, workspace_id: str, revoked_at: str,
+        actor_credential_id: str, role: str,
+    ) -> bool:
+        self._parse_timestamp(revoked_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            cursor = self._connection.execute(
+                "UPDATE api_credentials SET revoked_at = ? "
+                "WHERE credential_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+                (revoked_at, credential_id, workspace_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=revoked_at,
+                actor_credential_id=actor_credential_id,
+                action="credential.revoked", target_id=credential_id,
+                details={"role": role},
+            )
+            return True
 
     def list_security_audit_events(
         self, *, workspace_id: str, limit: int = 100,
