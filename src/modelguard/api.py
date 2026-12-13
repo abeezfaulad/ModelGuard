@@ -467,8 +467,9 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         authorize(authorization)
+        data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
-            inserted = store.record_operational_event(**payload.model_dump())
+            inserted = store.record_operational_event(**data)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
