@@ -152,3 +152,45 @@ def test_prediction_window_validates_timezone_and_order():
             start="2026-12-12T00:00:00Z", end="2026-12-11T00:00:00Z",
             labels_as_of="2026-12-13T00:00:00Z",
         )
+
+
+def test_api_credentials_expire_and_revoke_at_storage_boundary():
+    from modelguard.security import hash_api_key
+
+    store = make_store()
+    store.create_api_credential(
+        credential_id="expired-key",
+        key_hash=hash_api_key("expired-secret"),
+        workspace_id="default",
+        role="reader",
+        created_at="2026-12-01T00:00:00Z",
+        expires_at="2026-12-02T00:00:00Z",
+    )
+    assert store.authenticate_api_key(
+        key_hash=hash_api_key("expired-secret"), now="2026-12-03T00:00:00Z",
+    ) is None
+
+    store.create_api_credential(
+        credential_id="revoked-key",
+        key_hash=hash_api_key("revoked-secret"),
+        workspace_id="default",
+        role="reader",
+        created_at="2026-12-01T00:00:00Z",
+    )
+    assert store.revoke_api_credential(
+        credential_id="revoked-key", workspace_id="default",
+        revoked_at="2026-12-02T00:00:00Z",
+    ) is True
+    assert store.authenticate_api_key(
+        key_hash=hash_api_key("revoked-secret"), now="2026-12-03T00:00:00Z",
+    ) is None
+
+
+def test_model_ownership_is_workspace_scoped():
+    store = make_store()
+    store.create_workspace(
+        workspace_id="other", name="Other", created_at="2026-12-11T00:00:00Z",
+    )
+    assert store.model_in_workspace(model_id="fraud", workspace_id="default") is True
+    assert store.model_in_workspace(model_id="fraud", workspace_id="other") is False
+    assert store.list_models(workspace_id="other") == []
