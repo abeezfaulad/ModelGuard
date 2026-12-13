@@ -17,6 +17,7 @@ except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
 from modelguard.storage import SQLiteEventStore
+from modelguard.security import Principal, hash_api_key, issue_api_key, require_role
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence, distribution_drift,
@@ -119,13 +120,25 @@ class EvidenceInvestigationIn(BaseModel):
     current_features: dict[str, Any]
 
 
+class APIKeyCreateIn(BaseModel):
+    role: str = Field(min_length=1, max_length=32)
+    expires_at: str | None = Field(default=None, max_length=64)
+
+
+class WorkspaceCreateIn(BaseModel):
+    workspace_id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+
+
 def create_app(
     database: str = "modelguard.db",
     *,
     api_key: str | None = None,
     allow_unauthenticated: bool = False,
+    workspace_id: str = "default",
+    workspace_name: str = "Default workspace",
 ) -> FastAPI:
-    """Create the API; unauthenticated operation requires an explicit unsafe opt-in."""
+    """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
     if expected_key is None and not allow_unauthenticated:
         raise RuntimeError(
@@ -134,6 +147,11 @@ def create_app(
             "allow_unauthenticated=True."
         )
     store = SQLiteEventStore(database)
+    store.create_workspace(workspace_id=workspace_id, name=workspace_name, created_at=_now())
+    if expected_key is not None:
+        store.upsert_bootstrap_credential(
+            key_hash=hash_api_key(expected_key), workspace_id=workspace_id, created_at=_now(),
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -143,20 +161,39 @@ def create_app(
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
 
-    @app.middleware("http")
-    async def authenticate_api_requests(request: Request, call_next):
-        if expected_key and request.url.path.startswith("/api/v1/"):
-            authorization = request.headers.get("Authorization", "")
-            supplied = authorization.removeprefix("Bearer ").strip()
-            if not secrets.compare_digest(supplied, expected_key):
-                return JSONResponse(status_code=401, content={"detail": "invalid API credentials"})
-        return await call_next(request)
-
-    def authorize(authorization: str | None) -> None:
-        if expected_key:
-            supplied = authorization.removeprefix("Bearer ").strip() if authorization else ""
-            if not secrets.compare_digest(supplied, expected_key):
+    def authorize(
+        authorization: str | None,
+        *,
+        permission: str = "workspace:read",
+        model_id: str | None = None,
+    ) -> Principal:
+        if allow_unauthenticated:
+            principal = Principal("unsafe-local", workspace_id, "owner", True)
+        else:
+            supplied = ""
+            if authorization and authorization.startswith("Bearer "):
+                supplied = authorization[7:].strip()
+            if not supplied:
                 raise HTTPException(status_code=401, detail="invalid API credentials")
+            try:
+                key_hash = hash_api_key(supplied)
+                credential = store.authenticate_api_key(key_hash=key_hash, now=_now())
+            except (TypeError, ValueError):
+                credential = None
+            if credential is None:
+                raise HTTPException(status_code=401, detail="invalid API credentials")
+            principal = Principal(
+                credential["credential_id"], credential["workspace_id"], credential["role"],
+                credential["credential_id"] == "bootstrap",
+            )
+        if not principal.allows(permission):
+            raise HTTPException(status_code=403, detail="insufficient permission")
+        if model_id is not None and not store.model_in_workspace(
+            model_id=model_id, workspace_id=principal.workspace_id,
+        ):
+            # Do not reveal whether a model exists in another workspace.
+            raise HTTPException(status_code=404, detail="model not found")
+        return principal
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -164,11 +201,12 @@ def create_app(
 
     @app.post("/api/v1/models", status_code=201)
     def register_model(payload: ModelIn, authorization: str | None = Header(default=None)):
-        authorize(authorization)
+        principal = authorize(authorization, permission="model:write")
         try:
             inserted = store.register_model(
                 model_id=payload.model_id, display_name=payload.display_name,
                 created_at=_now(), metadata=payload.metadata,
+                workspace_id=principal.workspace_id,
             )
         except RegistryConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -181,7 +219,7 @@ def create_app(
         model_id: str, payload: ModelVersionIn,
         authorization: str | None = Header(default=None),
     ):
-        authorize(authorization)
+        principal = authorize(authorization, permission="model:write", model_id=model_id)
         try:
             inserted = store.register_model_version(
                 model_id=model_id, version=payload.version,
@@ -200,12 +238,12 @@ def create_app(
 
     @app.get("/api/v1/models")
     def list_models(authorization: str | None = Header(default=None)):
-        authorize(authorization)
-        return {"models": store.list_models()}
+        principal = authorize(authorization, permission="model:read")
+        return {"models": store.list_models(workspace_id=principal.workspace_id)}
 
     @app.post("/api/v1/predictions")
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.record_prediction(**data)
@@ -219,7 +257,7 @@ def create_app(
 
     @app.post("/api/v1/labels")
     def label(payload: LabelIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.attach_label(**data)
@@ -232,7 +270,7 @@ def create_app(
     @app.get("/api/v1/models/{model_id}/predictions/{prediction_id}/label")
     def latest_label(model_id: str, prediction_id: str,
                      authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         result = store.latest_label(model_id=model_id, prediction_id=prediction_id)
         if result is None:
             raise HTTPException(status_code=404, detail="label not found")
@@ -250,7 +288,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Evaluate a closed prediction window using only labels known by labels_as_of."""
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -315,7 +353,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Evaluate numeric regression predictions using delayed labels."""
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -369,7 +407,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Measure predicted-class confidence reliability against observed correctness."""
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
         if not store.has_model_version(model_id=model_id, version=model_version):
@@ -415,7 +453,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Store aggregate feature histograms; raw feature rows are not accepted."""
-        authorize(authorization)
+        principal = authorize(authorization, permission="model:write", model_id=model_id)
         if not payload.features or len(payload.features) > 500:
             raise HTTPException(status_code=422, detail="features must contain between 1 and 500 aggregate feature profiles")
         for name, feature in payload.features.items():
@@ -462,7 +500,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Compare current aggregate feature counts with a versioned reference profile."""
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         profile = store.get_reference_profile(
             model_id=model_id, model_version=model_version, profile_id=payload.profile_id,
         )
@@ -518,7 +556,7 @@ def create_app(
         payload: OperationalEventIn,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.record_operational_event(**data)
@@ -535,7 +573,7 @@ def create_app(
         max_p95_latency_ms: float | None = None,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         if not 1 <= min_events <= 100000:
             raise HTTPException(status_code=422, detail="min_events must be between 1 and 100000")
         if not 0 <= failure_rate_threshold <= 1:
@@ -584,7 +622,7 @@ def create_app(
         model_id: str, model_version: str, payload: InvestigationPolicyIn,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="investigation:write", model_id=model_id)
         policy = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         policy.pop("policy_id")
         policy.pop("policy_version")
@@ -613,7 +651,7 @@ def create_app(
         if inserted:
             store.record_audit_event(
                 occurred_at=_now(),
-                actor="api_key_holder" if expected_key else "local_process",
+                actor=principal.credential_id,
                 action="investigation_policy.created",
                 model_id=model_id, model_version=model_version,
                 entity_type="investigation_policy",
@@ -633,7 +671,7 @@ def create_app(
         model_id: str, model_version: str, policy_id: str, policy_version: str,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         result = store.get_investigation_policy(
@@ -653,7 +691,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Recompute an investigation from one consistent persisted-data snapshot."""
-        authorize(authorization)
+        principal = authorize(authorization, permission="investigation:write", model_id=payload.model_id)
         if payload.performance_kind not in {"classification", "regression"}:
             raise HTTPException(status_code=422, detail="performance_kind must be classification or regression")
         try:
@@ -866,7 +904,7 @@ def create_app(
         model_id: str, model_version: str, limit: int = 100,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="audit:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         if not 1 <= limit <= 1000:
@@ -877,7 +915,7 @@ def create_app(
 
     @app.get("/api/v1/audit/verify")
     def verify_audit_chain(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="audit:read")
         return store.verify_audit_chain()
 
     @app.post("/api/v1/investigations", status_code=201)
@@ -886,7 +924,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Persist a traceable snapshot of supplied signal states and evidence references."""
-        authorize(authorization)
+        principal = authorize(authorization, permission="investigation:write", model_id=payload.model_id)
         if any(
             not isinstance(reference, str)
             or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", reference)
@@ -924,11 +962,93 @@ def create_app(
         model_id: str, model_version: str,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        authorize(authorization)
+        principal = authorize(authorization, permission="monitor:read", model_id=model_id)
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
         return {"investigations": store.list_investigations(
             model_id=model_id, model_version=model_version,
         )}
+
+    @app.post("/api/v1/security/api-keys", status_code=201)
+    def create_api_key(
+        payload: APIKeyCreateIn,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        principal = authorize(authorization, permission="credential:admin")
+        try:
+            require_role(payload.role)
+            if not set(__import__("modelguard.security", fromlist=["ROLE_PERMISSIONS"]).ROLE_PERMISSIONS[payload.role]).issubset(principal.permissions):
+                raise HTTPException(status_code=403, detail="cannot grant a role with greater permissions")
+            if payload.expires_at is not None:
+                expiry = store._parse_timestamp(payload.expires_at)
+                if expiry <= store._parse_timestamp(_now()):
+                    raise HTTPException(status_code=422, detail="expires_at must be in the future")
+            raw_key, credential_id = issue_api_key()
+            store.create_api_credential(
+                credential_id=credential_id,
+                key_hash=hash_api_key(raw_key),
+                workspace_id=principal.workspace_id,
+                role=payload.role,
+                created_at=_now(),
+                expires_at=payload.expires_at,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "credential_id": credential_id,
+            "workspace_id": principal.workspace_id,
+            "role": payload.role,
+            "api_key": raw_key,
+            "warning": "This secret is shown once. Store it securely; it cannot be retrieved later.",
+        }
+
+    @app.get("/api/v1/security/api-keys")
+    def list_api_keys(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        principal = authorize(authorization, permission="credential:admin")
+        return {"credentials": store.list_api_credentials(workspace_id=principal.workspace_id)}
+
+    @app.delete("/api/v1/security/api-keys/{credential_id}")
+    def revoke_api_key(
+        credential_id: str, authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        principal = authorize(authorization, permission="credential:admin")
+        if credential_id in {"bootstrap", principal.credential_id}:
+            raise HTTPException(status_code=409, detail="cannot revoke the active or bootstrap credential")
+        revoked = store.revoke_api_credential(
+            credential_id=credential_id, workspace_id=principal.workspace_id, revoked_at=_now(),
+        )
+        if not revoked:
+            raise HTTPException(status_code=404, detail="credential not found or already revoked")
+        return {"revoked": True, "credential_id": credential_id}
+
+    @app.post("/api/v1/workspaces", status_code=201)
+    def create_workspace(
+        payload: WorkspaceCreateIn,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        principal = authorize(authorization, permission="workspace:admin")
+        if principal.role != "owner":
+            raise HTTPException(status_code=403, detail="only the bootstrap owner can create workspaces")
+        try:
+            inserted = store.create_workspace(
+                workspace_id=payload.workspace_id, name=payload.name, created_at=_now(),
+            )
+            raw_key, credential_id = issue_api_key()
+            if inserted:
+                store.create_api_credential(
+                    credential_id=credential_id, key_hash=hash_api_key(raw_key),
+                    workspace_id=payload.workspace_id, role="admin", created_at=_now(),
+                )
+            else:
+                raise HTTPException(status_code=409, detail="workspace already exists")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "workspace_id": payload.workspace_id,
+            "name": payload.name,
+            "initial_admin_credential_id": credential_id,
+            "initial_admin_api_key": raw_key,
+            "warning": "The initial administrator secret is shown once. Store it securely.",
+        }
 
     return app
