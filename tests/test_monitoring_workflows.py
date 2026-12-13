@@ -1,6 +1,27 @@
 import pytest
 
-from tests.test_api import _register_model, _test_client
+
+def _test_client(database, key="secret"):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+    return TestClient(create_app(str(database), api_key=key))
+
+
+def _register_model(client, headers):
+    model = client.post(
+        "/api/v1/models",
+        json={"model_id": "fraud", "display_name": "Fraud detector"},
+        headers=headers,
+    )
+    assert model.status_code == 201
+    version = client.post(
+        "/api/v1/models/fraud/versions",
+        json={"version": "1"},
+        headers=headers,
+    )
+    assert version.status_code == 201
 
 
 def _post_prediction(client, headers, *, event_id, prediction_id, prediction, confidence=None, model="fraud", version="1"):
@@ -175,7 +196,7 @@ def test_reference_profile_drift_operations_and_investigation_workflow(tmp_path)
     assert listed.json()["investigations"][0]["investigation_id"] == "investigation-001"
 
 
-def test_operational_events_are_idempotent_and_reject_raw_error_text(tmp_path):
+def test_operational_events_are_idempotent_and_bound_error_code_length(tmp_path):
     client = _test_client(tmp_path / "events.db")
     headers = {"Authorization": "Bearer secret"}
     _register_model(client, headers)
