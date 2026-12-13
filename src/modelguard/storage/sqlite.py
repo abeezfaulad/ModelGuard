@@ -246,6 +246,7 @@ class SQLiteEventStore:
     def create_workspace_with_credential(
         self, *, workspace_id: str, name: str, created_at: str,
         credential_id: str, key_hash: str, role: str = "admin",
+        actor_workspace_id: str, actor_credential_id: str,
     ) -> None:
         if (
             not isinstance(workspace_id, str)
@@ -270,6 +271,12 @@ class SQLiteEventStore:
                     "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
                     "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
                     (credential_id, key_hash, workspace_id, role, created_at),
+                )
+                self._append_security_audit_event_locked(
+                    workspace_id=actor_workspace_id, occurred_at=created_at,
+                    actor_credential_id=actor_credential_id,
+                    action="workspace.created", target_id=workspace_id,
+                    details={"initial_admin_credential_id": credential_id},
                 )
         except sqlite3.IntegrityError as exc:
             raise RegistryConflictError("workspace or initial credential already exists") from exc
