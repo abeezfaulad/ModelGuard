@@ -55,8 +55,8 @@ class Principal:
 
 def hash_api_key(secret: str) -> str:
     """Hash a high-entropy API key for indexed lookup; never persist plaintext."""
-    if not isinstance(secret, str) or not secret:
-        raise ValueError("API key must be a non-empty string")
+    if not isinstance(secret, str) or not secret or len(secret) > 512:
+        raise ValueError("API key must be a non-empty string of at most 512 characters")
     return sha256(secret.encode("utf-8")).hexdigest()
 
 
