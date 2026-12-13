@@ -198,13 +198,19 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
             result["reason"] = "not_enough_labels_available_as_of_evaluation_time"
             return result
         from modelguard.monitoring.performance import classification_metrics
+        y_true = [event["label"] for event in labeled]
+        y_pred = [event["prediction"] for event in labeled]
+        # This endpoint is explicitly binary. Do not silently collapse
+        # multiclass labels into the negative class or accept JSON containers.
+        values = y_true + y_pred
+        if any(type(value) is not int for value in values) or len(set(values)) > 2:
+            result["reason"] = "incompatible_or_invalid_binary_classification_labels"
+            return result
         try:
             metrics = classification_metrics(
-                [event["label"] for event in labeled],
-                [event["prediction"] for event in labeled],
-                positive_label=positive_label,
+                y_true, y_pred, positive_label=positive_label,
             )
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError):
             result["reason"] = "incompatible_or_invalid_classification_labels"
             return result
         result["status"] = "measured"
