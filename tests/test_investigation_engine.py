@@ -183,7 +183,10 @@ def test_investigation_fails_closed_when_policy_threshold_for_task_is_missing(tm
     assert response.status_code == 201
     result = _evaluate(client, "case-no-classification-threshold")
     assert result.status_code == 201
-    assert result.json()["status"] == "insufficient_evidence"
+    # A measured drift signal warrants a warning, but missing task-specific
+    # performance policy must remain explicitly insufficient, never healthy.
+    assert result.json()["status"] == "warning"
+    assert result.json()["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
     assert result.json()["evidence"]["performance"]["reason"] == (
         "binary_classification_evidence_or_policy_threshold_missing"
     )
