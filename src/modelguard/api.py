@@ -1010,6 +1010,14 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        store.record_security_audit_event(
+            workspace_id=principal.workspace_id,
+            occurred_at=_now(),
+            actor_credential_id=principal.credential_id,
+            action="credential.created",
+            target_id=credential_id,
+            details={"role": payload.role, "expires_at": payload.expires_at},
+        )
         return {
             "credential_id": credential_id,
             "workspace_id": principal.workspace_id,
@@ -1042,6 +1050,14 @@ def create_app(
         )
         if not revoked:
             raise HTTPException(status_code=404, detail="credential not found or already revoked")
+        store.record_security_audit_event(
+            workspace_id=principal.workspace_id,
+            occurred_at=_now(),
+            actor_credential_id=principal.credential_id,
+            action="credential.revoked",
+            target_id=credential_id,
+            details={"role": target["role"]},
+        )
         return {"revoked": True, "credential_id": credential_id}
 
     @app.post("/api/v1/workspaces", status_code=201)
@@ -1053,17 +1069,26 @@ def create_app(
         if principal.role != "owner":
             raise HTTPException(status_code=403, detail="only the bootstrap owner can create workspaces")
         try:
-            inserted = store.create_workspace(
-                workspace_id=payload.workspace_id, name=payload.name, created_at=_now(),
-            )
             raw_key, credential_id = issue_api_key()
-            if inserted:
-                store.create_api_credential(
-                    credential_id=credential_id, key_hash=hash_api_key(raw_key),
-                    workspace_id=payload.workspace_id, role="admin", created_at=_now(),
-                )
-            else:
-                raise HTTPException(status_code=409, detail="workspace already exists")
+            created_at = _now()
+            store.create_workspace_with_credential(
+                workspace_id=payload.workspace_id,
+                name=payload.name,
+                created_at=created_at,
+                credential_id=credential_id,
+                key_hash=hash_api_key(raw_key),
+                role="admin",
+            )
+            store.record_security_audit_event(
+                workspace_id=principal.workspace_id,
+                occurred_at=_now(),
+                actor_credential_id=principal.credential_id,
+                action="workspace.created",
+                target_id=payload.workspace_id,
+                details={"initial_admin_credential_id": credential_id},
+            )
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
@@ -1073,5 +1098,26 @@ def create_app(
             "initial_admin_api_key": raw_key,
             "warning": "The initial administrator secret is shown once. Store it securely.",
         }
+
+    @app.get("/api/v1/security/audit")
+    def list_security_audit(
+        limit: int = 100,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        principal = authorize(authorization, permission="audit:read")
+        try:
+            events = store.list_security_audit_events(
+                workspace_id=principal.workspace_id, limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"events": events}
+
+    @app.get("/api/v1/security/audit/verify")
+    def verify_security_audit(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        principal = authorize(authorization, permission="audit:read")
+        return store.verify_security_audit_chain(workspace_id=principal.workspace_id)
 
     return app
