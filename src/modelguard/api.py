@@ -150,6 +150,10 @@ def create_app(
         rate_limit_requests, unauthenticated_rate_limit_requests, rate_limit_window_seconds,
     )):
         raise ValueError("rate-limit values must be positive integers")
+    if expected_key is not None and (
+        not isinstance(expected_key, str) or len(expected_key) < 32
+    ):
+        raise ValueError("bootstrap API key must contain at least 32 characters")
     if expected_key is None and not allow_unauthenticated:
         raise RuntimeError(
             "ModelGuard API authentication is not configured. Set api_key or "
