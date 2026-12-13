@@ -61,7 +61,7 @@ Model identifiers remain globally unique in this SQLite schema. This prevents cr
 
 - No human users, OIDC, SAML, browser sessions, MFA or interactive account recovery.
 - No per-user identity; audit attribution identifies a service credential ID.
-- No rate limiting, request quotas, brute-force controls or distributed revocation cache.
+- The API has SQLite-backed fixed-window limits per credential and per client IP for unauthenticated requests. These are local controls, not a distributed edge WAF or adaptive abuse-detection system; configure trusted ingress limits for internet-facing deployments.
 - No managed secret provider integration or automated key rotation.
 - No CSRF/session concerns yet because this increment uses bearer API credentials only; do not add cookie auth without CSRF defenses.
 - Workspace checks are enforced by the API layer. Direct access to the SQLite store is a trusted internal application boundary.
@@ -70,3 +70,10 @@ Model identifiers remain globally unique in this SQLite schema. This prevents cr
 - Workspace-level security events (credential creation/revocation and workspace provisioning) are stored in an append-only, hash-linked SQLite ledger with verification endpoints. The ledger is local and is not protected from a privileged host/database administrator.
 
 Before production use, add rate limiting, human identity where needed, external audit anchoring, managed secrets, database hardening, backup/restore tests, deployment-specific security controls and independent penetration testing.
+
+
+## Request rate limits
+
+The API applies SQLite-backed fixed-window limits to all `/api/v1/` requests. The defaults are 300 requests per 60-second window per authenticated credential and 30 requests per 60-second window per client IP for unauthenticated/invalid credentials. A blocked request receives HTTP 429 and a `Retry-After` header. Configure `rate_limit_requests`, `unauthenticated_rate_limit_requests` and `rate_limit_window_seconds` in `create_app` to change these values.
+
+The middleware intentionally ignores untrusted `X-Forwarded-For` headers. Behind a reverse proxy, the application sees the proxy address unless a separately trusted proxy integration is configured; put per-client limits at the ingress. These counters are a simple fixed-window safeguard, not a substitute for a WAF, bot mitigation, adaptive abuse detection or an independently operated distributed rate limiter.
