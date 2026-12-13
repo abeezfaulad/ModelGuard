@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-import hmac
 import re
 from typing import Final
 
@@ -73,11 +72,6 @@ def api_key_id(secret: str) -> str | None:
     """Extract the public lookup identifier from a generated key, if present."""
     match = KEY_RE.fullmatch(secret)
     return match.group(1) if match else None
-
-
-def verify_key_hash(candidate: str, stored_hash: str) -> bool:
-    """Constant-time digest comparison after credential-id indexed lookup."""
-    return hmac.compare_digest(hash_api_key(candidate), stored_hash)
 
 
 def require_role(role: str) -> None:
