@@ -173,7 +173,7 @@ def test_investigation_fails_closed_when_policy_threshold_for_task_is_missing(tm
     response = client.post(
         "/api/v1/models/risk/versions/v1/investigation-policies",
         json={
-            "policy_id": "regression-only", "policy_version": "1",
+            "policy_id": "production", "policy_version": "1",
             "min_labeled_samples": 4, "min_operational_events": 4,
             "min_drift_samples": 4, "regression_max_mae": 1.0,
         },
