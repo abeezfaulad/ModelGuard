@@ -255,18 +255,21 @@ class SQLiteEventStore:
         if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
             raise ValueError("credential key hash must be a SHA-256 hex digest")
         self._parse_timestamp(created_at)
-        with self._lock, self._connection:
-            self._connection.execute("BEGIN IMMEDIATE")
-            self._connection.execute(
-                "INSERT INTO workspaces(workspace_id, name, created_at) VALUES (?, ?, ?)",
-                (workspace_id, name, created_at),
-            )
-            self._connection.execute(
-                "INSERT INTO api_credentials "
-                "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
-                "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
-                (credential_id, key_hash, workspace_id, role, created_at),
-            )
+        try:
+            with self._lock, self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                self._connection.execute(
+                    "INSERT INTO workspaces(workspace_id, name, created_at) VALUES (?, ?, ?)",
+                    (workspace_id, name, created_at),
+                )
+                self._connection.execute(
+                    "INSERT INTO api_credentials "
+                    "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
+                    (credential_id, key_hash, workspace_id, role, created_at),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise RegistryConflictError("workspace or initial credential already exists") from exc
 
     def record_security_audit_event(
         self, *, workspace_id: str, occurred_at: str, actor_credential_id: str,
@@ -385,13 +388,16 @@ class SQLiteEventStore:
             self._parse_timestamp(expires_at)
         if not self.workspace_exists(workspace_id):
             raise LookupError("workspace not found")
-        with self._lock, self._connection:
-            self._connection.execute(
-                "INSERT INTO api_credentials "
-                "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                (credential_id, key_hash, workspace_id, role, created_at, expires_at),
-            )
+        try:
+            with self._lock, self._connection:
+                self._connection.execute(
+                    "INSERT INTO api_credentials "
+                    "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    (credential_id, key_hash, workspace_id, role, created_at, expires_at),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise RegistryConflictError("credential identity already exists") from exc
 
     def authenticate_api_key(self, *, key_hash: str, now: str) -> dict[str, Any] | None:
         with self._lock:
