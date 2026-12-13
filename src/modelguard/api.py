@@ -391,7 +391,12 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
                     raise HTTPException(status_code=422, detail=f"numeric feature {name!r} edges must be strictly increasing")
             else:
                 categories = feature.get("categories")
-                if not isinstance(categories, list) or len(categories) != len(counts) or len(set(categories)) != len(categories) or any(not isinstance(value, str) for value in categories):
+                if (
+                    not isinstance(categories, list)
+                    or len(categories) != len(counts)
+                    or any(not isinstance(value, str) for value in categories)
+                    or len(set(categories)) != len(categories)
+                ):
                     raise HTTPException(status_code=422, detail=f"categorical feature {name!r} categories must be unique strings aligned with counts")
         try:
             inserted = store.save_reference_profile(
