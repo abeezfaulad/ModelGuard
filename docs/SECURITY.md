@@ -67,6 +67,6 @@ Model identifiers remain globally unique in this SQLite schema. This prevents cr
 - Workspace checks are enforced by the API layer. Direct access to the SQLite store is a trusted internal application boundary.
 - SQLite remains a local/single-process profile; production multi-tenant deployment requires a database and topology with demonstrated isolation and concurrency behavior.
 - Existing historical model rows are migrated into the `default` workspace.
-- The audit chain is local and is not protected from a privileged host/database administrator.
+- Workspace-level security events (credential creation/revocation and workspace provisioning) are stored in an append-only, hash-linked SQLite ledger with verification endpoints. The ledger is local and is not protected from a privileged host/database administrator.
 
 Before production use, add rate limiting, human identity where needed, external audit anchoring, managed secrets, database hardening, backup/restore tests, deployment-specific security controls and independent penetration testing.
