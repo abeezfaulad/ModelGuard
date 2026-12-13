@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 
@@ -381,11 +383,11 @@ def test_security_audit_events_are_append_only(tmp_path):
 
     store = SQLiteEventStore(database)
     try:
-        with pytest.raises(Exception, match="append-only"):
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             store._connection.execute(
                 "UPDATE security_audit_events SET action = 'forged' WHERE audit_id = 1"
             )
-        with pytest.raises(Exception, match="append-only"):
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             store._connection.execute(
                 "DELETE FROM security_audit_events WHERE audit_id = 1"
             )
