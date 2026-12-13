@@ -3,7 +3,10 @@ import sqlite3
 import pytest
 
 
-def _test_client(database, key="secret"):
+TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
+
+
+def _test_client(database, key=TEST_API_KEY):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
@@ -28,7 +31,7 @@ def _register_model(client, headers):
 
 def test_model_registry_prediction_ingestion_and_delayed_label(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     registry = client.get("/api/v1/models", headers=headers)
     assert registry.status_code == 200
@@ -55,7 +58,7 @@ def test_model_registry_prediction_ingestion_and_delayed_label(tmp_path):
 
 def test_prediction_requires_registered_model_version(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     event = {
         "event_id": "evt-1", "model_id": "fraud", "model_version": "unknown",
         "prediction_id": "pred-1", "occurred_at": "2026-12-11T10:00:00Z",
@@ -67,7 +70,7 @@ def test_prediction_requires_registered_model_version(tmp_path):
 
 def test_registry_rejects_conflicting_model_identity(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.post(
         "/api/v1/models",
@@ -84,7 +87,7 @@ def test_api_rejects_missing_credentials(tmp_path):
 
 def test_monitoring_performance_window_respects_label_as_of_and_reports_sufficiency(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     event = {
         "event_id": "evt-window", "model_id": "fraud", "model_version": "1",
@@ -126,7 +129,7 @@ def test_monitoring_performance_window_respects_label_as_of_and_reports_sufficie
 
 def test_monitoring_performance_requires_timezone_aware_window(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.get(
         "/api/v1/models/fraud/versions/1/monitoring/performance",
@@ -142,7 +145,7 @@ def test_monitoring_performance_requires_timezone_aware_window(tmp_path):
 
 def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     for index, (prediction, label) in enumerate([(0, 0), (1, 1), (2, 2)]):
         event = {
@@ -176,7 +179,7 @@ def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
 
 def test_monitoring_performance_distinguishes_unknown_version_from_empty_window(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.get(
         "/api/v1/models/fraud/versions/does-not-exist/monitoring/performance",
@@ -214,7 +217,7 @@ def test_unauthenticated_mode_requires_explicit_opt_in(tmp_path, monkeypatch):
 
 def test_scoped_api_key_role_permissions_and_revocation(tmp_path):
     client = _test_client(tmp_path / "security.db")
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, owner)
 
     issued = client.post(
@@ -254,7 +257,7 @@ def test_scoped_api_key_role_permissions_and_revocation(tmp_path):
 
 def test_workspace_isolation_hides_foreign_models_and_filters_registry(tmp_path):
     client = _test_client(tmp_path / "workspaces.db")
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     created = client.post(
         "/api/v1/workspaces",
         json={"workspace_id": "team-b", "name": "Team B"},
@@ -280,7 +283,7 @@ def test_api_key_secret_is_not_persisted_in_plaintext(tmp_path):
 
     database = tmp_path / "hashed-keys.db"
     client = _test_client(database)
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     response = client.post(
         "/api/v1/security/api-keys",
         json={"role": "reader"},
@@ -301,7 +304,7 @@ def test_api_key_secret_is_not_persisted_in_plaintext(tmp_path):
 
 def test_expired_api_key_cannot_authenticate(tmp_path):
     client = _test_client(tmp_path / "expired.db")
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     issued = client.post(
         "/api/v1/security/api-keys",
         json={"role": "reader", "expires_at": "2000-01-01T00:00:00Z"},
@@ -312,7 +315,7 @@ def test_expired_api_key_cannot_authenticate(tmp_path):
 
 def test_admin_cannot_revoke_higher_privilege_owner_credential(tmp_path):
     client = _test_client(tmp_path / "credential-hierarchy.db")
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     issued_owner = client.post(
         "/api/v1/security/api-keys", json={"role": "owner"}, headers=owner,
     )
@@ -332,7 +335,7 @@ def test_admin_cannot_revoke_higher_privilege_owner_credential(tmp_path):
 
 def test_model_id_cannot_be_claimed_by_another_workspace(tmp_path):
     client = _test_client(tmp_path / "model-collision.db")
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, owner)
     created = client.post(
         "/api/v1/workspaces",
@@ -350,7 +353,7 @@ def test_model_id_cannot_be_claimed_by_another_workspace(tmp_path):
 
 def test_security_credential_events_are_audited_and_chain_verifies(tmp_path):
     client = _test_client(tmp_path / "security-audit.db")
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     issued = client.post(
         "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
     )
@@ -375,7 +378,7 @@ def test_security_audit_events_are_append_only(tmp_path):
 
     database = tmp_path / "security-audit-immutable.db"
     client = _test_client(database)
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     response = client.post(
         "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
     )
@@ -403,11 +406,11 @@ def test_authenticated_api_requests_are_rate_limited_per_credential(tmp_path):
 
     client = TestClient(create_app(
         str(tmp_path / "rate-limit.db"),
-        api_key="secret",
+        api_key=TEST_API_KEY,
         rate_limit_requests=2,
         rate_limit_window_seconds=60,
     ))
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     assert client.get("/api/v1/models", headers=headers).status_code == 200
     assert client.get("/api/v1/models", headers=headers).status_code == 200
     limited = client.get("/api/v1/models", headers=headers)
@@ -423,7 +426,7 @@ def test_unauthenticated_api_requests_are_rate_limited_by_client_ip(tmp_path):
 
     client = TestClient(create_app(
         str(tmp_path / "unauth-rate-limit.db"),
-        api_key="secret",
+        api_key=TEST_API_KEY,
         unauthenticated_rate_limit_requests=2,
         rate_limit_window_seconds=60,
     ))
@@ -439,14 +442,14 @@ def test_rate_limit_configuration_rejects_invalid_values(tmp_path):
     with pytest.raises(ValueError, match="positive integers"):
         create_app(
             str(tmp_path / "bad-rate-limit.db"),
-            api_key="secret",
+            api_key=TEST_API_KEY,
             rate_limit_requests=0,
         )
 
 
 def test_generated_api_key_is_verified_against_its_credential_id(tmp_path):
     client = _test_client(tmp_path / "key-id-verification.db")
-    owner = {"Authorization": "Bearer secret"}
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     issued = client.post(
         "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
     )
