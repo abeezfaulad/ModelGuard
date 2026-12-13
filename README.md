@@ -25,8 +25,8 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | Numeric drift | Reference-quantile PSI |
 | Categorical drift | PSI and base-2 Jensen–Shannon divergence |
 | Distribution statistics | Two-sample empirical KS distance and 1-D Wasserstein distance |
-| Performance | Binary classification and regression metrics |
-| Model registry | SQLite model identities and immutable versions; conflicting identity reuse is rejected |\n| Event storage | SQLite prediction events, idempotency and delayed-label revision history |
+| Performance | Delayed-label binary classification and regression windows; predicted-class confidence reliability |
+| Model registry | SQLite model identities and immutable versions; conflicting identity reuse is rejected |\n| Event storage | SQLite prediction events, idempotency, delayed-label revision history, aggregate reference profiles, operational events and investigation snapshots |
 | API | Optional FastAPI model/version registration, registry listing, prediction/label ingestion and label lookup |
 | SDK | Standard-library synchronous Python client |
 | Decisions | Evidence-aware conservative intervention policy |
@@ -131,6 +131,13 @@ The local deployment controller is single-host infrastructure. It is not a distr
 - `POST /api/v1/predictions` — requires a registered model/version
 - `POST /api/v1/labels`
 - `GET /api/v1/models/{model_id}/predictions/{prediction_id}/label`
+- `GET /api/v1/models/{model_id}/versions/{version}/monitoring/performance` — binary classification
+- `GET /api/v1/models/{model_id}/versions/{version}/monitoring/regression` — regression MAE/MSE/RMSE
+- `GET /api/v1/models/{model_id}/versions/{version}/monitoring/confidence` — predicted-class confidence reliability
+- `POST /api/v1/models/{model_id}/versions/{version}/reference-profiles` — store aggregate histogram counts
+- `POST /api/v1/models/{model_id}/versions/{version}/monitoring/drift` — compare current counts with a reference profile
+- `POST /api/v1/operational-events` and `GET .../monitoring/operations` — bounded operational telemetry and window summaries
+- `POST /api/v1/investigations` and `GET .../investigations` — persist evidence snapshots and conservative signal correlation
 
 Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint.
 
@@ -168,7 +175,10 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 
 - Numeric PSI currently uses reference quantile bins; production-grade statistical calibration, small-sample policy and multiple-testing correction remain future work.
 - Categorical categories are string-normalized; callers should avoid distinct category values with identical string representations.
-- Performance metrics currently cover binary classification and regression, not multiclass, calibration, ROC-AUC or fairness.
+- Performance endpoints cover binary classification, regression and predicted-class confidence reliability. Confidence reliability is not positive-class probability calibration; multiclass, ROC-AUC, fairness and probability-vector calibration are not implemented.
+- Reference-profile drift compares caller-supplied aggregate histogram counts on fixed numeric edges or categorical categories. It does not extract features from prediction payloads or claim that drift proves model degradation.
+- Operational telemetry stores bounded component/status/latency/error-code metadata, not raw exception messages. Its initial health summary is event-window based and not a full infrastructure observability agent.
+- Investigation records preserve caller-supplied signal snapshots and evidence references. They are auditable records, not yet an independent evidence-correlation engine that recomputes every source signal.
 - The event store currently stores prediction outputs and labels, not a complete feature-event warehouse. Registry metadata is caller-supplied and should not contain secrets or personal data.
 - SDK async batching, retries, offline buffering and queue backpressure are not implemented.
 - API workspace isolation, user identity, RBAC, rate limits, retention controls and production secret rotation are not implemented.
