@@ -134,3 +134,37 @@ def test_monitoring_performance_requires_timezone_aware_window(tmp_path):
         headers=headers,
     )
     assert response.status_code == 422
+
+
+def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
+    client = _test_client(tmp_path / "events.db")
+    headers = {"Authorization": "Bearer secret"}
+    _register_model(client, headers)
+    for index, (prediction, label) in enumerate([(0, 0), (1, 1), (2, 2)]):
+        event = {
+            "event_id": f"evt-multi-{index}", "model_id": "fraud",
+            "model_version": "1", "prediction_id": f"pred-multi-{index}",
+            "occurred_at": f"2026-12-11T10:0{index}:00Z",
+            "prediction": prediction,
+        }
+        assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
+        observed = {
+            "model_id": "fraud", "prediction_id": f"pred-multi-{index}",
+            "label": label, "observed_at": "2026-12-12T10:00:00Z",
+        }
+        assert client.post("/api/v1/labels", json=observed, headers=headers).status_code == 200
+
+    response = client.get(
+        "/api/v1/models/fraud/versions/1/monitoring/performance",
+        params={
+            "start": "2026-12-11T00:00:00Z",
+            "end": "2026-12-12T00:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "min_samples": 3,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_evidence"
+    assert response.json()["metrics"] is None
+    assert response.json()["reason"] == "incompatible_or_invalid_binary_classification_labels"
