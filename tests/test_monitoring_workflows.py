@@ -189,6 +189,11 @@ def test_reference_profile_drift_operations_and_investigation_workflow(tmp_path)
     )
     assert investigation.status_code == 201
     assert investigation.json()["status"] == "degraded"
+    replay = client.post(
+        "/api/v1/investigations", json=investigation_payload, headers=headers,
+    )
+    assert replay.status_code == 201
+    assert replay.json()["inserted"] is False
     listed = client.get(
         "/api/v1/models/fraud/versions/1/investigations", headers=headers,
     )
