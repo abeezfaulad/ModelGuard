@@ -516,12 +516,28 @@ class SQLiteEventStore:
         except sqlite3.IntegrityError as exc:
             raise RegistryConflictError("credential identity already exists") from exc
 
-    def authenticate_api_key(self, *, key_hash: str, now: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT credential_id, workspace_id, role, expires_at, revoked_at "
-                "FROM api_credentials WHERE key_hash = ?", (key_hash,)
-            ).fetchone()
+    def authenticate_api_key(
+        self, *, key_hash: str, now: str, credential_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if credential_id is not None:
+            with self._lock:
+                row = self._connection.execute(
+                    "SELECT credential_id, key_hash, workspace_id, role, expires_at, revoked_at "
+                    "FROM api_credentials WHERE credential_id = ?", (credential_id,)
+                ).fetchone()
+            if row is None:
+                return None
+            from modelguard.security import verify_key_hash
+            if not verify_key_hash(key_hash, row["key_hash"]):
+                return None
+        else:
+            # The bootstrap key may be an operator-supplied legacy secret without
+            # an embedded public credential id. Generated keys use the branch above.
+            with self._lock:
+                row = self._connection.execute(
+                    "SELECT credential_id, key_hash, workspace_id, role, expires_at, revoked_at "
+                    "FROM api_credentials WHERE key_hash = ?", (key_hash,)
+                ).fetchone()
         if row is None or row["revoked_at"] is not None:
             return None
         if row["expires_at"] is not None:
