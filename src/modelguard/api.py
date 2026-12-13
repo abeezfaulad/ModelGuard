@@ -674,8 +674,7 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
         elif payload.performance_kind == "classification":
             values = [event["label"] for event in labeled] + [event["prediction"] for event in labeled]
             if (
-                any(type(value) is not int for value in values)
-                or len(set(values)) > 2
+                any(type(value) is not int or value not in {0, 1} for value in values)
                 or policy["classification_min_accuracy"] is None
             ):
                 performance["reason"] = "binary_classification_evidence_or_policy_threshold_missing"
