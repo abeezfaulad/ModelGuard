@@ -29,7 +29,7 @@ def _register(client):
     ).status_code == 201
 
 
-def _seed(client, labels):
+def _seed(client, labels, operational_statuses=None):
     headers = _headers()
     for index, label in enumerate(labels):
         prediction = [1, 1, 0, 0][index]
@@ -51,7 +51,8 @@ def _seed(client, labels):
             },
             headers=headers,
         ).status_code == 200
-    for index, status in enumerate(["ok", "ok", "failed", "ok"]):
+    statuses = operational_statuses or ["ok", "ok", "failed", "ok"]
+    for index, status in enumerate(statuses):
         assert client.post(
             "/api/v1/operational-events",
             json={
@@ -156,7 +157,7 @@ def test_investigation_recomputes_persisted_evidence_and_records_audit(tmp_path)
 def test_drift_alone_can_only_create_warning_not_degraded(tmp_path):
     client = _client(tmp_path / "drift-only.db")
     _register(client)
-    _seed(client, [1, 1, 0, 0])
+    _seed(client, [1, 1, 0, 0], operational_statuses=["ok"] * 4)
     assert _policy(client).status_code == 201
     result = _evaluate(client, "case-drift-only")
     assert result.status_code == 201
@@ -169,7 +170,7 @@ def test_drift_alone_can_only_create_warning_not_degraded(tmp_path):
 def test_investigation_fails_closed_when_policy_threshold_for_task_is_missing(tmp_path):
     client = _client(tmp_path / "missing-policy-threshold.db")
     _register(client)
-    _seed(client, [1, 1, 0, 0])
+    _seed(client, [1, 1, 0, 0], operational_statuses=["ok"] * 4)
     response = client.post(
         "/api/v1/models/risk/versions/v1/investigation-policies",
         json={
