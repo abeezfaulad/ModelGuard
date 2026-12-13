@@ -57,7 +57,7 @@ def test_regression_and_confidence_monitoring_end_to_end(tmp_path):
     _register_model(client, headers)
 
     for index, (prediction, label, confidence) in enumerate([
-        (1, 1, 0.9), (1, 1, 0.8), (0, 0, 0.2), (0, 0, 0.1),
+        (1, 1, 0.9), (1, 1, 0.8), (0, 1, 0.2), (0, 1, 0.1),
     ]):
         prediction_id = f"cal-{index}"
         _post_prediction(
