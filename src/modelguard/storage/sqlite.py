@@ -46,6 +46,14 @@ class SQLiteEventStore:
             );
             CREATE INDEX IF NOT EXISTS idx_api_credentials_workspace
                 ON api_credentials(workspace_id, credential_id);
+            CREATE TABLE IF NOT EXISTS api_rate_limits (
+                subject_hash TEXT NOT NULL,
+                window_bucket INTEGER NOT NULL,
+                request_count INTEGER NOT NULL CHECK(request_count > 0),
+                PRIMARY KEY(subject_hash, window_bucket)
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_rate_limits_bucket
+                ON api_rate_limits(window_bucket);
             CREATE TABLE IF NOT EXISTS security_audit_events (
                 audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
@@ -220,6 +228,34 @@ class SQLiteEventStore:
     @staticmethod
     def _json(value: Any) -> str:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def consume_rate_limit(
+        self, *, subject_hash: str, window_bucket: int, limit: int,
+    ) -> int:
+        """Atomically increment a fixed-window request counter and return its count."""
+        if not re.fullmatch(r"[a-f0-9]{64}", subject_hash):
+            raise ValueError("rate-limit subject must be a SHA-256 digest")
+        if window_bucket < 0 or limit < 1:
+            raise ValueError("rate-limit window and limit must be positive")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._connection.execute(
+                "INSERT INTO api_rate_limits(subject_hash, window_bucket, request_count) "
+                "VALUES (?, ?, 1) ON CONFLICT(subject_hash, window_bucket) "
+                "DO UPDATE SET request_count = request_count + 1",
+                (subject_hash, window_bucket),
+            )
+            row = self._connection.execute(
+                "SELECT request_count FROM api_rate_limits "
+                "WHERE subject_hash = ? AND window_bucket = ?",
+                (subject_hash, window_bucket),
+            ).fetchone()
+            # Keep only the current and immediately preceding windows.
+            self._connection.execute(
+                "DELETE FROM api_rate_limits WHERE window_bucket < ?",
+                (window_bucket - 1,),
+            )
+            return int(row["request_count"])
 
     def create_workspace(self, *, workspace_id: str, name: str, created_at: str) -> bool:
         if (
