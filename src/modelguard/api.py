@@ -174,6 +174,8 @@ def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -
         authorize(authorization)
         if not 1 <= min_samples <= 10000:
             raise HTTPException(status_code=422, detail="min_samples must be between 1 and 10000")
+        if not store.has_model_version(model_id=model_id, version=model_version):
+            raise HTTPException(status_code=404, detail="model version not found")
         try:
             events = store.prediction_window(
                 model_id=model_id, model_version=model_version,
