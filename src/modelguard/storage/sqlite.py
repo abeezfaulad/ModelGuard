@@ -505,7 +505,8 @@ class SQLiteEventStore:
                 raise EventConflictError("investigation_id already exists with different content")
             self._connection.execute(
                 "INSERT INTO investigations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (investigation_id, *values),
+                (investigation_id, model_id, model_version, created_at,
+                 window_start, window_end, status, rationale, payload),
             )
         return True
 
