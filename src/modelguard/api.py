@@ -3,21 +3,19 @@ from __future__ import annotations
 
 import os
 import re
-import secrets
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
 try:
-    from fastapi import FastAPI, Header, HTTPException, Request
-    from fastapi.responses import JSONResponse
+    from fastapi import FastAPI, Header, HTTPException
     from pydantic import BaseModel, Field
 except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
 from modelguard.storage import SQLiteEventStore
-from modelguard.security import Principal, hash_api_key, issue_api_key, require_role
+from modelguard.security import Principal, ROLE_PERMISSIONS, hash_api_key, issue_api_key, require_role
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence, distribution_drift,
@@ -656,7 +654,7 @@ def create_app(
                 model_id=model_id, model_version=model_version,
                 entity_type="investigation_policy",
                 entity_id=f"{payload.policy_id}:{payload.policy_version}",
-                details={"policy": policy, "identity_is_shared_api_credential": bool(expected_key)},
+                details={"policy": policy, "credential_id": principal.credential_id},
             )
         return {
             "created": True, "inserted": inserted,
@@ -977,7 +975,7 @@ def create_app(
         principal = authorize(authorization, permission="credential:admin")
         try:
             require_role(payload.role)
-            if not set(__import__("modelguard.security", fromlist=["ROLE_PERMISSIONS"]).ROLE_PERMISSIONS[payload.role]).issubset(principal.permissions):
+            if not ROLE_PERMISSIONS[payload.role].issubset(principal.permissions):
                 raise HTTPException(status_code=403, detail="cannot grant a role with greater permissions")
             if payload.expires_at is not None:
                 expiry = store._parse_timestamp(payload.expires_at)
