@@ -30,8 +30,25 @@ class SQLiteEventStore:
         self._connection.execute("PRAGMA busy_timeout = 5000")
         self._connection.executescript(
             """
+            CREATE TABLE IF NOT EXISTS workspaces (
+                workspace_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS api_credentials (
+                credential_id TEXT PRIMARY KEY,
+                key_hash TEXT NOT NULL UNIQUE,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                revoked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_credentials_workspace
+                ON api_credentials(workspace_id, credential_id);
             CREATE TABLE IF NOT EXISTS models (
                 model_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL DEFAULT 'default' REFERENCES workspaces(workspace_id),
                 display_name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 metadata_json TEXT NOT NULL
@@ -149,6 +166,20 @@ class SQLiteEventStore:
                 ON label_revisions(event_id, revision_id);
             """
         )
+        # Migrate legacy databases without discarding model/event history.
+        with self._lock, self._connection:
+            model_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(models)")
+            }
+            if "workspace_id" not in model_columns:
+                self._connection.execute(
+                    "ALTER TABLE models ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'"
+                )
+            self._connection.execute(
+                "INSERT OR IGNORE INTO workspaces(workspace_id, name, created_at) "
+                "VALUES ('default', 'Default workspace', '1970-01-01T00:00:00Z')"
+            )
+
         # Upgrade databases created before the registry existed. Preserve historical
         # events by deriving only the model/version identities already present.
         with self._lock, self._connection:
@@ -167,9 +198,88 @@ class SQLiteEventStore:
     def _json(value: Any) -> str:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
+    def create_workspace(self, *, workspace_id: str, name: str, created_at: str) -> bool:
+        if any(not isinstance(v, str) or not v.strip() for v in (workspace_id, name, created_at)):
+            raise ValueError("workspace identity, name and timestamp must be non-empty")
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "INSERT OR IGNORE INTO workspaces(workspace_id, name, created_at) VALUES (?, ?, ?)",
+                (workspace_id, name, created_at),
+            )
+            if cursor.rowcount == 0:
+                row = self._connection.execute(
+                    "SELECT name FROM workspaces WHERE workspace_id = ?", (workspace_id,)
+                ).fetchone()
+                if row is None or row["name"] != name:
+                    raise RegistryConflictError("workspace id already exists with different metadata")
+                return False
+        return True
+
+    def workspace_exists(self, workspace_id: str) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM workspaces WHERE workspace_id = ?", (workspace_id,)
+            ).fetchone() is not None
+
+    def model_in_workspace(self, *, model_id: str, workspace_id: str) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM models WHERE model_id = ? AND workspace_id = ?",
+                (model_id, workspace_id),
+            ).fetchone() is not None
+
+    def create_api_credential(
+        self, *, credential_id: str, key_hash: str, workspace_id: str,
+        role: str, created_at: str, expires_at: str | None = None,
+    ) -> None:
+        if not self.workspace_exists(workspace_id):
+            raise LookupError("workspace not found")
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO api_credentials "
+                "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                (credential_id, key_hash, workspace_id, role, created_at, expires_at),
+            )
+
+    def authenticate_api_key(self, *, key_hash: str, now: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT credential_id, workspace_id, role, expires_at, revoked_at "
+                "FROM api_credentials WHERE key_hash = ?", (key_hash,)
+            ).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return None
+        if row["expires_at"] is not None:
+            expiry = self._parse_timestamp(row["expires_at"])
+            current = self._parse_timestamp(now)
+            if current >= expiry:
+                return None
+        return dict(row)
+
+    def revoke_api_credential(
+        self, *, credential_id: str, workspace_id: str, revoked_at: str,
+    ) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "UPDATE api_credentials SET revoked_at = ? "
+                "WHERE credential_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+                (revoked_at, credential_id, workspace_id),
+            )
+            return cursor.rowcount == 1
+
+    def list_api_credentials(self, *, workspace_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT credential_id, role, created_at, expires_at, revoked_at "
+                "FROM api_credentials WHERE workspace_id = ? ORDER BY created_at, credential_id",
+                (workspace_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def register_model(
         self, *, model_id: str, display_name: str, created_at: str,
-        metadata: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None, workspace_id: str = "default",
     ) -> bool:
         """Register a stable external model identity; exact replays are idempotent."""
         if any(not isinstance(v, str) or not v.strip() for v in (model_id, display_name, created_at)):
@@ -188,9 +298,14 @@ class SQLiteEventStore:
                 if tuple(row) == values:
                     return False
                 raise RegistryConflictError("model_id already exists with different metadata")
+            if self._connection.execute(
+                "SELECT 1 FROM workspaces WHERE workspace_id = ?", (workspace_id,)
+            ).fetchone() is None:
+                raise LookupError("workspace not found")
             self._connection.execute(
-                "INSERT INTO models VALUES (?, ?, ?, ?)",
-                (model_id, display_name, created_at, metadata_json),
+                "INSERT INTO models(model_id, display_name, created_at, metadata_json, workspace_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (model_id, display_name, created_at, metadata_json, workspace_id),
             )
         return True
 
@@ -233,12 +348,18 @@ class SQLiteEventStore:
                 (model_id, version),
             ).fetchone() is not None
 
-    def list_models(self) -> list[dict[str, Any]]:
-        """Return registered model identities and their immutable version metadata."""
+    def list_models(self, *, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        """Return models visible to one workspace; None is reserved for internal use."""
         with self._lock:
-            models = self._connection.execute(
-                "SELECT model_id, display_name, created_at, metadata_json FROM models ORDER BY model_id"
-            ).fetchall()
+            if workspace_id is None:
+                models = self._connection.execute(
+                    "SELECT model_id, display_name, created_at, metadata_json FROM models ORDER BY model_id"
+                ).fetchall()
+            else:
+                models = self._connection.execute(
+                    "SELECT model_id, display_name, created_at, metadata_json FROM models "
+                    "WHERE workspace_id = ?", (workspace_id,)
+                ).fetchall()
             result = []
             for model in models:
                 versions = self._connection.execute(
