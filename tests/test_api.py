@@ -344,3 +344,50 @@ def test_model_id_cannot_be_claimed_by_another_workspace(tmp_path):
         headers=other,
     )
     assert response.status_code == 409
+
+
+def test_security_credential_events_are_audited_and_chain_verifies(tmp_path):
+    client = _test_client(tmp_path / "security-audit.db")
+    owner = {"Authorization": "Bearer secret"}
+    issued = client.post(
+        "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
+    )
+    assert issued.status_code == 201
+    credential_id = issued.json()["credential_id"]
+    revoked = client.delete(
+        f"/api/v1/security/api-keys/{credential_id}", headers=owner,
+    )
+    assert revoked.status_code == 200
+
+    events = client.get("/api/v1/security/audit", headers=owner)
+    assert events.status_code == 200
+    actions = [event["action"] for event in events.json()["events"]]
+    assert actions == ["credential.revoked", "credential.created"]
+    verified = client.get("/api/v1/security/audit/verify", headers=owner)
+    assert verified.status_code == 200
+    assert verified.json()["valid"] is True
+
+
+def test_security_audit_events_are_append_only(tmp_path):
+    from modelguard.storage import SQLiteEventStore
+
+    database = tmp_path / "security-audit-immutable.db"
+    client = _test_client(database)
+    owner = {"Authorization": "Bearer secret"}
+    response = client.post(
+        "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
+    )
+    assert response.status_code == 201
+
+    store = SQLiteEventStore(database)
+    try:
+        with pytest.raises(Exception, match="append-only"):
+            store._connection.execute(
+                "UPDATE security_audit_events SET action = 'forged' WHERE audit_id = 1"
+            )
+        with pytest.raises(Exception, match="append-only"):
+            store._connection.execute(
+                "DELETE FROM security_audit_events WHERE audit_id = 1"
+            )
+    finally:
+        store.close()
