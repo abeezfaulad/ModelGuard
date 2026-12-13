@@ -18,7 +18,9 @@ except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
 from modelguard.storage import SQLiteEventStore
-from modelguard.security import Principal, ROLE_PERMISSIONS, hash_api_key, issue_api_key, require_role
+from modelguard.security import (
+    Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
+)
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence, distribution_drift,
@@ -179,6 +181,7 @@ def create_app(
                 try:
                     credential = store.authenticate_api_key(
                         key_hash=hash_api_key(supplied), now=_now(),
+                        credential_id=api_key_id(supplied),
                     )
                 except (TypeError, ValueError):
                     credential = None
@@ -227,7 +230,9 @@ def create_app(
                 raise HTTPException(status_code=401, detail="invalid API credentials")
             try:
                 key_hash = hash_api_key(supplied)
-                credential = store.authenticate_api_key(key_hash=key_hash, now=_now())
+                credential = store.authenticate_api_key(
+                    key_hash=key_hash, now=_now(), credential_id=api_key_id(supplied),
+                )
             except (TypeError, ValueError):
                 credential = None
             if credential is None:
