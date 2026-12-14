@@ -204,6 +204,14 @@ class LifecycleLedger:
             raise
         return decision
 
+    def last_approved_retraining_at(self, *, workspace_id: str, model_id: str) -> str | None:
+        row = self.db.execute(
+            "SELECT MAX(approved_at) AS approved_at FROM retraining_requests "
+            "WHERE workspace_id=? AND model_id=? AND status='approved'",
+            (workspace_id, model_id),
+        ).fetchone()
+        return row["approved_at"] if row and row["approved_at"] else None
+
     def approve_retraining(self, request_id: str, *, workspace_id: str,
                            approved_by: str, reason: str) -> None:
         if not approved_by.strip() or not reason.strip():
