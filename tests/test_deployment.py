@@ -95,3 +95,22 @@ def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
     deployed=c.current("m")
     with open(deployed["artifact_path"],"wb") as f: f.write(b"tampered")
     with pytest.raises(DeploymentError): c.current("m")
+
+
+def test_canary_evidence_is_immutable_after_recording(tmp_path):
+    artifact=tmp_path/"candidate.bin"; artifact.write_bytes(b"candidate")
+    controller=DeploymentController(tmp_path/"mg")
+    controller.register_artifact("fraud","2.0",artifact)
+    controller.record_canary(
+        "fraud","2.0",deployment_id="immutable-canary",checked_by="monitor",
+        requests=200,errors=0,p95_latency_ms=50,regression=0,
+        minimum_requests=100,maximum_error_rate=0.02,
+        maximum_p95_latency_ms=200,maximum_regression=0.05,
+    )
+    with pytest.raises(DeploymentError):
+        controller.record_canary(
+            "fraud","2.0",deployment_id="immutable-canary",checked_by="monitor",
+            requests=200,errors=20,p95_latency_ms=300,regression=0.2,
+            minimum_requests=100,maximum_error_rate=0.02,
+            maximum_p95_latency_ms=200,maximum_regression=0.05,
+        )
