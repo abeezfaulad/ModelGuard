@@ -112,14 +112,15 @@ class LifecycleLedger:
                 PRIMARY KEY(workspace_id, request_id)
             );
             CREATE TABLE IF NOT EXISTS canary_checks (
-                deployment_id TEXT PRIMARY KEY,
+                deployment_id TEXT NOT NULL,
                 workspace_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 reasons_json TEXT NOT NULL,
                 metrics_json TEXT NOT NULL,
                 checked_at TEXT NOT NULL,
-                checked_by TEXT NOT NULL
+                checked_by TEXT NOT NULL,
+                PRIMARY KEY(workspace_id, deployment_id)
             );
             CREATE TABLE IF NOT EXISTS candidate_validations (
                 candidate_id TEXT NOT NULL,
