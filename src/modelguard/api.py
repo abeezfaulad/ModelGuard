@@ -163,16 +163,13 @@ class RetentionHoldIn(BaseModel):
 class RetrainingAuthorizationIn(BaseModel):
     request_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
     investigation_id: str = Field(min_length=1, max_length=200)
     policy_id: str = Field(min_length=1, max_length=100)
     policy_version: str = Field(min_length=1, max_length=100)
     enabled: bool = False
     min_labeled_samples: int = Field(ge=1, le=1000000)
     cooldown_seconds: int = Field(default=86400, ge=0, le=31536000)
-    investigation_status: str
-    performance_status: str
-    labeled_samples: int = Field(ge=0)
-    last_retraining_at: str | None = None
 
 
 class LifecycleApprovalIn(BaseModel):
@@ -1422,19 +1419,37 @@ def create_app(
             model_id=payload.model_id,
         )
         try:
+            persisted = store.list_investigations(
+                model_id=payload.model_id, model_version=payload.model_version,
+            )
+            investigation = next(
+                (item for item in persisted
+                 if item["investigation_id"] == payload.investigation_id), None,
+            )
+            if investigation is None:
+                raise LifecyclePolicyError("persisted investigation not found")
+            evidence = investigation.get("evidence", {})
+            if evidence.get("provenance") != "server_recomputed_from_persisted_event_store_snapshot":
+                raise LifecyclePolicyError("investigation evidence is not server-recomputed")
+            performance = evidence.get("performance", {})
+            performance_state = performance.get("decision_state", "unknown")
+            labeled_samples = performance.get("labeled_count", 0)
             policy = RetrainingPolicy(
                 policy_id=payload.policy_id, version=payload.policy_version,
                 enabled=payload.enabled, min_labeled_samples=payload.min_labeled_samples,
                 cooldown_seconds=payload.cooldown_seconds,
             )
+            last_approved = lifecycle_ledger.last_approved_retraining_at(
+                workspace_id=principal.workspace_id, model_id=payload.model_id,
+            )
             result = lifecycle_ledger.authorize_retraining(
                 request_id=payload.request_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, investigation_id=payload.investigation_id,
                 requested_by=principal.credential_id, policy=policy,
-                investigation_status=payload.investigation_status,
-                performance_status=payload.performance_status,
-                labeled_samples=payload.labeled_samples,
-                last_retraining_at=payload.last_retraining_at,
+                investigation_status=investigation["status"],
+                performance_status=performance_state,
+                labeled_samples=labeled_samples,
+                last_retraining_at=last_approved,
             )
         except (ValueError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
