@@ -43,7 +43,7 @@ def test_retention_api_enforces_expiry_and_preserves_audit(tmp_path):
     })
     assert result.status_code == 200
     assert result.json()["deleted_count"] == 1
-    assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
+    assert client.get("/api/v1/security/audit/verify", headers=headers).json()["valid"] is True
 
 
 def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_path):
