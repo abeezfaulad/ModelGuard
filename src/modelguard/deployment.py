@@ -11,6 +11,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from modelguard.validation import MetricConstraint, validate_candidate as evaluate_candidate
+
 
 class DeploymentError(RuntimeError):
     """A deployment or rollback safety check failed."""
@@ -54,6 +56,12 @@ class DeploymentController:
                 approval_id TEXT PRIMARY KEY, model_id TEXT NOT NULL,
                 version TEXT NOT NULL, approved_by TEXT NOT NULL, reason TEXT NOT NULL,
                 canary_deployment_id TEXT NOT NULL, consumed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS candidate_validations (
+                model_id TEXT NOT NULL, version TEXT NOT NULL,
+                status TEXT NOT NULL, reasons_json TEXT NOT NULL,
+                comparisons_json TEXT NOT NULL, validated_by TEXT NOT NULL,
+                PRIMARY KEY(model_id, version)
             );
         """)
 
@@ -161,14 +169,60 @@ class DeploymentController:
         return {"deployment_id": deployment_id, "status": status,
                 "reasons": reasons, **metrics}
 
+    def validate_candidate(
+        self, model_id: str, version: str, *,
+        incumbent_metrics: dict[str, float], candidate_metrics: dict[str, float],
+        constraints: dict[str, MetricConstraint], candidate_sample_size: int,
+        minimum_sample_size: int, validated_by: str,
+    ) -> dict[str, Any]:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        if not validated_by.strip():
+            raise ValueError("validated_by is required")
+        artifact = self.db.execute(
+            "SELECT sha256 FROM artifacts WHERE model_id=? AND version=?",
+            (model_id, version),
+        ).fetchone()
+        if artifact is None:
+            raise DeploymentError("candidate artifact is not registered")
+        result = evaluate_candidate(
+            incumbent_metrics, candidate_metrics, constraints,
+            candidate_sample_size=candidate_sample_size,
+            minimum_sample_size=minimum_sample_size,
+        )
+        reasons_json = json.dumps(result.reasons)
+        comparisons_json = json.dumps(result.comparisons, sort_keys=True, allow_nan=False)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute(
+                "SELECT status,reasons_json,comparisons_json,validated_by FROM candidate_validations "
+                "WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            expected = (result.status, reasons_json, comparisons_json, validated_by)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise DeploymentError("candidate validation is immutable for this artifact version")
+            else:
+                self.db.execute(
+                    "INSERT INTO candidate_validations VALUES(?,?,?,?,?,?)",
+                    (model_id, version, result.status, reasons_json,
+                     comparisons_json, validated_by),
+                )
+                self.db.execute(
+                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)",
+                    (model_id, "validate", None, version, validated_by,
+                     result.status + ":" + ",".join(result.reasons)),
+                )
+        return {"status": result.status, "reasons": result.reasons,
+                "comparisons": result.comparisons}
+
     def approve_candidate(
-        self, model_id: str, version: str, *, validation_status: str,
+        self, model_id: str, version: str, *,
         canary_deployment_id: str, approved_by: str, reason: str,
     ) -> str:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
-        if validation_status != "approved":
-            raise DeploymentError("candidate has not passed the validation gate")
         if not approved_by.strip() or not reason.strip():
             raise ValueError("approver and reason are required")
         with self.db:
@@ -179,6 +233,12 @@ class DeploymentController:
             ).fetchone()
             if artifact is None or self._digest(Path(artifact["path"])) != artifact["sha256"]:
                 raise DeploymentError("candidate artifact is missing or fails checksum verification")
+            validation = self.db.execute(
+                "SELECT status FROM candidate_validations WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            if validation is None or validation["status"] != "approved":
+                raise DeploymentError("candidate has no persisted passing validation")
             canary = self.db.execute(
                 "SELECT status FROM deployment_canaries WHERE deployment_id=? AND model_id=? AND version=?",
                 (canary_deployment_id, model_id, version),
