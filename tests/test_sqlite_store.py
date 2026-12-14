@@ -278,3 +278,43 @@ def test_membership_roles_are_validated_and_workspace_scoped():
         issuer="https://identity.example.test/", subject="user-1",
         workspace_id="second",
     ) is None
+
+
+def test_backup_restore_preserves_registry_events_labels_and_audit_chain(tmp_path):
+    source = tmp_path / "live.db"
+    destination = tmp_path / "backups" / "snapshot.db"
+    store = SQLiteEventStore(source)
+    record(store)
+    store.attach_label(
+        model_id="fraud", prediction_id="pred-1", label=0,
+        observed_at="2026-12-12T10:00:00Z",
+    )
+    store.record_audit_event(
+        occurred_at="2026-12-12T11:00:00Z", actor="test-operator",
+        action="test.snapshot", model_id="fraud", model_version="1.0",
+        entity_type="model", entity_id="fraud", details={"purpose": "backup-test"},
+    )
+
+    backup_path = store.backup_to(destination)
+    assert backup_path == destination.resolve()
+    restored = SQLiteEventStore(backup_path)
+    try:
+        assert restored.list_models()[0]["model_id"] == "fraud"
+        assert restored.latest_label(
+            model_id="fraud", prediction_id="pred-1"
+        )["label"] == 0
+        assert restored.verify_audit_chain()["valid"] is True
+        assert restored._connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        restored.close()
+        store.close()
+
+
+def test_backup_refuses_to_overwrite_live_database(tmp_path):
+    database = tmp_path / "live.db"
+    store = SQLiteEventStore(database)
+    try:
+        with pytest.raises(ValueError, match="differ from the live database"):
+            store.backup_to(database)
+    finally:
+        store.close()
