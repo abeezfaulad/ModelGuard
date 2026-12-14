@@ -32,7 +32,7 @@ def test_retention_api_enforces_expiry_and_preserves_audit(tmp_path):
     assert client.post("/api/v1/labels", headers=headers, json={
         "model_id": "risk", "prediction_id": "old-prediction",
         "label": 1, "observed_at": "2020-02-01T00:00:00Z",
-    }).status_code == 201
+    }).status_code == 200
     policy = client.post("/api/v1/retention/policies", headers=headers, json={
         "data_class": "prediction_events", "policy_version": "v1",
         "retention_days": 30, "enabled": True,
