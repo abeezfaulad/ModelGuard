@@ -73,6 +73,24 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
     assert client.post("/api/v1/lifecycle/retraining/train-1/approve",
                        headers=headers, json={"reason": "reviewed evidence"}).status_code == 200
 
+    client.app.state.event_store.record_investigation(
+        investigation_id="inv-drift", model_id="risk", model_version="1",
+        created_at="2026-12-14T12:01:00Z",
+        window_start="2026-12-13T00:00:00Z",
+        window_end="2026-12-14T00:00:00Z", status="degraded",
+        rationale="drift without performance regression",
+        evidence={
+            "provenance": "server_recomputed_from_persisted_event_store_snapshot",
+            "performance": {"decision_state": "healthy", "labeled_count": 200},
+        },
+    )
+    drift_only = dict(request, request_id="train-drift-only", investigation_id="inv-drift")
+    denied = client.post("/api/v1/lifecycle/retraining/authorize",
+                         headers=headers, json=drift_only)
+    assert denied.status_code == 201
+    assert denied.json()["status"] == "denied"
+    assert "performance_degradation_required" in denied.json()["reasons"]
+
 
 
 
