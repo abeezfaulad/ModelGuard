@@ -9,9 +9,21 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import os
 import sqlite3
+import tempfile
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Mapping
+
+
+def _serialized(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
 
 
 class LifecyclePolicyError(ValueError):
@@ -81,7 +93,9 @@ class LifecycleLedger:
     """
 
     def __init__(self, database: str | Path) -> None:
-        self.db = sqlite3.connect(str(database), timeout=10, isolation_level=None)
+        self._lock = RLock()
+        self._database_path = str(database)
+        self.db = sqlite3.connect(str(database), timeout=10, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=10000")
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -135,6 +149,7 @@ class LifecycleLedger:
             );
         """)
 
+    @_serialized
     def _append(self, *, actor: str, action: str, subject_id: str,
                 details: Mapping[str, object]) -> str:
         previous = self.db.execute(
@@ -154,6 +169,7 @@ class LifecycleLedger:
         )
         return digest
 
+    @_serialized
     def authorize_retraining(
         self, *, request_id: str, workspace_id: str, model_id: str,
         investigation_id: str, requested_by: str, policy: RetrainingPolicy,
@@ -204,6 +220,7 @@ class LifecycleLedger:
             raise
         return decision
 
+    @_serialized
     def last_approved_retraining_at(self, *, workspace_id: str, model_id: str) -> str | None:
         row = self.db.execute(
             "SELECT MAX(approved_at) AS approved_at FROM retraining_requests "
@@ -212,6 +229,7 @@ class LifecycleLedger:
         ).fetchone()
         return row["approved_at"] if row and row["approved_at"] else None
 
+    @_serialized
     def approve_retraining(self, request_id: str, *, workspace_id: str,
                            approved_by: str, reason: str) -> None:
         if not approved_by.strip() or not reason.strip():
@@ -240,6 +258,7 @@ class LifecycleLedger:
             raise
 
 
+    @_serialized
     def record_candidate_validation(
         self, *, candidate_id: str, workspace_id: str, model_id: str,
         status: str, reasons: tuple[str, ...],
@@ -277,6 +296,7 @@ class LifecycleLedger:
             self.db.execute("ROLLBACK")
             raise
 
+    @_serialized
     def record_canary(self, *, deployment_id: str, workspace_id: str,
                       model_id: str, checked_by: str, policy: CanaryPolicy,
                       requests: int, errors: int, p95_latency_ms: float,
@@ -335,6 +355,7 @@ class LifecycleLedger:
             raise
         return result
 
+    @_serialized
     def verify_audit_chain(self) -> bool:
         previous = "0" * 64
         for row in self.db.execute("SELECT * FROM lifecycle_audit ORDER BY seq"):
@@ -349,5 +370,32 @@ class LifecycleLedger:
             previous = expected
         return True
 
+
+    @_serialized
+    def backup_to(self, destination: str | Path) -> Path:
+        """Create an integrity-checked, atomic backup of the lifecycle ledger."""
+        target = Path(destination).expanduser().resolve()
+        if self._database_path != ":memory:" and target == Path(self._database_path).expanduser().resolve():
+            raise ValueError("backup destination must differ from the active lifecycle database")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=".lifecycle-", suffix=".tmp", dir=target.parent)
+        os.close(descriptor)
+        try:
+            backup = sqlite3.connect(temporary)
+            try:
+                self.db.backup(backup)
+                integrity = backup.execute("PRAGMA integrity_check").fetchone()
+                if integrity is None or integrity[0] != "ok":
+                    raise RuntimeError("lifecycle backup integrity check failed")
+            finally:
+                backup.close()
+            os.replace(temporary, target)
+            return target
+        except Exception:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+            raise
+
+    @_serialized
     def close(self) -> None:
         self.db.close()
