@@ -15,7 +15,7 @@ ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     "owner": frozenset({
         "workspace:read", "workspace:admin", "model:read", "model:write",
         "ingest:write", "monitor:read", "investigation:write", "audit:read",
-        "credential:admin", "identity:admin",
+        "credential:admin", "identity:admin", "retention:admin", "lifecycle:admin", "deployment:approve",
     }),
     "admin": frozenset({
         "workspace:read", "model:read", "model:write", "ingest:write",
