@@ -118,7 +118,8 @@ export default function Home() {
         <nav className="nav">
           <a className="active" href="#overview">Overview</a>
           <a href="#registry">Model registry</a>
-          <a href="#operations">Operations</a>
+          <a href="#retention">Data retention</a>
+          <a href="#lifecycle">Lifecycle gates</a>
           <a href="#governance">Governance</a>
         </nav>
         <div className="sidebar-bottom">
