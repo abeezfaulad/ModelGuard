@@ -94,6 +94,11 @@ def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
     a=tmp_path/"a"; a.write_bytes(b"artifact")
     c=DeploymentController(tmp_path/"mg")
     c.register_artifact("m","v1",a)
+    c.validate_candidate(
+        "m","v1",incumbent_metrics={"f1":0.9},candidate_metrics={"f1":0.92},
+        constraints={"f1":MetricConstraint(minimum=0.8)},
+        candidate_sample_size=100,minimum_sample_size=10,validated_by="validator",
+    )
     canary=c.record_canary(
         "m","v1",deployment_id="deploy-v1",checked_by="monitor",
         requests=100,errors=0,p95_latency_ms=20,regression=0,
