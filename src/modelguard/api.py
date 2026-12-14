@@ -139,6 +139,23 @@ class WorkspaceMembershipIn(BaseModel):
     role: str = Field(min_length=1, max_length=32)
 
 
+class RetentionPolicyIn(BaseModel):
+    data_class: str
+    policy_version: str = Field(min_length=1, max_length=100)
+    retention_days: int = Field(ge=1, le=36500)
+    enabled: bool = True
+
+
+class RetentionApplyIn(BaseModel):
+    data_class: str
+    policy_version: str = Field(min_length=1, max_length=100)
+
+
+class RetentionHoldIn(BaseModel):
+    event_id: str = Field(min_length=1, max_length=200)
+    reason_code: str = Field(min_length=1, max_length=100)
+
+
 def create_app(
     database: str = "modelguard.db",
     *,
@@ -1258,5 +1275,88 @@ def create_app(
     ) -> dict[str, Any]:
         principal = authorize(authorization, workspace_id=workspace, permission="audit:read")
         return store.verify_security_audit_chain(workspace_id=principal.workspace_id)
+
+
+    @app.post("/api/v1/retention/policies", status_code=201)
+    def create_retention_policy(
+        payload: RetentionPolicyIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        try:
+            inserted = store.create_retention_policy(
+                workspace_id=principal.workspace_id, data_class=payload.data_class,
+                policy_version=payload.policy_version, retention_days=payload.retention_days,
+                enabled=payload.enabled, created_at=_now(),
+                created_by=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RegistryConflictError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"created": True, "inserted": inserted,
+                "workspace_id": principal.workspace_id,
+                "data_class": payload.data_class, "policy_version": payload.policy_version}
+
+    @app.post("/api/v1/retention/apply")
+    def apply_retention_policy(
+        payload: RetentionApplyIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        try:
+            return store.apply_retention_policy(
+                workspace_id=principal.workspace_id, data_class=payload.data_class,
+                policy_version=payload.policy_version, now=_now(),
+                actor_credential_id=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/retention/holds", status_code=201)
+    def create_retention_hold(
+        payload: RetentionHoldIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        try:
+            inserted = store.add_retention_hold(
+                workspace_id=principal.workspace_id, event_id=payload.event_id,
+                reason_code=payload.reason_code, created_at=_now(),
+                created_by=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"created": inserted, "event_id": payload.event_id}
+
+    @app.delete("/api/v1/retention/holds/{event_id}")
+    def release_retention_hold(
+        event_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        released = store.release_retention_hold(
+            workspace_id=principal.workspace_id, event_id=event_id,
+            occurred_at=_now(), released_by=principal.credential_id,
+        )
+        if not released:
+            raise HTTPException(status_code=404, detail="active retention hold not found")
+        return {"released": True, "event_id": event_id}
 
     return app
