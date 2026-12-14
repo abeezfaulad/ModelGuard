@@ -1,0 +1,281 @@
+"""Policy-gated model lifecycle primitives.
+
+These primitives are deliberately separate from monitoring and deployment. They
+produce explicit, auditable decisions but do not start training or deploy artifacts.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import sqlite3
+from pathlib import Path
+from typing import Mapping
+
+
+class LifecyclePolicyError(ValueError):
+    """A lifecycle action failed a configured safety gate."""
+
+
+@dataclass(frozen=True)
+class RetrainingPolicy:
+    policy_id: str
+    version: str
+    enabled: bool
+    min_labeled_samples: int
+    require_performance_degradation: bool = True
+    allow_drift_only: bool = False
+    cooldown_seconds: int = 86400
+
+    def __post_init__(self) -> None:
+        if not self.policy_id.strip() or not self.version.strip():
+            raise LifecyclePolicyError("policy identity is required")
+        if self.min_labeled_samples < 1 or self.cooldown_seconds < 0:
+            raise LifecyclePolicyError("invalid policy thresholds")
+        if self.allow_drift_only:
+            raise LifecyclePolicyError("drift-only retraining is prohibited")
+
+
+@dataclass(frozen=True)
+class RetrainingDecision:
+    status: str
+    reasons: tuple[str, ...]
+    policy_id: str
+    policy_version: str
+    authorized_by: str | None = None
+
+
+@dataclass(frozen=True)
+class CanaryPolicy:
+    minimum_requests: int
+    maximum_error_rate: float
+    maximum_p95_latency_ms: float
+    maximum_regression: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.minimum_requests < 1:
+            raise LifecyclePolicyError("minimum_requests must be positive")
+        for value in (self.maximum_error_rate, self.maximum_regression):
+            if not 0 <= value <= 1:
+                raise LifecyclePolicyError("rate thresholds must be in [0, 1]")
+        if self.maximum_p95_latency_ms < 0:
+            raise LifecyclePolicyError("latency threshold must be non-negative")
+
+
+@dataclass(frozen=True)
+class CanaryResult:
+    status: str
+    reasons: tuple[str, ...]
+    requests: int
+    error_rate: float | None
+    p95_latency_ms: float | None
+    regression: float | None
+
+
+class LifecycleLedger:
+    """Durable local ledger for policy decisions, approvals and canary outcomes.
+
+    Audit rows form a SHA-256 chain. This is tamper-evident within this SQLite
+    database, not a substitute for off-host immutable audit storage.
+    """
+
+    def __init__(self, database: str | Path) -> None:
+        self.db = sqlite3.connect(str(database), timeout=10, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=10000")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS lifecycle_audit (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                subject_id TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                previous_hash TEXT NOT NULL,
+                event_hash TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS retraining_requests (
+                request_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                investigation_id TEXT NOT NULL,
+                policy_id TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reasons_json TEXT NOT NULL,
+                requested_by TEXT NOT NULL,
+                approved_by TEXT,
+                created_at TEXT NOT NULL,
+                approved_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS canary_checks (
+                deployment_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reasons_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                checked_by TEXT NOT NULL
+            );
+        """)
+
+    def _append(self, *, actor: str, action: str, subject_id: str,
+                details: Mapping[str, object]) -> str:
+        previous = self.db.execute(
+            "SELECT event_hash FROM lifecycle_audit ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        previous_hash = previous["event_hash"] if previous else "0" * 64
+        occurred_at = datetime.now(timezone.utc).isoformat()
+        details_json = json.dumps(details, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        canonical = json.dumps(
+            [occurred_at, actor, action, subject_id, details_json, previous_hash],
+            separators=(",", ":"), ensure_ascii=False,
+        )
+        digest = sha256(canonical.encode()).hexdigest()
+        self.db.execute(
+            "INSERT INTO lifecycle_audit(occurred_at,actor,action,subject_id,details_json,previous_hash,event_hash) VALUES(?,?,?,?,?,?,?)",
+            (occurred_at, actor, action, subject_id, details_json, previous_hash, digest),
+        )
+        return digest
+
+    def authorize_retraining(
+        self, *, request_id: str, workspace_id: str, model_id: str,
+        investigation_id: str, requested_by: str, policy: RetrainingPolicy,
+        investigation_status: str, performance_status: str,
+        labeled_samples: int, last_retraining_at: str | None = None,
+    ) -> RetrainingDecision:
+        reasons: list[str] = []
+        if not policy.enabled:
+            reasons.append("retraining_disabled")
+        if investigation_status != "degraded":
+            reasons.append("investigation_not_degraded")
+        if policy.require_performance_degradation and performance_status != "degraded":
+            reasons.append("performance_degradation_required")
+        if performance_status == "unknown":
+            reasons.append("performance_evidence_unknown")
+        if labeled_samples < policy.min_labeled_samples:
+            reasons.append("insufficient_labeled_samples")
+        if last_retraining_at:
+            try:
+                previous = datetime.fromisoformat(last_retraining_at.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise LifecyclePolicyError("invalid last_retraining_at") from exc
+            if previous.tzinfo is None:
+                raise LifecyclePolicyError("last_retraining_at must include timezone")
+            if datetime.now(timezone.utc) - previous < timedelta(seconds=policy.cooldown_seconds):
+                reasons.append("retraining_cooldown_active")
+        status = "eligible_for_approval" if not reasons else "denied"
+        decision = RetrainingDecision(status, tuple(reasons), policy.policy_id, policy.version)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute(
+                "INSERT INTO retraining_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (request_id, workspace_id, model_id, investigation_id, policy.policy_id,
+                 policy.version, status, json.dumps(reasons), requested_by, None,
+                 datetime.now(timezone.utc).isoformat(), None),
+            )
+            self._append(
+                actor=requested_by, action="retraining.authorization_evaluated",
+                subject_id=request_id,
+                details={"workspace_id": workspace_id, "model_id": model_id,
+                         "investigation_id": investigation_id, "policy_id": policy.policy_id,
+                         "policy_version": policy.version, "status": status, "reasons": reasons,
+                         "labeled_samples": labeled_samples},
+            )
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return decision
+
+    def approve_retraining(self, request_id: str, *, workspace_id: str,
+                           approved_by: str, reason: str) -> None:
+        if not approved_by.strip() or not reason.strip():
+            raise LifecyclePolicyError("approver and approval reason are required")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute(
+                "SELECT status FROM retraining_requests WHERE request_id=? AND workspace_id=?",
+                (request_id, workspace_id),
+            ).fetchone()
+            if row is None:
+                raise LifecyclePolicyError("request not found")
+            if row["status"] != "eligible_for_approval":
+                raise LifecyclePolicyError("request is not eligible for approval")
+            approved_at = datetime.now(timezone.utc).isoformat()
+            self.db.execute(
+                "UPDATE retraining_requests SET status='approved',approved_by=?,approved_at=? WHERE request_id=? AND workspace_id=?",
+                (approved_by, approved_at, request_id, workspace_id),
+            )
+            self._append(actor=approved_by, action="retraining.approved",
+                         subject_id=request_id,
+                         details={"workspace_id": workspace_id, "reason": reason})
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def record_canary(self, *, deployment_id: str, workspace_id: str,
+                      model_id: str, checked_by: str, policy: CanaryPolicy,
+                      requests: int, errors: int, p95_latency_ms: float,
+                      regression: float) -> CanaryResult:
+        if requests < 0 or errors < 0 or errors > requests:
+            raise LifecyclePolicyError("invalid canary request/error counts")
+        if p95_latency_ms < 0 or not 0 <= regression <= 1:
+            raise LifecyclePolicyError("invalid canary metrics")
+        if requests < policy.minimum_requests:
+            result = CanaryResult("inconclusive", ("insufficient_canary_traffic",),
+                                  requests, None if not requests else errors / requests,
+                                  p95_latency_ms, regression)
+        else:
+            error_rate = errors / requests
+            reasons = []
+            if error_rate > policy.maximum_error_rate:
+                reasons.append("canary_error_rate_exceeded")
+            if p95_latency_ms > policy.maximum_p95_latency_ms:
+                reasons.append("canary_latency_exceeded")
+            if regression > policy.maximum_regression:
+                reasons.append("canary_regression_exceeded")
+            result = CanaryResult("failed" if reasons else "passed", tuple(reasons),
+                                  requests, error_rate, p95_latency_ms, regression)
+        metrics = {"requests": requests, "errors": errors,
+                   "error_rate": result.error_rate, "p95_latency_ms": p95_latency_ms,
+                   "regression": regression}
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute(
+                "INSERT INTO canary_checks VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(deployment_id) DO UPDATE SET status=excluded.status,reasons_json=excluded.reasons_json,metrics_json=excluded.metrics_json,checked_at=excluded.checked_at,checked_by=excluded.checked_by",
+                (deployment_id, workspace_id, model_id, result.status,
+                 json.dumps(result.reasons), json.dumps(metrics, allow_nan=False),
+                 datetime.now(timezone.utc).isoformat(), checked_by),
+            )
+            self._append(actor=checked_by, action="deployment.canary_checked",
+                         subject_id=deployment_id,
+                         details={"workspace_id": workspace_id, "model_id": model_id,
+                                  "status": result.status, "reasons": result.reasons,
+                                  "metrics": metrics})
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return result
+
+    def verify_audit_chain(self) -> bool:
+        previous = "0" * 64
+        for row in self.db.execute("SELECT * FROM lifecycle_audit ORDER BY seq"):
+            canonical = json.dumps(
+                [row["occurred_at"], row["actor"], row["action"], row["subject_id"],
+                 row["details_json"], previous],
+                separators=(",", ":"), ensure_ascii=False,
+            )
+            expected = sha256(canonical.encode()).hexdigest()
+            if row["previous_hash"] != previous or row["event_hash"] != expected:
+                return False
+            previous = expected
+        return True
+
+    def close(self) -> None:
+        self.db.close()
