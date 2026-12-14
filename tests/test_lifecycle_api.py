@@ -1,5 +1,3 @@
-import pytest
-
 from modelguard.api import create_app
 
 
