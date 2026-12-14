@@ -77,6 +77,17 @@ export default function Home() {
     } finally { setOperationBusy(""); }
   };
 
+  const applyRetention = async () => {
+    try {
+      const policy = JSON.parse(retentionPayload) as {data_class?:string;policy_version?:string};
+      await runJsonOperation("Apply retention policy","/api/v1/retention/apply",JSON.stringify({
+        data_class: policy.data_class, policy_version: policy.policy_version,
+      }));
+    } catch (error) {
+      setOperationResult({title:"Apply retention policy failed",data:{error:error instanceof Error ? error.message : "Invalid policy JSON"}});
+    }
+  };
+
   const createModel = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setBusy(true);
@@ -170,7 +181,7 @@ export default function Home() {
           <label>Policy request (JSON)<textarea rows={6} value={retentionPayload} onChange={e=>setRetentionPayload(e.target.value)} /></label>
           <div className="action-row">
             <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Create retention policy","/api/v1/retention/policies",retentionPayload)}>Create policy</button>
-            <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Apply retention policy","/api/v1/retention/apply",JSON.stringify(({data_class,policy_version})=>({data_class,policy_version})(JSON.parse(retentionPayload))))}>Apply expiry</button>
+            <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void applyRetention()}>Apply expiry</button>
           </div>
           <p className="privacy-note">Check workspace, data class, policy version and legal holds before applying. This is a manual operation; no scheduler is configured.</p>
         </section>
