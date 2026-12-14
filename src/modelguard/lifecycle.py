@@ -97,7 +97,7 @@ class LifecycleLedger:
                 event_hash TEXT NOT NULL UNIQUE
             );
             CREATE TABLE IF NOT EXISTS retraining_requests (
-                request_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
                 workspace_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 investigation_id TEXT NOT NULL,
@@ -108,7 +108,8 @@ class LifecycleLedger:
                 requested_by TEXT NOT NULL,
                 approved_by TEXT,
                 created_at TEXT NOT NULL,
-                approved_at TEXT
+                approved_at TEXT,
+                PRIMARY KEY(workspace_id, request_id)
             );
             CREATE TABLE IF NOT EXISTS canary_checks (
                 deployment_id TEXT PRIMARY KEY,
@@ -121,14 +122,15 @@ class LifecycleLedger:
                 checked_by TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS candidate_validations (
-                candidate_id TEXT PRIMARY KEY,
+                candidate_id TEXT NOT NULL,
                 workspace_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 reasons_json TEXT NOT NULL,
                 comparisons_json TEXT NOT NULL,
                 validated_by TEXT NOT NULL,
-                validated_at TEXT NOT NULL
+                validated_at TEXT NOT NULL,
+                PRIMARY KEY(workspace_id, candidate_id)
             );
         """)
 
@@ -242,8 +244,8 @@ class LifecycleLedger:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             existing = self.db.execute(
-                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json FROM candidate_validations WHERE candidate_id=?",
-                (candidate_id,),
+                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
+                (candidate_id, workspace_id),
             ).fetchone()
             values = (workspace_id, model_id, status, reasons_json, comparisons_json)
             if existing is not None:
@@ -295,7 +297,7 @@ class LifecycleLedger:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self.db.execute(
-                "INSERT INTO canary_checks VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(deployment_id) DO UPDATE SET status=excluded.status,reasons_json=excluded.reasons_json,metrics_json=excluded.metrics_json,checked_at=excluded.checked_at,checked_by=excluded.checked_by",
+                "INSERT INTO canary_checks VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id,deployment_id) DO UPDATE SET status=excluded.status,reasons_json=excluded.reasons_json,metrics_json=excluded.metrics_json,checked_at=excluded.checked_at,checked_by=excluded.checked_by",
                 (deployment_id, workspace_id, model_id, result.status,
                  json.dumps(result.reasons), json.dumps(metrics, allow_nan=False),
                  datetime.now(timezone.utc).isoformat(), checked_by),
