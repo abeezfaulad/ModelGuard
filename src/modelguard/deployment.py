@@ -135,17 +135,29 @@ class DeploymentController:
         metrics = {"requests": requests, "errors": errors,
                    "error_rate": None if not requests else errors / requests,
                    "p95_latency_ms": p95_latency_ms, "regression": regression,
+                   "thresholds": {"minimum_requests": minimum_requests,
+                                  "maximum_error_rate": maximum_error_rate,
+                                  "maximum_p95_latency_ms": maximum_p95_latency_ms,
+                                  "maximum_regression": maximum_regression},
                    "reasons": reasons}
+        metrics_json = json.dumps(metrics, allow_nan=False, sort_keys=True)
+        checked_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute(
-                "INSERT INTO deployment_canaries VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(deployment_id) DO UPDATE SET status=excluded.status,"
-                "metrics_json=excluded.metrics_json,checked_by=excluded.checked_by,checked_at=excluded.checked_at",
-                (deployment_id, model_id, version, status,
-                 json.dumps(metrics, allow_nan=False), checked_by,
-                 __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()),
-            )
+            existing = self.db.execute(
+                "SELECT model_id,version,status,metrics_json,checked_by FROM deployment_canaries WHERE deployment_id=?",
+                (deployment_id,),
+            ).fetchone()
+            expected = (model_id, version, status, metrics_json, checked_by)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise DeploymentError("canary evidence is immutable; use a new deployment_id")
+            else:
+                self.db.execute(
+                    "INSERT INTO deployment_canaries VALUES(?,?,?,?,?,?,?)",
+                    (deployment_id, model_id, version, status, metrics_json,
+                     checked_by, checked_at),
+                )
         return {"deployment_id": deployment_id, "status": status,
                 "reasons": reasons, **metrics}
 
