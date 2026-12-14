@@ -28,12 +28,17 @@ This is a target plan, not a claim that every capability exists.
 ## Stage 3 — Investigation
 - [x] Conservative correlation of supplied performance, drift and operations signal states; drift alone cannot produce degraded status.
 - [x] Persisted investigation snapshots with evidence references and explicit caller-supplied provenance.
-- [ ] Independent source recomputation, evidence provenance verification and policy-managed thresholds.
+- [x] Independent recomputation of delayed-label performance, aggregate profile drift and operational health from one consistent SQLite read snapshot.
+- [x] Immutable model/version-scoped policy versions with task-specific performance thresholds and operational/drift limits.
+- [x] Append-only, hash-linked audit events for policy creation and computed investigations, with chain verification.
+- [ ] Signed external audit export, per-user actor identity, and independent evidence provenance for externally supplied aggregate counts.
 - [ ] Separate measured facts from hypotheses.
 - [x] Monitoring endpoints distinguish measured, warning/shift and insufficient-evidence states.
-- [ ] Persisted workspace policies and full warning/degraded/healthy decision governance.
+- [x] Persisted immutable model/version policies and explicit warning/degraded/healthy/insufficient-evidence decision rules.
+- [ ] Workspace-scoped policy inheritance, policy approval workflow and policy change authorization.
 - [x] Initial investigation history and operational event persistence.
-- [ ] Alert delivery, actor identity, append-only audit log and notification routing.
+- [x] Append-only audit history with SHA-256 hash chaining and verification endpoint (local SQLite trust boundary).
+- [ ] Trusted per-user actor identity, external immutable log export, alert delivery and notification routing.
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining.
