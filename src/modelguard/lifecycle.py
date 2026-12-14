@@ -305,11 +305,24 @@ class LifecycleLedger:
                    "regression": regression}
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            reasons_json = json.dumps(result.reasons)
+            metrics_json = json.dumps(metrics, allow_nan=False, sort_keys=True)
+            existing = self.db.execute(
+                "SELECT model_id,status,reasons_json,metrics_json,checked_by FROM canary_checks "
+                "WHERE workspace_id=? AND deployment_id=?",
+                (workspace_id, deployment_id),
+            ).fetchone()
+            expected = (model_id, result.status, reasons_json, metrics_json, checked_by)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise LifecyclePolicyError("canary evidence is immutable; use a new deployment_id")
+                self.db.execute("COMMIT")
+                return result
             self.db.execute(
-                "INSERT INTO canary_checks VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id,deployment_id) DO UPDATE SET status=excluded.status,reasons_json=excluded.reasons_json,metrics_json=excluded.metrics_json,checked_at=excluded.checked_at,checked_by=excluded.checked_by",
+                "INSERT INTO canary_checks VALUES(?,?,?,?,?,?,?,?)",
                 (deployment_id, workspace_id, model_id, result.status,
-                 json.dumps(result.reasons), json.dumps(metrics, allow_nan=False),
-                 datetime.now(timezone.utc).isoformat(), checked_by),
+                 reasons_json, metrics_json, datetime.now(timezone.utc).isoformat(),
+                 checked_by),
             )
             self._append(actor=checked_by, action="deployment.canary_checked",
                          subject_id=deployment_id,
