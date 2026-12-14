@@ -34,6 +34,7 @@ export default function Home() {
   const [retentionPayload, setRetentionPayload] = useState(JSON.stringify({data_class:"prediction_events",policy_version:"v1",retention_days:90,enabled:true},null,2));
   const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id",policy_id:"production",policy_version:"1",enabled:true,min_labeled_samples:100,cooldown_seconds:86400},null,2));
   const [approvalRequestId, setApprovalRequestId] = useState("request-001");
+  const [approvalReason, setApprovalReason] = useState("");
   const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({candidate_id:"risk-v2",model_id:"risk",incumbent_metrics:{accuracy:0.9},candidate_metrics:{accuracy:0.92},constraints:{accuracy:{minimum:0.85,max_regression:0.01}},candidate_sample_size:500,minimum_sample_size:100},null,2));
   const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({deployment_id:"deployment-001",model_id:"risk",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
   const [operationBusy, setOperationBusy] = useState("");
@@ -195,7 +196,8 @@ export default function Home() {
             <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate retraining authorization","/api/v1/lifecycle/retraining/authorize",retrainingPayload)}>Evaluate authorization</button>
           </div>
           <label>Request ID to approve<input value={approvalRequestId} onChange={e=>setApprovalRequestId(e.target.value)} /></label>
-          <button disabled={!connected || Boolean(operationBusy) || !approvalRequestId.trim()} onClick={()=>void runJsonOperation("Approve retraining request",`/api/v1/lifecycle/retraining/${encodeURIComponent(approvalRequestId)}/approve`,JSON.stringify({reason:"Explicit approval submitted from the ModelGuard console"}))}>Approve request</button>
+          <label>Approval reason<input value={approvalReason} onChange={e=>setApprovalReason(e.target.value)} placeholder="Explain why this retraining request is approved" /></label>
+          <button disabled={!connected || Boolean(operationBusy) || !approvalRequestId.trim() || !approvalReason.trim()} onClick={()=>void runJsonOperation("Approve retraining request",`/api/v1/lifecycle/retraining/${encodeURIComponent(approvalRequestId)}/approve`,JSON.stringify({reason:approvalReason}))}>Approve request</button>
 
           <div className="subsection-heading"><div className="eyebrow">CANDIDATE EVALUATION</div><h3>Validate candidate against incumbent</h3></div>
           <p className="section-copy">Use measured metrics, explicit constraints and adequate sample sizes. A passing result is not deployment authorization.</p>
