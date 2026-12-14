@@ -1,5 +1,6 @@
 import pytest
 from modelguard.deployment import DeploymentController, DeploymentError
+from modelguard.validation import MetricConstraint
 
 
 def _canary(controller, version, deployment_id, *, errors=0, latency=50):
@@ -11,10 +12,20 @@ def _canary(controller, version, deployment_id, *, errors=0, latency=50):
     )
 
 
+def _validate(controller, model_id, version):
+    return controller.validate_candidate(
+        model_id, version, incumbent_metrics={"f1": 0.90},
+        candidate_metrics={"f1": 0.92},
+        constraints={"f1": MetricConstraint(minimum=0.85, max_regression=0.01)},
+        candidate_sample_size=500, minimum_sample_size=100,
+        validated_by="validator",
+    )
+
+
 def _approve(controller, version, deployment_id):
     return controller.approve_candidate(
-        "fraud", version, validation_status="approved",
-        canary_deployment_id=deployment_id, approved_by="release-manager",
+        "fraud", version, canary_deployment_id=deployment_id,
+        approved_by="release-manager",
         reason="candidate and canary evidence reviewed",
     )
 
@@ -27,10 +38,12 @@ def test_promotion_requires_approval_and_rollback_restores_exact_artifact(tmp_pa
     h2=controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
     with pytest.raises(DeploymentError):
         controller.promote("fraud","1.0",approval_id="missing")
+    assert _validate(controller,"fraud","1.0")["status"]=="approved"
     assert _canary(controller,"1.0","canary-1")["status"]=="passed"
     approval1=_approve(controller,"1.0","canary-1")
     controller.promote("fraud","1.0",approval_id=approval1)
     assert controller.current("fraud")["sha256"]==h1
+    assert _validate(controller,"fraud","2.0")["status"]=="approved"
     assert _canary(controller,"2.0","canary-2")["status"]=="passed"
     approval2=_approve(controller,"2.0","canary-2")
     controller.promote("fraud","2.0",approval_id=approval2)
@@ -47,6 +60,7 @@ def test_failed_or_inconclusive_canary_blocks_approval(tmp_path):
     artifact=tmp_path/"candidate.bin"; artifact.write_bytes(b"candidate")
     controller=DeploymentController(tmp_path/"mg")
     controller.register_artifact("fraud","2.0",artifact)
+    _validate(controller,"fraud","2.0")
     failed=controller.record_canary(
         "fraud","2.0",deployment_id="bad-canary",checked_by="monitor",
         requests=200,errors=10,p95_latency_ms=250,regression=0.1,
@@ -88,7 +102,7 @@ def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
     )
     assert canary["status"]=="passed"
     approval=c.approve_candidate(
-        "m","v1",validation_status="approved",canary_deployment_id="deploy-v1",
+        "m","v1",canary_deployment_id="deploy-v1",
         approved_by="reviewer",reason="approved",
     )
     c.promote("m","v1",approval_id=approval)
