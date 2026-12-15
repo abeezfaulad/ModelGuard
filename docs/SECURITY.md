@@ -16,8 +16,8 @@ The explicit `allow_unauthenticated=True` option disables authentication and gra
 
 | Role | Permissions |
 |---|---|
-| owner | Workspace administration, model management, ingestion, monitoring, investigation, audit and credential administration |
-| admin | Model management, ingestion, monitoring, investigation, audit and credential administration within its workspace |
+| owner | Workspace administration, model management, ingestion, monitoring, investigation, audit, credential administration and identity membership administration |
+| admin | Model management, ingestion, monitoring, investigation, audit, credential administration and identity membership administration within its workspace |
 | operator | Model management, ingestion, monitoring, investigation and audit |
 | analyst | Read models, monitoring and audit; create investigations |
 | ingestor | Read model identity and submit prediction/label/operational telemetry |
@@ -59,8 +59,10 @@ Model identifiers remain globally unique in this SQLite schema. This prevents cr
 
 ## Current limitations and deployment warning
 
-- No human users, OIDC, SAML, browser sessions, MFA or interactive account recovery.
-- No per-user identity; audit attribution identifies a service credential ID.
+- OIDC bearer-token authentication is available as an optional integration when configured with a trusted HTTPS issuer, audience and JWKS URL. Human login, SAML, browser sessions, interactive account recovery and MFA enforcement are not implemented.
+- OIDC tokens are verified with RS256, exact issuer/audience, signature, expiry, issued-at and subject checks. Workspace membership is required and is selected with `X-ModelGuard-Workspace`; membership roles are checked on every API authorization decision.
+- Membership grants, role changes and revocations are audited atomically. The final active workspace owner cannot be demoted or revoked.
+- Audit actor IDs for OIDC users are stable one-way hashes of issuer and subject; raw tokens are never persisted.
 - The API has SQLite-backed fixed-window limits per credential and per client IP for unauthenticated requests. These are local controls, not a distributed edge WAF or adaptive abuse-detection system; configure trusted ingress limits for internet-facing deployments.
 - No managed secret provider integration or automated key rotation.
 - No CSRF/session concerns yet because this increment uses bearer API credentials only; do not add cookie auth without CSRF defenses.
@@ -69,7 +71,7 @@ Model identifiers remain globally unique in this SQLite schema. This prevents cr
 - Existing historical model rows are migrated into the `default` workspace.
 - Workspace-level security events (credential creation/revocation and workspace provisioning) are stored in an append-only, hash-linked SQLite ledger with verification endpoints. The ledger is local and is not protected from a privileged host/database administrator.
 
-Before production use, add rate limiting, human identity where needed, external audit anchoring, managed secrets, database hardening, backup/restore tests, deployment-specific security controls and independent penetration testing.
+Before production use, add external audit anchoring, managed secrets, database hardening, backup/restore tests, deployment-specific security controls and independent penetration testing. MFA requirements must be enforced by the identity provider and are not currently evaluated from token assurance claims.
 
 
 ## Request rate limits
@@ -77,3 +79,39 @@ Before production use, add rate limiting, human identity where needed, external 
 The API applies SQLite-backed fixed-window limits to all `/api/v1/` requests. The defaults are 300 requests per 60-second window per authenticated credential and 30 requests per 60-second window per client IP for unauthenticated/invalid credentials. A blocked request receives HTTP 429 and a `Retry-After` header. Configure `rate_limit_requests`, `unauthenticated_rate_limit_requests` and `rate_limit_window_seconds` in `create_app` to change these values.
 
 The middleware intentionally ignores untrusted `X-Forwarded-For` headers. Behind a reverse proxy, the application sees the proxy address unless a separately trusted proxy integration is configured; put per-client limits at the ingress. These counters are a simple fixed-window safeguard, not a substitute for a WAF, bot mitigation, adaptive abuse detection or an independently operated distributed rate limiter.
+
+
+## Optional OIDC user authentication
+
+Install the optional verifier dependency with `pip install 'modelguard[api,identity]'`. Configure all three values together:
+
+- `MODELGUARD_OIDC_ISSUER`: exact HTTPS issuer identifier, including any trailing slash used by the provider.
+- `MODELGUARD_OIDC_AUDIENCE`: the API/resource audience expected in access tokens.
+- `MODELGUARD_OIDC_JWKS_URL`: operator-configured HTTPS JWKS endpoint.
+
+The existing `MODELGUARD_API_KEY` remains required as the bootstrap owner credential. Use it to provision the first workspace memberships; do not expose it to ordinary users or applications. ModelGuard does not perform interactive login, redirect flows, authorization-code exchange or refresh-token handling. The identity provider must issue signed access tokens directly to the API audience.
+
+The verifier accepts RS256 only, validates the signature against the configured JWKS, and requires `iss`, `sub`, `aud`, `iat` and `exp`. The issuer must match exactly; clock skew allowance is 30 seconds. JWKS keys are cached for five minutes. Tokens are not stored. Configure the provider and API over TLS, and never accept an ID token intended for a different audience as an API access token.
+
+Grant a membership using the provider's stable `sub` claim, not an email address:
+
+```http
+POST /api/v1/identity/memberships
+Authorization: Bearer <bootstrap-or-workspace-admin-key>
+X-ModelGuard-Workspace: default
+Content-Type: application/json
+
+{"subject":"provider-stable-subject","role":"analyst"}
+```
+
+OIDC users call the API with their access token and explicit workspace selector:
+
+```http
+GET /api/v1/models
+Authorization: Bearer <oidc-access-token>
+X-ModelGuard-Workspace: default
+```
+
+Manage memberships with `GET /api/v1/identity/memberships` and revoke one with `DELETE /api/v1/identity/memberships?subject=<provider-subject>`. Only workspace owners/admins can manage memberships, and they cannot grant a role whose permissions exceed their own. Membership revocation takes effect on the next request. An identity with no active membership receives 401; a member lacking permission receives 403.
+
+This integration deliberately does not implement browser sessions or cookies, so it does not add a CSRF cookie-authentication surface. MFA/step-up authentication, group synchronization, SCIM, multi-issuer trust, OIDC discovery and human identity lifecycle automation remain future work.
