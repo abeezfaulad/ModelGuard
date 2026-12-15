@@ -6,6 +6,8 @@ services:
     environment:
       MODELGUARD_API_KEY: ${MODELGUARD_API_KEY:?Set a random API key of at least 32 characters in .env}
       MODELGUARD_DATABASE: /data/modelguard.db
+      MODELGUARD_NOTIFICATION_ENCRYPTION_KEY: ${MODELGUARD_NOTIFICATION_ENCRYPTION_KEY:-}
+      MODELGUARD_WEBHOOK_ALLOWED_HOSTS: ${MODELGUARD_WEBHOOK_ALLOWED_HOSTS:-}
     volumes:
       - modelguard-data:/data
     expose:
