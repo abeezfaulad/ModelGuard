@@ -119,6 +119,9 @@ The SQLite outbox is unique per workspace/destination/alert. A separate supervis
 modelguard-notify-worker leases due work, stores HTTP status and receipt IDs, and retries
 with capped exponential backoff. The worker must share the database, encryption key and
 host allowlist with the API. The API never sends requests while configuring destinations.
+Deleting a destination disables it and erases its credential; the destination ID remains
+reserved so historical delivery records retain their identity. Provision a replacement
+with a new destination ID and secret. Retired destinations cannot be re-enabled.
 Use network egress controls as a second SSRF boundary; the deployment-level hostname
 allowlist must not be writable by workspace administrators.
 
