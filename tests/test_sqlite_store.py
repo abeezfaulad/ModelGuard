@@ -409,3 +409,21 @@ def test_label_idempotency_key_serializes_concurrent_replays_once():
         results = list(pool.map(lambda _: store.attach_label(**arguments), range(24)))
     assert results.count(True) == 1
     assert results.count(False) == 23
+
+
+def test_feature_schema_registration_is_immutable_and_version_bound():
+    store = make_store()
+    record(store)
+    schema = {"type": "object", "required": ["amount"],
+              "properties": {"amount": {"type": "number", "minimum": 0}}}
+    assert store.register_feature_schema(
+        model_id="fraud", model_version="1.0", schema_version="1",
+        schema=schema, created_at="2026-12-15T00:00:00Z",
+    ) is True
+    assert store.register_feature_schema(
+        model_id="fraud", model_version="1.0", schema_version="1",
+        schema=schema, created_at="2026-12-15T00:00:00Z",
+    ) is False
+    assert store.get_feature_schema(
+        model_id="fraud", model_version="1.0", schema_version="1"
+    )["schema"] == schema

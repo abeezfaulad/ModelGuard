@@ -222,3 +222,18 @@ The architecture is not considered implemented until:
 - every security-sensitive transition is attributable and exported to an independently controlled audit sink;
 - failure injection, concurrency, restore and cross-tenant tests pass;
 - the inference path is demonstrably independent from ModelGuard availability.
+
+
+## Versioned feature schemas
+
+ModelGuard supports immutable feature contracts scoped to a registered model version.
+Register a schema with `POST /api/v1/models/{model_id}/versions/{model_version}/feature-schemas`,
+then attach both `features` and `schema_version` to prediction ingestion. The API
+validates required fields, primitive types, nullability, numeric bounds, string lengths,
+enumerations, and unknown-field policy before persistence. Schema versions are immutable;
+a changed contract requires a new schema version. Legacy events without feature metadata
+remain accepted for backward compatibility and are not implicitly schema-validated.
+
+The supported schema format is intentionally a documented subset, not a claim of full
+JSON Schema compatibility. Feature values should be minimized and must not include
+secrets or raw sensitive data unless the deployment's data policy explicitly permits it.
