@@ -1,3 +1,5 @@
+import sqlite3
+
 from fastapi.testclient import TestClient
 import pytest
 
@@ -50,3 +52,20 @@ def test_empty_optional_oidc_environment_is_treated_as_unconfigured(tmp_path, mo
     )
     with TestClient(app) as client:
         assert client.get("/health").json() == {"status": "ok"}
+
+def test_readiness_checks_event_store_and_lifecycle_ledger(tmp_path):
+    app = create_app(
+        str(tmp_path / "readiness.db"),
+        api_key=API_KEY,
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").json() == {"status": "ready"}
+
+        def fail_readiness():
+            raise sqlite3.OperationalError("database unavailable")
+
+        app.state.event_store.health_check = fail_readiness
+        response = client.get("/ready")
+        assert response.status_code == 503
+        assert response.json()["detail"] == "storage is not ready"
