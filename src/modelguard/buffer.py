@@ -86,6 +86,7 @@ class SQLiteTelemetryBuffer:
                 next_attempt_at REAL NOT NULL DEFAULT 0,
                 lease_until REAL,
                 last_error TEXT,
+                last_flush_id TEXT,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -95,6 +96,11 @@ class SQLiteTelemetryBuffer:
                 ON telemetry_outbox(state, updated_at);
             """
         )
+        columns = {
+            row["name"] for row in self._connection.execute("PRAGMA table_info(telemetry_outbox)")
+        }
+        if "last_flush_id" not in columns:
+            self._connection.execute("ALTER TABLE telemetry_outbox ADD COLUMN last_flush_id TEXT")
 
     @staticmethod
     def _validate_queue_id(queue_id: str) -> None:
@@ -162,9 +168,9 @@ class SQLiteTelemetryBuffer:
         *,
         now: float | None = None,
         lease_seconds: float = 30.0,
-        exclude_queue_ids: set[str] | None = None,
+        flush_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically claim the oldest due event or recover an expired in-flight lease."""
+        """Atomically claim one due event, once per flush cycle."""
         current = self._now(now)
         if (
             isinstance(lease_seconds, bool)
@@ -173,18 +179,19 @@ class SQLiteTelemetryBuffer:
             or lease_seconds <= 0
         ):
             raise ValueError("lease_seconds must be finite and positive")
-        excluded = sorted(exclude_queue_ids or ())
-        if any(not isinstance(value, str) for value in excluded):
-            raise ValueError("excluded queue identifiers must be strings")
+        if flush_id is not None and (
+            not isinstance(flush_id, str) or not flush_id or len(flush_id) > 128
+        ):
+            raise ValueError("flush_id must be a non-empty string of at most 128 characters")
         query = (
             "SELECT * FROM telemetry_outbox WHERE ("
             "(state = 'pending' AND next_attempt_at <= ?) OR "
             "(state = 'in_flight' AND lease_until <= ?))"
         )
         parameters: list[Any] = [current, current]
-        if excluded:
-            query += " AND queue_id NOT IN (" + ",".join("?" for _ in excluded) + ")"
-            parameters.extend(excluded)
+        if flush_id is not None:
+            query += " AND (last_flush_id IS NULL OR last_flush_id != ?)"
+            parameters.append(flush_id)
         query += " ORDER BY created_at, queue_id LIMIT 1"
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -193,8 +200,8 @@ class SQLiteTelemetryBuffer:
                 return None
             self._connection.execute(
                 "UPDATE telemetry_outbox SET state='in_flight', attempts=attempts+1, "
-                "lease_until=?, updated_at=? WHERE queue_id=?",
-                (current + float(lease_seconds), current, row["queue_id"]),
+                "lease_until=?, last_flush_id=?, updated_at=? WHERE queue_id=?",
+                (current + float(lease_seconds), flush_id, current, row["queue_id"]),
             )
             claimed = self._connection.execute(
                 "SELECT * FROM telemetry_outbox WHERE queue_id = ?", (row["queue_id"],)

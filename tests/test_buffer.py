@@ -212,3 +212,22 @@ def test_buffered_sdk_can_discard_explicit_dead_letter(tmp_path):
     client.discard_dead_letter(queue_id)
     assert client.buffer_status()["records"] == 0
     client.close()
+
+
+
+def test_outbox_attempts_item_only_once_per_flush_token(tmp_path):
+    buffer = SQLiteTelemetryBuffer(tmp_path / "outbox.db")
+    buffer.enqueue(
+        queue_id="prediction:once",
+        endpoint="/api/v1/predictions",
+        payload={"event_id": "once"},
+    )
+    first = buffer.claim_due(now=10, flush_id="flush-one")
+    assert first["attempts"] == 1
+    buffer.schedule_retry(first["queue_id"], reason_code="network_error", delay_seconds=0, now=10)
+    # Zero delay does not let the same flush reclaim the failed record.
+    assert buffer.claim_due(now=10, flush_id="flush-one") is None
+    # A subsequent flush is allowed to claim it.
+    second = buffer.claim_due(now=10, flush_id="flush-two")
+    assert second["attempts"] == 2
+    buffer.close()

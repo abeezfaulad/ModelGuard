@@ -330,14 +330,13 @@ class ModelGuardClient:
             raise ValueError("limit must be a non-negative integer or None")
         sent = retried = dead_lettered = 0
         processed = 0
-        attempted_queue_ids: set[str] = set()
+        flush_id = uuid.uuid4().hex
         while limit is None or processed < limit:
-            item = buffer.claim_due(exclude_queue_ids=attempted_queue_ids)
+            item = buffer.claim_due(flush_id=flush_id)
             if item is None:
                 break
             processed += 1
             queue_id = item["queue_id"]
-            attempted_queue_ids.add(queue_id)
             try:
                 self._post(item["endpoint"], item["payload"])
             except ModelGuardAPIError as exc:
