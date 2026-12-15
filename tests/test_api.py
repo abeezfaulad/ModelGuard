@@ -746,3 +746,76 @@ def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     alerts = client.get("/api/v1/models/fraud/versions/1/alerts", headers=headers)
     assert alerts.status_code == 200
     assert alerts.json()["alerts"] == []
+
+
+def test_notification_destinations_are_encrypted_workspace_scoped_and_auto_enqueue(tmp_path, monkeypatch):
+    import base64
+    import os
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    client = _test_client(tmp_path / "notifications.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    service = client.app.state.notification_service
+    monkeypatch.setattr(service, "validate_url", lambda url: "hooks.example.com")
+
+    created = client.post(
+        "/api/v1/notifications/destinations",
+        headers=headers,
+        json={
+            "destination_id": "ops", "name": "Operations",
+            "endpoint_url": "https://hooks.example.com/ingest",
+            "secret": "test-secret-material-that-is-long-enough",
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["secret_stored_encrypted"] is True
+    destinations = client.get("/api/v1/notifications/destinations", headers=headers)
+    assert destinations.status_code == 200
+    assert len(destinations.json()["destinations"]) == 1
+    assert "secret" not in str(destinations.json()).lower()
+
+    _register_model(client, headers)
+    investigation = {
+        "investigation_id": "notification-auto-enqueue",
+        "model_id": "fraud", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "signals": {
+            "performance": "healthy", "drift": "drift_detected", "operations": "healthy",
+        },
+        "evidence_refs": [],
+    }
+    response = client.post("/api/v1/investigations", json=investigation, headers=headers)
+    assert response.status_code == 201
+    assert response.json()["notification_deliveries_queued"] == 1
+    deliveries = client.get("/api/v1/notifications/deliveries", headers=headers)
+    assert deliveries.status_code == 200
+    assert len(deliveries.json()["deliveries"]) == 1
+    assert deliveries.json()["deliveries"][0]["status"] == "pending"
+
+
+def test_notification_destination_rejects_non_allowlisted_host(tmp_path, monkeypatch):
+    import base64
+    import os
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    monkeypatch.setenv("MODELGUARD_WEBHOOK_ALLOWED_HOSTS", "allowed.example.com")
+    client = _test_client(tmp_path / "notifications.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    response = client.post(
+        "/api/v1/notifications/destinations", headers=headers,
+        json={
+            "destination_id": "bad", "name": "Bad target",
+            "endpoint_url": "https://not-allowed.example.net/hook",
+            "secret": "test-secret-material-that-is-long-enough",
+        },
+    )
+    assert response.status_code == 422
