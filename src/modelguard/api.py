@@ -1006,7 +1006,7 @@ def create_app(
         authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Recompute an investigation from one consistent persisted-data snapshot."""
-        authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=payload.model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=payload.model_id)
         if payload.performance_kind not in {"classification", "regression"}:
             raise HTTPException(status_code=422, detail="performance_kind must be classification or regression")
         try:
@@ -1277,11 +1277,23 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        queued = 0
+        if inserted and correlated["status"] in {"warning", "degraded"}:
+            alert = next((item for item in store.list_alerts(
+                model_id=payload.model_id, model_version=payload.model_version, limit=1000
+            ) if item["investigation_id"] == payload.investigation_id), None)
+            if alert is not None:
+                queued = notification_service.enqueue_alert(principal.workspace_id, {
+                    "alert_id": alert["alert_id"], "model_id": payload.model_id,
+                    "model_version": payload.model_version, "severity": alert["severity"],
+                    "created_at": alert["created_at"], "rationale": alert["rationale"],
+                    "status": alert["status"],
+                })
         return {
             "created": True, "inserted": inserted,
             "investigation_id": payload.investigation_id,
             "status": correlated["status"], "rationale": correlated["rationale"],
-            "evidence": evidence,
+            "evidence": evidence, "notification_deliveries_queued": queued,
         }
 
     @app.get("/api/v1/models/{model_id}/versions/{model_version}/investigations")
