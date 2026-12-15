@@ -465,6 +465,8 @@ def create_app(
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.attach_label(**data)
+        except EventConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
