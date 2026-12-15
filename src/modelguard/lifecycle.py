@@ -63,6 +63,16 @@ class RetrainingPolicy:
         if self.allow_drift_only:
             raise LifecyclePolicyError("drift-only retraining is prohibited")
 
+    def snapshot(self) -> dict[str, object]:
+        """Return the complete immutable policy configuration used for a decision."""
+        return {
+            "enabled": self.enabled,
+            "min_labeled_samples": self.min_labeled_samples,
+            "require_performance_degradation": self.require_performance_degradation,
+            "allow_drift_only": self.allow_drift_only,
+            "cooldown_seconds": self.cooldown_seconds,
+        }
+
 
 @dataclass(frozen=True)
 class RetrainingDecision:
@@ -174,6 +184,21 @@ class LifecycleLedger:
                 PRIMARY KEY(workspace_id, candidate_id)
             );
         """)
+        retraining_columns = {
+            row["name"] for row in self.db.execute("PRAGMA table_info(retraining_requests)")
+        }
+        if "policy_json" not in retraining_columns:
+            self.db.execute(
+                "ALTER TABLE retraining_requests ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        candidate_columns = {
+            row["name"] for row in self.db.execute("PRAGMA table_info(candidate_validations)")
+        }
+        if "decision_context_json" not in candidate_columns:
+            self.db.execute(
+                "ALTER TABLE candidate_validations "
+                "ADD COLUMN decision_context_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
     @_serialized
     def _append(self, *, actor: str, action: str, subject_id: str,
@@ -226,18 +251,25 @@ class LifecycleLedger:
         decision = RetrainingDecision(status, tuple(reasons), policy.policy_id, policy.version)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            policy_json = json.dumps(
+                policy.snapshot(), sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
             self.db.execute(
-                "INSERT INTO retraining_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO retraining_requests("
+                "request_id,workspace_id,model_id,investigation_id,policy_id,policy_version,"
+                "status,reasons_json,requested_by,approved_by,created_at,approved_at,policy_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (request_id, workspace_id, model_id, investigation_id, policy.policy_id,
                  policy.version, status, json.dumps(reasons), requested_by, None,
-                 datetime.now(timezone.utc).isoformat(), None),
+                 datetime.now(timezone.utc).isoformat(), None, policy_json),
             )
             self._append(
                 actor=requested_by, action="retraining.authorization_evaluated",
                 subject_id=request_id,
                 details={"workspace_id": workspace_id, "model_id": model_id,
                          "investigation_id": investigation_id, "policy_id": policy.policy_id,
-                         "policy_version": policy.version, "status": status, "reasons": reasons,
+                         "policy_version": policy.version, "policy": policy.snapshot(),
+                         "status": status, "reasons": reasons,
                          "labeled_samples": labeled_samples},
             )
             self.db.execute("COMMIT")
@@ -269,7 +301,7 @@ class LifecycleLedger:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute(
-                "SELECT status, requested_by, model_id, policy_id, policy_version "
+                "SELECT status, requested_by, model_id, policy_id, policy_version, policy_json "
                 "FROM retraining_requests WHERE request_id=? AND workspace_id=?",
                 (request_id, workspace_id),
             ).fetchone()
@@ -283,6 +315,11 @@ class LifecycleLedger:
                 raise LifecyclePolicyError("retraining is disabled by the active deployment policy")
             if (row["policy_id"], row["policy_version"]) != (policy.policy_id, policy.version):
                 raise LifecyclePolicyError("request was evaluated under a different deployment policy")
+            policy_json = json.dumps(
+                policy.snapshot(), sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
+            if row["policy_json"] != policy_json:
+                raise LifecyclePolicyError("deployment policy configuration changed after authorization")
             approved_time = datetime.now(timezone.utc)
             if policy.cooldown_seconds:
                 previous = self.db.execute(
@@ -310,7 +347,8 @@ class LifecycleLedger:
                          subject_id=request_id,
                          details={"workspace_id": workspace_id, "reason": reason,
                                   "policy_id": policy.policy_id,
-                                  "policy_version": policy.version})
+                                  "policy_version": policy.version,
+                                  "policy": policy.snapshot()})
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
