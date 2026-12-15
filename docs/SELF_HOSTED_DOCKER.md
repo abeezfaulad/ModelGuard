@@ -47,10 +47,10 @@ MODELGUARD_RETRAINING_COOLDOWN_SECONDS=86400
 
 OIDC here configures API bearer-token verification; it does not add browser OIDC
 sessions to the current console. The console still uses an API-key connection flow.
-6. Verify the API health endpoint from inside the API container:
+6. Verify storage-aware API readiness from inside the API container:
 
    ```sh
-   docker compose exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"
+   docker compose exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/ready').read().decode())"
    ```
 
 ## Persistence and backups
@@ -85,7 +85,7 @@ docker compose build --no-cache
 docker compose up -d
 docker compose ps
 curl --fail http://localhost:3000/
-docker compose exec api python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/health').status == 200"
+docker compose exec api python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/ready').status == 200"
 docker compose down
 ```
 
