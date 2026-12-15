@@ -425,7 +425,7 @@ def create_app(
     def create_notification_destination(payload: NotificationDestinationIn,
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
-        principal = authorize(authorization, workspace_id=workspace, permission="identity:admin")
+        principal = authorize(authorization, workspace_id=workspace, permission="notification:admin")
         try:
             notification_service.create_destination(
                 principal.workspace_id, payload.destination_id, payload.name,
@@ -444,14 +444,14 @@ def create_app(
     @app.get("/api/v1/notifications/destinations")
     def list_notification_destinations(authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
-        principal = authorize(authorization, workspace_id=workspace, permission="monitor:read")
+        principal = authorize(authorization, workspace_id=workspace, permission="notification:read")
         return {"destinations":notification_service.list_destinations(principal.workspace_id)}
 
     @app.patch("/api/v1/notifications/destinations/{destination_id}")
     def update_notification_destination(destination_id: str, payload: NotificationUpdateIn,
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
-        principal = authorize(authorization, workspace_id=workspace, permission="identity:admin")
+        principal = authorize(authorization, workspace_id=workspace, permission="notification:admin")
         try:
             changed=notification_service.update_destination(principal.workspace_id,destination_id,
                 payload.enabled,payload.minimum_severity,payload.max_attempts,payload.backoff_seconds)
@@ -467,7 +467,7 @@ def create_app(
     def delete_notification_destination(destination_id: str,
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
-        principal = authorize(authorization,workspace_id=workspace,permission="identity:admin")
+        principal = authorize(authorization,workspace_id=workspace,permission="notification:admin")
         deleted=notification_service.delete_destination(principal.workspace_id,destination_id)
         if not deleted: raise HTTPException(status_code=404,detail="destination not found")
         store.record_security_audit_event(workspace_id=principal.workspace_id,occurred_at=_now(),
@@ -478,14 +478,14 @@ def create_app(
     @app.get("/api/v1/notifications/deliveries")
     def list_notification_deliveries(limit: int=100, authorization: str | None=Header(default=None),
         workspace: str | None=Header(default=None,alias="X-ModelGuard-Workspace")):
-        principal=authorize(authorization,workspace_id=workspace,permission="monitor:read")
+        principal=authorize(authorization,workspace_id=workspace,permission="notification:read")
         try: return {"deliveries":notification_service.list_deliveries(principal.workspace_id,limit)}
         except ValueError as exc: raise HTTPException(status_code=422,detail=str(exc)) from exc
 
     @app.post("/api/v1/notifications/deliveries/{delivery_id}/retry")
     def retry_notification_delivery(delivery_id: str,authorization: str | None=Header(default=None),
         workspace: str | None=Header(default=None,alias="X-ModelGuard-Workspace")):
-        principal=authorize(authorization,workspace_id=workspace,permission="identity:admin")
+        principal=authorize(authorization,workspace_id=workspace,permission="notification:admin")
         if not notification_service.retry_delivery(principal.workspace_id,delivery_id):
             raise HTTPException(status_code=404,detail="failed delivery not found")
         store.record_security_audit_event(workspace_id=principal.workspace_id,occurred_at=_now(),
@@ -937,7 +937,7 @@ def create_app(
         model_id: str, model_version: str, payload: InvestigationPolicyIn,
         authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="notification:send", model_id=model_id)
         policy = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         policy.pop("policy_id")
         policy.pop("policy_version")
