@@ -127,8 +127,8 @@ class NotificationService:
 
     def delete_destination(self, workspace_id, destination_id):
         with self.db:
-            cur=self.db.execute("DELETE FROM notification_destinations WHERE workspace_id=? AND destination_id=?",
-                                (workspace_id,destination_id))
+            cur=self.db.execute("UPDATE notification_destinations SET enabled=0,secret_ciphertext='',updated_at=? WHERE workspace_id=? AND destination_id=?",
+                                (now(),workspace_id,destination_id))
         return cur.rowcount==1
 
     def enqueue_alert(self, workspace_id, alert):
