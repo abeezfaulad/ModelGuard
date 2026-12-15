@@ -297,7 +297,7 @@ def create_app(
         lifecycle_ledger.close()
         store.close()
 
-    app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="ModelGuard API", version="0.1.0", lifespan=lifespan)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
 
