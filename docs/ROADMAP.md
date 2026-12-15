@@ -56,7 +56,8 @@ This is a target plan, not a claim that every capability exists.
 - [x] Local API and single-host SQLite Docker Compose deployment with clean-stack CI smoke verification.
 - [x] Starter Next.js console for workspace API connection, model registry, and security-audit verification.
 - [x] Initial console controls for manual retention, retraining authorization/approval, candidate validation, and canary evaluation.
-- [ ] Complete operator console for monitoring, historical performance, investigations, alerts, artifact management, deployment promotion, and rollback.
+- [x] Operator console monitoring queries for delayed-label classification/regression, confidence reliability, and operational health; investigation history/evaluation and model audit history.
+- [ ] Complete remaining operator workflows: alert delivery, artifact management, deployment promotion, and rollback.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
