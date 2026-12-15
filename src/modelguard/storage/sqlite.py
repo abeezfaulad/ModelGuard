@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -30,8 +31,53 @@ class SQLiteEventStore:
         self._connection.execute("PRAGMA busy_timeout = 5000")
         self._connection.executescript(
             """
+            CREATE TABLE IF NOT EXISTS workspaces (
+                workspace_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS api_credentials (
+                credential_id TEXT PRIMARY KEY,
+                key_hash TEXT NOT NULL UNIQUE,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                revoked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_credentials_workspace
+                ON api_credentials(workspace_id, credential_id);
+            CREATE TABLE IF NOT EXISTS api_rate_limits (
+                subject_hash TEXT NOT NULL,
+                window_bucket INTEGER NOT NULL,
+                request_count INTEGER NOT NULL CHECK(request_count > 0),
+                PRIMARY KEY(subject_hash, window_bucket)
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_rate_limits_bucket
+                ON api_rate_limits(window_bucket);
+            CREATE TABLE IF NOT EXISTS security_audit_events (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                occurred_at TEXT NOT NULL,
+                actor_credential_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                previous_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL UNIQUE,
+                UNIQUE(workspace_id, audit_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_security_audit_workspace
+                ON security_audit_events(workspace_id, audit_id);
+            CREATE TRIGGER IF NOT EXISTS security_audit_no_update
+                BEFORE UPDATE ON security_audit_events
+                BEGIN SELECT RAISE(ABORT, 'security audit events are append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS security_audit_no_delete
+                BEFORE DELETE ON security_audit_events
+                BEGIN SELECT RAISE(ABORT, 'security audit events are append-only'); END;
             CREATE TABLE IF NOT EXISTS models (
                 model_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL DEFAULT 'default' REFERENCES workspaces(workspace_id),
                 display_name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 metadata_json TEXT NOT NULL
@@ -149,6 +195,23 @@ class SQLiteEventStore:
                 ON label_revisions(event_id, revision_id);
             """
         )
+        # Migrate legacy databases without discarding model/event history.
+        with self._lock, self._connection:
+            model_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(models)")
+            }
+            if "workspace_id" not in model_columns:
+                self._connection.execute(
+                    "ALTER TABLE models ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'"
+                )
+            self._connection.execute(
+                "INSERT OR IGNORE INTO workspaces(workspace_id, name, created_at) "
+                "VALUES ('default', 'Default workspace', '1970-01-01T00:00:00Z')"
+            )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
+            )
+
         # Upgrade databases created before the registry existed. Preserve historical
         # events by deriving only the model/version identities already present.
         with self._lock, self._connection:
@@ -167,9 +230,361 @@ class SQLiteEventStore:
     def _json(value: Any) -> str:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
+    def consume_rate_limit(
+        self, *, subject_hash: str, window_bucket: int, limit: int,
+    ) -> int:
+        """Atomically increment a fixed-window request counter and return its count."""
+        if not re.fullmatch(r"[a-f0-9]{64}", subject_hash):
+            raise ValueError("rate-limit subject must be a SHA-256 digest")
+        if window_bucket < 0 or limit < 1:
+            raise ValueError("rate-limit window and limit must be positive")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._connection.execute(
+                "INSERT INTO api_rate_limits(subject_hash, window_bucket, request_count) "
+                "VALUES (?, ?, 1) ON CONFLICT(subject_hash, window_bucket) "
+                "DO UPDATE SET request_count = request_count + 1",
+                (subject_hash, window_bucket),
+            )
+            row = self._connection.execute(
+                "SELECT request_count FROM api_rate_limits "
+                "WHERE subject_hash = ? AND window_bucket = ?",
+                (subject_hash, window_bucket),
+            ).fetchone()
+            # Keep only the current and immediately preceding windows.
+            self._connection.execute(
+                "DELETE FROM api_rate_limits WHERE window_bucket < ?",
+                (window_bucket - 1,),
+            )
+            return int(row["request_count"])
+
+    def create_workspace(self, *, workspace_id: str, name: str, created_at: str) -> bool:
+        if (
+            not isinstance(workspace_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", workspace_id)
+            or not isinstance(name, str) or not name.strip()
+            or not isinstance(created_at, str) or not created_at.strip()
+        ):
+            raise ValueError("workspace id must be a safe identifier and name/timestamp must be non-empty")
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "INSERT OR IGNORE INTO workspaces(workspace_id, name, created_at) VALUES (?, ?, ?)",
+                (workspace_id, name, created_at),
+            )
+            if cursor.rowcount == 0:
+                row = self._connection.execute(
+                    "SELECT name FROM workspaces WHERE workspace_id = ?", (workspace_id,)
+                ).fetchone()
+                if row is None or row["name"] != name:
+                    raise RegistryConflictError("workspace id already exists with different metadata")
+                return False
+        return True
+
+    def create_workspace_with_credential(
+        self, *, workspace_id: str, name: str, created_at: str,
+        credential_id: str, key_hash: str, role: str = "admin",
+        actor_workspace_id: str, actor_credential_id: str,
+    ) -> None:
+        if (
+            not isinstance(workspace_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", workspace_id)
+            or not isinstance(name, str) or not name.strip()
+        ):
+            raise ValueError("workspace id must be a safe identifier and name must be non-empty")
+        if role not in {"admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported initial workspace role")
+        if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
+            raise ValueError("credential key hash must be a SHA-256 hex digest")
+        self._parse_timestamp(created_at)
+        if not self.workspace_exists(actor_workspace_id):
+            raise LookupError("audit actor workspace not found")
+        try:
+            with self._lock, self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                self._connection.execute(
+                    "INSERT INTO workspaces(workspace_id, name, created_at) VALUES (?, ?, ?)",
+                    (workspace_id, name, created_at),
+                )
+                self._connection.execute(
+                    "INSERT INTO api_credentials "
+                    "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
+                    (credential_id, key_hash, workspace_id, role, created_at),
+                )
+                self._append_security_audit_event_locked(
+                    workspace_id=actor_workspace_id, occurred_at=created_at,
+                    actor_credential_id=actor_credential_id,
+                    action="workspace.created", target_id=workspace_id,
+                    details={"initial_admin_credential_id": credential_id},
+                )
+        except sqlite3.IntegrityError as exc:
+            raise RegistryConflictError("workspace or initial credential already exists") from exc
+
+    def _append_security_audit_event_locked(
+        self, *, workspace_id: str, occurred_at: str, actor_credential_id: str,
+        action: str, target_id: str, details: dict[str, Any],
+    ) -> int:
+        if not isinstance(details, dict):
+            raise ValueError("security audit details must be an object")
+        identity = (workspace_id, actor_credential_id, action, target_id, occurred_at)
+        if any(not isinstance(value, str) or not value.strip() for value in identity):
+            raise ValueError("security audit identity fields must be non-empty")
+        details_json = self._json(details)
+        previous = self._connection.execute(
+            "SELECT entry_hash FROM security_audit_events "
+            "WHERE workspace_id = ? ORDER BY audit_id DESC LIMIT 1",
+            (workspace_id,),
+        ).fetchone()
+        previous_hash = previous["entry_hash"] if previous else "0" * 64
+        canonical = self._json({
+            "workspace_id": workspace_id, "occurred_at": occurred_at,
+            "actor_credential_id": actor_credential_id, "action": action,
+            "target_id": target_id, "details": json.loads(details_json),
+            "previous_hash": previous_hash,
+        })
+        entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        cursor = self._connection.execute(
+            "INSERT INTO security_audit_events "
+            "(workspace_id, occurred_at, actor_credential_id, action, target_id, "
+            "details_json, previous_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (workspace_id, occurred_at, actor_credential_id, action, target_id,
+             details_json, previous_hash, entry_hash),
+        )
+        return int(cursor.lastrowid)
+
+    def record_security_audit_event(
+        self, *, workspace_id: str, occurred_at: str, actor_credential_id: str,
+        action: str, target_id: str, details: dict[str, Any],
+    ) -> int:
+        self._parse_timestamp(occurred_at)
+        if not isinstance(details, dict):
+            raise ValueError("security audit details must be an object")
+        values = (actor_credential_id, action, target_id)
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError("security audit identity fields must be non-empty")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            return self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=occurred_at,
+                actor_credential_id=actor_credential_id, action=action,
+                target_id=target_id, details=details,
+            )
+
+    def create_api_credential_with_audit(
+        self, *, credential_id: str, key_hash: str, workspace_id: str,
+        role: str, created_at: str, actor_credential_id: str,
+        expires_at: str | None = None,
+    ) -> None:
+        if role not in {"owner", "admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported credential role")
+        if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
+            raise ValueError("credential key hash must be a SHA-256 hex digest")
+        if expires_at is not None:
+            self._parse_timestamp(expires_at)
+        self._parse_timestamp(created_at)
+        if not self.workspace_exists(workspace_id):
+            raise LookupError("workspace not found")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    "INSERT INTO api_credentials "
+                    "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    (credential_id, key_hash, workspace_id, role, created_at, expires_at),
+                )
+                self._append_security_audit_event_locked(
+                    workspace_id=workspace_id, occurred_at=created_at,
+                    actor_credential_id=actor_credential_id,
+                    action="credential.created", target_id=credential_id,
+                    details={"role": role, "expires_at": expires_at},
+                )
+            except sqlite3.IntegrityError as exc:
+                raise RegistryConflictError("credential identity or workspace is invalid") from exc
+
+    def revoke_api_credential_with_audit(
+        self, *, credential_id: str, workspace_id: str, revoked_at: str,
+        actor_credential_id: str, role: str,
+    ) -> bool:
+        self._parse_timestamp(revoked_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            cursor = self._connection.execute(
+                "UPDATE api_credentials SET revoked_at = ? "
+                "WHERE credential_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+                (revoked_at, credential_id, workspace_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=revoked_at,
+                actor_credential_id=actor_credential_id,
+                action="credential.revoked", target_id=credential_id,
+                details={"role": role},
+            )
+            return True
+
+    def list_security_audit_events(
+        self, *, workspace_id: str, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT audit_id, occurred_at, actor_credential_id, action, target_id, "
+                "details_json, previous_hash, entry_hash FROM security_audit_events "
+                "WHERE workspace_id = ? ORDER BY audit_id DESC LIMIT ?",
+                (workspace_id, limit),
+            ).fetchall()
+        return [{
+            "audit_id": row["audit_id"], "occurred_at": row["occurred_at"],
+            "actor_credential_id": row["actor_credential_id"], "action": row["action"],
+            "target_id": row["target_id"], "details": json.loads(row["details_json"]),
+            "previous_hash": row["previous_hash"], "entry_hash": row["entry_hash"],
+        } for row in rows]
+
+    def verify_security_audit_chain(self, *, workspace_id: str) -> dict[str, Any]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT audit_id, workspace_id, occurred_at, actor_credential_id, action, "
+                "target_id, details_json, previous_hash, entry_hash "
+                "FROM security_audit_events WHERE workspace_id = ? ORDER BY audit_id",
+                (workspace_id,),
+            ).fetchall()
+        previous_hash = "0" * 64
+        for row in rows:
+            canonical = self._json({
+                "workspace_id": workspace_id, "occurred_at": row["occurred_at"],
+                "actor_credential_id": row["actor_credential_id"], "action": row["action"],
+                "target_id": row["target_id"], "details": json.loads(row["details_json"]),
+                "previous_hash": previous_hash,
+            })
+            expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if row["previous_hash"] != previous_hash or row["entry_hash"] != expected:
+                return {"valid": False, "event_count": len(rows), "broken_at": row["audit_id"]}
+            previous_hash = row["entry_hash"]
+        return {"valid": True, "event_count": len(rows), "broken_at": None}
+
+    def workspace_exists(self, workspace_id: str) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM workspaces WHERE workspace_id = ?", (workspace_id,)
+            ).fetchone() is not None
+
+    def model_in_workspace(self, *, model_id: str, workspace_id: str) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM models WHERE model_id = ? AND workspace_id = ?",
+                (model_id, workspace_id),
+            ).fetchone() is not None
+
+    def upsert_bootstrap_credential(
+        self, *, key_hash: str, workspace_id: str, created_at: str,
+    ) -> None:
+        if not self.workspace_exists(workspace_id):
+            raise LookupError("bootstrap workspace not found")
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO api_credentials "
+                "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                "VALUES ('bootstrap', ?, ?, 'owner', ?, NULL, NULL) "
+                "ON CONFLICT(credential_id) DO UPDATE SET "
+                "key_hash=excluded.key_hash, workspace_id=excluded.workspace_id, "
+                "role='owner', created_at=excluded.created_at, expires_at=NULL, revoked_at=NULL",
+                (key_hash, workspace_id, created_at),
+            )
+
+    def create_api_credential(
+        self, *, credential_id: str, key_hash: str, workspace_id: str,
+        role: str, created_at: str, expires_at: str | None = None,
+    ) -> None:
+        if role not in {"owner", "admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported credential role")
+        if not re.fullmatch(r"[a-f0-9]{64}", key_hash):
+            raise ValueError("credential key hash must be a SHA-256 hex digest")
+        if expires_at is not None:
+            self._parse_timestamp(expires_at)
+        if not self.workspace_exists(workspace_id):
+            raise LookupError("workspace not found")
+        try:
+            with self._lock, self._connection:
+                self._connection.execute(
+                    "INSERT INTO api_credentials "
+                    "(credential_id, key_hash, workspace_id, role, created_at, expires_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    (credential_id, key_hash, workspace_id, role, created_at, expires_at),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise RegistryConflictError("credential identity already exists") from exc
+
+    def authenticate_api_key(
+        self, *, key_hash: str, now: str, credential_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if credential_id is not None:
+            with self._lock:
+                row = self._connection.execute(
+                    "SELECT credential_id, key_hash, workspace_id, role, expires_at, revoked_at "
+                    "FROM api_credentials WHERE credential_id = ?", (credential_id,)
+                ).fetchone()
+            if row is not None and not hmac.compare_digest(key_hash, row["key_hash"]):
+                return None
+            if row is None:
+                # Preserve bootstrap compatibility even if its operator-chosen
+                # secret happens to match the generated-key textual format.
+                with self._lock:
+                    row = self._connection.execute(
+                        "SELECT credential_id, key_hash, workspace_id, role, expires_at, revoked_at "
+                        "FROM api_credentials WHERE key_hash = ?", (key_hash,)
+                    ).fetchone()
+        else:
+            # The bootstrap key may be an operator-supplied legacy secret without
+            # an embedded public credential id. Generated keys use the branch above.
+            with self._lock:
+                row = self._connection.execute(
+                    "SELECT credential_id, key_hash, workspace_id, role, expires_at, revoked_at "
+                    "FROM api_credentials WHERE key_hash = ?", (key_hash,)
+                ).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return None
+        if row["expires_at"] is not None:
+            expiry = self._parse_timestamp(row["expires_at"])
+            current = self._parse_timestamp(now)
+            if current >= expiry:
+                return None
+        return dict(row)
+
+    def get_api_credential(self, *, credential_id: str, workspace_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT credential_id, role, created_at, expires_at, revoked_at "
+                "FROM api_credentials WHERE credential_id = ? AND workspace_id = ?",
+                (credential_id, workspace_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def revoke_api_credential(
+        self, *, credential_id: str, workspace_id: str, revoked_at: str,
+    ) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "UPDATE api_credentials SET revoked_at = ? "
+                "WHERE credential_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+                (revoked_at, credential_id, workspace_id),
+            )
+            return cursor.rowcount == 1
+
+    def list_api_credentials(self, *, workspace_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT credential_id, role, created_at, expires_at, revoked_at "
+                "FROM api_credentials WHERE workspace_id = ? ORDER BY created_at, credential_id",
+                (workspace_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def register_model(
         self, *, model_id: str, display_name: str, created_at: str,
-        metadata: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None, workspace_id: str = "default",
     ) -> bool:
         """Register a stable external model identity; exact replays are idempotent."""
         if any(not isinstance(v, str) or not v.strip() for v in (model_id, display_name, created_at)):
@@ -180,17 +595,22 @@ class SQLiteEventStore:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             row = self._connection.execute(
-                "SELECT display_name, metadata_json FROM models WHERE model_id = ?",
+                "SELECT display_name, metadata_json, workspace_id FROM models WHERE model_id = ?",
                 (model_id,),
             ).fetchone()
             values = (display_name, metadata_json)
             if row is not None:
-                if tuple(row) == values:
+                if row["workspace_id"] == workspace_id and tuple(row[:2]) == values:
                     return False
-                raise RegistryConflictError("model_id already exists with different metadata")
+                raise RegistryConflictError("model_id already exists or is not available in this workspace")
+            if self._connection.execute(
+                "SELECT 1 FROM workspaces WHERE workspace_id = ?", (workspace_id,)
+            ).fetchone() is None:
+                raise LookupError("workspace not found")
             self._connection.execute(
-                "INSERT INTO models VALUES (?, ?, ?, ?)",
-                (model_id, display_name, created_at, metadata_json),
+                "INSERT INTO models(model_id, display_name, created_at, metadata_json, workspace_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (model_id, display_name, created_at, metadata_json, workspace_id),
             )
         return True
 
@@ -233,12 +653,18 @@ class SQLiteEventStore:
                 (model_id, version),
             ).fetchone() is not None
 
-    def list_models(self) -> list[dict[str, Any]]:
-        """Return registered model identities and their immutable version metadata."""
+    def list_models(self, *, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        """Return models visible to one workspace; None is reserved for internal use."""
         with self._lock:
-            models = self._connection.execute(
-                "SELECT model_id, display_name, created_at, metadata_json FROM models ORDER BY model_id"
-            ).fetchall()
+            if workspace_id is None:
+                models = self._connection.execute(
+                    "SELECT model_id, display_name, created_at, metadata_json FROM models ORDER BY model_id"
+                ).fetchall()
+            else:
+                models = self._connection.execute(
+                    "SELECT model_id, display_name, created_at, metadata_json FROM models "
+                    "WHERE workspace_id = ?", (workspace_id,)
+                ).fetchall()
             result = []
             for model in models:
                 versions = self._connection.execute(
