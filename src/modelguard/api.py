@@ -14,7 +14,7 @@ from typing import Any
 try:
     from fastapi import FastAPI, Header, HTTPException, Request
     from fastapi.responses import JSONResponse
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, Field, StrictFloat, StrictInt
 except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
@@ -250,24 +250,24 @@ class LifecycleApprovalIn(BaseModel):
 class CandidateValidationIn(BaseModel):
     candidate_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
-    incumbent_metrics: dict[str, float]
-    candidate_metrics: dict[str, float]
+    incumbent_metrics: dict[str, StrictFloat | StrictInt]
+    candidate_metrics: dict[str, StrictFloat | StrictInt]
     constraints: dict[str, dict[str, Any]]
-    candidate_sample_size: int = Field(ge=0)
-    minimum_sample_size: int = Field(ge=1)
+    candidate_sample_size: StrictInt = Field(ge=0)
+    minimum_sample_size: StrictInt = Field(ge=1)
 
 
 class CanaryCheckIn(BaseModel):
     deployment_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
-    minimum_requests: int = Field(ge=1)
-    maximum_error_rate: float = Field(ge=0, le=1)
-    maximum_p95_latency_ms: float = Field(ge=0)
-    maximum_regression: float = Field(default=0, ge=0, le=1)
-    requests: int = Field(ge=0)
-    errors: int = Field(ge=0)
-    p95_latency_ms: float = Field(ge=0)
-    regression: float = Field(ge=0, le=1)
+    minimum_requests: StrictInt = Field(ge=1)
+    maximum_error_rate: StrictFloat | StrictInt = Field(ge=0, le=1)
+    maximum_p95_latency_ms: StrictFloat | StrictInt = Field(ge=0)
+    maximum_regression: StrictFloat | StrictInt = Field(default=0, ge=0, le=1)
+    requests: StrictInt = Field(ge=0)
+    errors: StrictInt = Field(ge=0)
+    p95_latency_ms: StrictFloat | StrictInt = Field(ge=0)
+    regression: StrictFloat | StrictInt = Field(ge=0, le=1)
 
 
 def create_app(
