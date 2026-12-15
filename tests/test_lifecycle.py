@@ -34,12 +34,12 @@ def test_retraining_requires_policy_evidence_and_explicit_approval(tmp_path):
     assert result.status == "eligible_for_approval"
     with pytest.raises(LifecyclePolicyError):
         ledger.approve_retraining("r2", workspace_id="w2",
-                                  approved_by="reviewer", reason="reviewed")
+                                  approved_by="reviewer", reason="reviewed", policy=policy)
     with pytest.raises(LifecyclePolicyError):
         ledger.approve_retraining("r2", workspace_id="w1",
-                                  approved_by="", reason="reviewed")
+                                  approved_by="", reason="reviewed", policy=policy)
     ledger.approve_retraining("r2", workspace_id="w1",
-                              approved_by="reviewer", reason="evidence reviewed")
+                              approved_by="reviewer", reason="evidence reviewed", policy=policy)
     assert ledger.verify_audit_chain()
     ledger.close()
 
@@ -107,3 +107,65 @@ def test_audit_chain_detects_tampering(tmp_path):
     verifier = LifecycleLedger(path)
     assert not verifier.verify_audit_chain()
     verifier.close()
+
+def test_retraining_approval_requires_separation_of_duties_and_rechecks_cooldown(tmp_path):
+    ledger = LifecycleLedger(tmp_path / "approval-gates.db")
+    policy = RetrainingPolicy("prod", "7", True, 10, cooldown_seconds=3600)
+
+    for request_id in ("first", "second"):
+        result = ledger.authorize_retraining(
+            request_id=request_id, workspace_id="w1", model_id="m1",
+            investigation_id=f"investigation-{request_id}", requested_by="requester",
+            policy=policy, investigation_status="degraded",
+            performance_status="degraded", labeled_samples=100,
+        )
+        assert result.status == "eligible_for_approval"
+
+    with pytest.raises(LifecyclePolicyError, match="cannot approve their own"):
+        ledger.approve_retraining(
+            "first", workspace_id="w1", approved_by="requester",
+            reason="self approval attempt", policy=policy,
+        )
+
+    ledger.approve_retraining(
+        "first", workspace_id="w1", approved_by="independent-reviewer",
+        reason="reviewed evidence", policy=policy,
+    )
+
+    # This request was eligible before the first approval. The cooldown must
+    # therefore be rechecked atomically at approval time, not only at request time.
+    with pytest.raises(LifecyclePolicyError, match="cooldown is active"):
+        ledger.approve_retraining(
+            "second", workspace_id="w1", approved_by="independent-reviewer",
+            reason="second approval inside cooldown", policy=policy,
+        )
+
+    assert ledger.verify_audit_chain()
+    ledger.close()
+
+
+def test_retraining_approval_rejects_stale_or_disabled_policy(tmp_path):
+    ledger = LifecycleLedger(tmp_path / "stale-policy.db")
+    original = RetrainingPolicy("prod", "7", True, 10, cooldown_seconds=0)
+    result = ledger.authorize_retraining(
+        request_id="stale", workspace_id="w1", model_id="m1",
+        investigation_id="investigation-stale", requested_by="requester",
+        policy=original, investigation_status="degraded",
+        performance_status="degraded", labeled_samples=100,
+    )
+    assert result.status == "eligible_for_approval"
+
+    changed = RetrainingPolicy("prod", "8", True, 10, cooldown_seconds=0)
+    with pytest.raises(LifecyclePolicyError, match="different deployment policy"):
+        ledger.approve_retraining(
+            "stale", workspace_id="w1", approved_by="reviewer",
+            reason="stale policy", policy=changed,
+        )
+
+    disabled = RetrainingPolicy("prod", "7", False, 10, cooldown_seconds=0)
+    with pytest.raises(LifecyclePolicyError, match="disabled"):
+        ledger.approve_retraining(
+            "stale", workspace_id="w1", approved_by="reviewer",
+            reason="policy disabled", policy=disabled,
+        )
+    ledger.close()
