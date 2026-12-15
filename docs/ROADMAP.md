@@ -16,16 +16,16 @@ This is a target plan, not a claim that every capability exists.
 - [ ] Feature schema registry and automated feature extraction from external adapters.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
-- [ ] Historical windows and uncertainty reporting.
-- [ ] Delayed-label association and correction semantics.
+- [x] Historical prediction windows and delayed-label cutoffs; broader uncertainty calibration and multiple-window controls remain open.
+- [x] Delayed-label association, revision/correction history, and as-of evaluation semantics.
 - [x] Binary classification and regression window metrics with delayed-label cutoffs.
 - [x] Predicted-class confidence reliability (ECE/Brier); positive-class probability-vector calibration remains open.
-- [ ] Durable event store and idempotent ingestion.
+- [x] SQLite event store, model/version registry, idempotent prediction ingestion, and delayed-label persistence.
 
 ## Stage 2 — Integration
-- [ ] Python SDK with prediction IDs, batch/async logging, and offline buffering.
-- [ ] REST ingestion contract and OpenAPI schema.
-- [ ] Redaction, exclusion, retention, and model adapters.
+- [x] Synchronous Python SDK with prediction IDs and registry operations; batch/async logging, retries, offline buffering, and backpressure remain open.
+- [x] Versioned REST registry, prediction/label ingestion, monitoring, investigation, and lifecycle contracts; generated OpenAPI compatibility qualification remains open.
+- [ ] Field-level redaction/exclusion and framework adapter examples; manual workspace-scoped retention policies and legal holds are implemented, while scheduled retention and broader data-class deletion remain open.
 
 ## Stage 3 — Investigation
 - [x] Conservative correlation of supplied performance, drift and operations signal states; drift alone cannot produce degraded status.
