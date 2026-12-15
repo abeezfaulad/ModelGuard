@@ -69,3 +69,22 @@ def test_readiness_checks_event_store_and_lifecycle_ledger(tmp_path):
         response = client.get("/ready")
         assert response.status_code == 503
         assert response.json()["detail"] == "storage is not ready"
+
+def test_api_rejects_oversized_chunked_body_without_content_length(tmp_path):
+    app = create_app(
+        str(tmp_path / "chunked-limit.db"),
+        api_key=API_KEY,
+        max_request_body_bytes=1024,
+    )
+    with TestClient(app) as client:
+        def chunks():
+            yield b'{"model_id":"chunked-model","metadata":{"payload":"'
+            yield b"x" * 2048
+            yield b'"}}'
+
+        response = client.post(
+            "/api/v1/models",
+            headers={"Authorization": f"Bearer {API_KEY}"},
+            content=chunks(),
+        )
+        assert response.status_code == 413
