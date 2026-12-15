@@ -832,3 +832,103 @@ def test_flush_timeout_retries_due_event_in_a_new_pass(tmp_path):
     assert len(calls) == 2
     assert calls[0] == calls[1]
     client.close()
+
+
+
+def test_backpressure_reject_policy_fails_immediately_without_dropping(tmp_path):
+    from modelguard.buffer import BufferFullError
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "reject.db",
+        max_buffer_events=1,
+        backpressure_policy="reject",
+    )
+    client.log_prediction(1, prediction_id="reject-first", occurred_at="2026-12-15T00:00:00Z")
+    with pytest.raises(BufferFullError, match="buffer is full"):
+        client.log_prediction(2, prediction_id="reject-second", occurred_at="2026-12-15T00:00:01Z")
+    assert client.buffer_status()["pending"] == 1
+    client.close()
+
+
+def test_backpressure_block_policy_waits_for_capacity_then_enqueues(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "block.db",
+        max_buffer_events=1,
+        backpressure_policy="block",
+        enqueue_timeout=1.0,
+        worker_poll_interval=0.01,
+    )
+    client._post = lambda path, payload: {"accepted": True}
+    client.log_prediction(1, prediction_id="block-first", occurred_at="2026-12-15T00:00:00Z")
+    started = Event()
+
+    def enqueue_second():
+        started.set()
+        return client.log_prediction(
+            2, prediction_id="block-second", occurred_at="2026-12-15T00:00:01Z",
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(enqueue_second)
+        assert started.wait(1)
+        time.sleep(0.03)
+        assert not future.done()
+        client.flush()
+        assert future.result(timeout=1) == "block-second"
+    assert client.buffer_status()["pending"] == 1
+    assert client.buffer_status()["delivered"] == 0
+    client.flush()
+    assert client.buffer_status()["delivered"] == 1
+    client.close()
+
+
+def test_backpressure_block_times_out_without_discarding_event(tmp_path):
+    from modelguard.buffer import BufferFullError
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "block-timeout.db",
+        max_buffer_events=1,
+        backpressure_policy="block",
+        enqueue_timeout=0.02,
+        worker_poll_interval=0.005,
+    )
+    client.log_prediction(1, prediction_id="timeout-first", occurred_at="2026-12-15T00:00:00Z")
+    with pytest.raises(BufferFullError, match="enqueue_timeout"):
+        client.log_prediction(2, prediction_id="timeout-second", occurred_at="2026-12-15T00:00:01Z")
+    assert client.buffer_status()["pending"] == 1
+    client.close()
+
+
+def test_backpressure_rejects_event_that_can_never_fit_even_in_block_mode(tmp_path):
+    from modelguard.buffer import BufferFullError
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "oversize.db",
+        max_buffer_bytes=64,
+        backpressure_policy="block",
+        enqueue_timeout=1,
+    )
+    with pytest.raises(BufferFullError, match="exceeds"):
+        client.log_prediction(
+            "x" * 256, prediction_id="oversized",
+            occurred_at="2026-12-15T00:00:00Z",
+        )
+    assert client.buffer_status()["records"] == 0
+    client.close()
+
+
+@pytest.mark.parametrize("policy", ["drop", "invalid", "", None, [], {}])
+def test_backpressure_rejects_unsupported_overflow_policy(tmp_path, policy):
+    with pytest.raises(ValueError, match="backpressure_policy"):
+        ModelGuardClient(
+            "https://example.test", "fraud", "v1",
+            buffer_path=tmp_path / "invalid-policy.db",
+            backpressure_policy=policy,
+        )
