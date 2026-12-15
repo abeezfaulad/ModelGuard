@@ -1,9 +1,10 @@
 # Data retention and privacy policy contract
 
-**Status:** Policy requirements and enforcement design. Automated retention scheduling,
-API policy administration and verified deletion execution are not yet implemented.
-The absence of enforcement must be disclosed to operators; this document does not
-claim that records expire automatically.
+**Status:** Workspace-scoped policy creation, manual expiry execution, legal holds and
+hash-linked security-audit records are implemented for prediction events and operational
+events. Automated scheduling, API listing/version selection, derived-artifact cleanup,
+backup expiry and a production privacy certification are not implemented. Expiry runs
+only when an authorized administrator explicitly invokes the apply endpoint.
 
 ## Principles
 
@@ -23,9 +24,9 @@ claim that records expire automatically.
 
 ## Data classes and required policy fields
 
-Every workspace policy must define a positive retention duration, effective timestamp,
-policy version, data class, deletion mode and authorized owner. No duration is inferred
-from a UI default.
+Implemented policy records are immutable by workspace, data class and policy version.
+They define a positive retention duration, enabled state, creation time and creator. No
+duration is inferred from a UI default.
 
 | Data class | Required treatment |
 |---|---|
@@ -41,7 +42,7 @@ from a UI default.
 
 ## Deletion protocol
 
-A future enforcement implementation must:
+The implemented prediction/operational expiry path performs the following transactionally:
 
 1. Resolve workspace and data-class scope server-side; never accept a caller-supplied
    workspace identifier as the sole authorization check.
@@ -72,6 +73,7 @@ A future enforcement implementation must:
 
 ## Release gate
 
-Do not advertise retention enforcement or privacy-compliant deletion until policy
-persistence, authorization, transactional deletion, audit coupling, scheduler recovery,
-backup expiry and adversarial tests are implemented and pass in CI.
+Do not advertise automatic retention scheduling or broad privacy-compliant deletion.
+The current implementation covers only manually triggered prediction/operational event
+expiry in SQLite; derived records, exports, backups, legal requirements and scheduled
+worker recovery remain outside its verified scope.

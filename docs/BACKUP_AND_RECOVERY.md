@@ -1,8 +1,6 @@
 # Backup, restore and recovery runbook
 
-**Status:** SQLite backup primitive and restore smoke test exist. Scheduled/off-host backup,
-automated restore orchestration, PostgreSQL recovery, and measured RPO/RTO are not yet
-implemented or qualified. Do not treat this document as a production disaster-recovery
+**Status:** The event store and lifecycle ledger each expose an integrity-checked atomic SQLite backup primitive, with functional restore tests. The two databases must be backed up and restored as a coordinated application snapshot while writes are quiesced. Scheduled/off-host backup, automated restore orchestration, PostgreSQL recovery, and measured RPO/RTO are not yet implemented or qualified. Do not treat this document as a production disaster-recovery
 certification.
 
 ## Supported primitive
@@ -12,32 +10,36 @@ the store lock, writes to a temporary file in the destination directory, runs
 `PRAGMA integrity_check`, and atomically replaces the destination only after the
 integrity check succeeds. It refuses to overwrite the active database path.
 
-The existing automated restore test opens the backup as a new store and checks model
-registry state, delayed labels, audit-chain validity and SQLite integrity. This is a
-single-process functional test, not a crash-injection or operational recovery drill.
+The event-store restore test checks registry state, delayed labels, audit-chain validity
+and SQLite integrity. The lifecycle-ledger restore test checks concurrent audit appends,
+canary records, audit-chain validity and SQLite integrity. These are functional tests,
+not crash-injection or operational recovery drills.
 
 ## Operator procedure (single-node SQLite)
 
-1. Stop API and worker writers. Do not copy a live SQLite database with ordinary file
-   copy; use the online backup primitive if writers must remain active.
-2. Create a backup on a separate filesystem or host. Encrypt it at rest and restrict
+1. Stop API and worker writers to obtain a coordinated snapshot across both databases.
+   Do not copy live SQLite databases with ordinary file copy.
+2. Call `SQLiteEventStore.backup_to(...)` for the configured `MODELGUARD_DATABASE`
+   and `LifecycleLedger.backup_to(...)` for the sibling `.lifecycle` database. Keep the
+   two backup artifacts together under one manifest and timestamp.
+3. Create copies on a separate filesystem or host. Encrypt them at rest and restrict
    access to the ModelGuard service/operator identity.
-3. Preserve a dated manifest containing the ModelGuard version, schema version, backup
+4. Preserve a dated manifest containing the ModelGuard version, schema version, backup
    timestamp, source instance identifier, file checksum and operator identity. Do not
    include API keys, bearer tokens or feature payloads in the manifest.
-4. Before restore, preserve the failed database as read-only evidence. Never overwrite
+5. Before restore, preserve the failed database as read-only evidence. Never overwrite
    the only available copy.
-5. Restore the selected backup to a new path, then verify:
+6. Restore both selected backups to a new path, then verify:
    - `PRAGMA integrity_check` returns exactly `ok`;
    - `PRAGMA foreign_key_check` returns no rows;
-   - the application opens the restored database and the audit-chain verifier reports
-     `valid: true`;
+   - the application opens both restored databases and the event-store and lifecycle audit
+     verifiers report `valid: true`;
    - expected workspace/model counts and a known prediction/label sample are present;
    - API authentication and workspace-scoped reads work in an isolated test instance.
-6. Only after verification, point the service at the restored database and restart it.
+7. Only after verification, point the service at the restored database and restart it.
    Record the restore operator, source backup, checksums, verification output and
    recovery time in an external incident record.
-7. Keep the original database and selected backup until the recovery is accepted.
+8. Keep the original database and selected backup until the recovery is accepted.
 
 Example integrity checks:
 

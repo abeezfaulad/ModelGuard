@@ -189,11 +189,11 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 - Audit actor attribution is currently `api_key_holder` or `local_process`; per-user identity and RBAC are not implemented. The legacy `/investigations` endpoint remains caller-supplied and is explicitly labeled with its provenance.
 - The event store currently stores prediction outputs and labels, not a complete feature-event warehouse. Registry metadata is caller-supplied and should not contain secrets or personal data.
 - SDK async batching, retries, offline buffering and queue backpressure are not implemented.
-- API workspace isolation, user identity, RBAC, rate limits, retention controls and production secret rotation are not implemented.
-- Retraining orchestration, MLflow integration, dashboard, distributed workers, cloud mode and staged rollouts remain roadmap work.
+- API workspace isolation, service-credential RBAC, OIDC bearer membership checks and fixed-window rate limits are implemented foundations. Manual workspace-scoped prediction/operational retention is implemented with legal holds and hash-linked audit records; automatic scheduling, broader data-class deletion and production secret rotation remain outstanding.
+- Policy-gated retraining authorization, persisted candidate validation and local canary/approval/rollback controls are implemented foundations. Actual training-job orchestration, MLflow integration, a complete web console, distributed workers, cloud mode and live-traffic staged rollouts remain roadmap work.
 - The historical local prototype has not been recovered or reconciled with this repository.
 
-See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), and [the threat model](docs/THREAT_MODEL.md).
+See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), [the threat model](docs/THREAT_MODEL.md), and [the lifecycle API guide](docs/LIFECYCLE_API.md).
 
 
 ### Service identities and workspace access
@@ -231,3 +231,11 @@ Authorization: Bearer <api-key>
 This initial endpoint reports binary classification metrics only. It does not
 infer degradation, trigger retraining, or authorize deployment. Callers must
 choose an evaluation window and positive label appropriate to their task.
+
+
+## Self-hosted web console
+
+A starter Next.js console and Docker Compose profile are included for a single-host
+SQLite deployment. See [the installation and qualification guide](docs/SELF_HOSTED_DOCKER.md).
+The console uses the authenticated registry and security-audit APIs; it does not yet
+provide the full investigation, model-training or deployment-operator experience.

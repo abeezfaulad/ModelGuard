@@ -208,6 +208,36 @@ class SQLiteEventStore:
                 ON prediction_events(model_id, occurred_at);
             CREATE INDEX IF NOT EXISTS idx_label_event
                 ON label_revisions(event_id, revision_id);
+            CREATE TABLE IF NOT EXISTS retention_policies (
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                data_class TEXT NOT NULL CHECK(data_class IN ('prediction_events','operational_events')),
+                policy_version TEXT NOT NULL,
+                retention_days INTEGER NOT NULL CHECK(retention_days > 0),
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                PRIMARY KEY(workspace_id, data_class, policy_version)
+            );
+            CREATE TABLE IF NOT EXISTS retention_holds (
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                event_id TEXT NOT NULL,
+                reason_code TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                released_at TEXT,
+                released_by TEXT,
+                PRIMARY KEY(workspace_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS retention_deletion_batches (
+                batch_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                data_class TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                cutoff TEXT NOT NULL,
+                deleted_count INTEGER NOT NULL,
+                identifier_digest TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         # Migrate legacy databases without discarding model/event history.
@@ -1326,3 +1356,174 @@ class SQLiteEventStore:
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+
+
+    def create_retention_policy(
+        self, *, workspace_id: str, data_class: str, policy_version: str,
+        retention_days: int, enabled: bool, created_at: str, created_by: str,
+    ) -> bool:
+        if data_class not in {"prediction_events", "operational_events"}:
+            raise ValueError("unsupported retention data class")
+        if type(retention_days) is not int or retention_days < 1:
+            raise ValueError("retention_days must be a positive integer")
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        self._parse_timestamp(created_at)
+        if not policy_version.strip() or not created_by.strip():
+            raise ValueError("policy version and creator are required")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.workspace_exists(workspace_id):
+                raise LookupError("workspace not found")
+            existing = self._connection.execute(
+                "SELECT retention_days, enabled FROM retention_policies "
+                "WHERE workspace_id=? AND data_class=? AND policy_version=?",
+                (workspace_id, data_class, policy_version),
+            ).fetchone()
+            if existing:
+                if tuple(existing) == (retention_days, int(enabled)):
+                    return False
+                raise RegistryConflictError("retention policy versions are immutable")
+            self._connection.execute(
+                "INSERT INTO retention_policies VALUES(?,?,?,?,?,?,?)",
+                (workspace_id, data_class, policy_version, retention_days,
+                 int(enabled), created_at, created_by),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=created_at,
+                actor_credential_id=created_by, action="retention.policy_created",
+                target_id=f"{data_class}:{policy_version}",
+                details={"data_class": data_class, "policy_version": policy_version,
+                         "retention_days": retention_days, "enabled": enabled},
+            )
+            return True
+
+    def add_retention_hold(
+        self, *, workspace_id: str, event_id: str, reason_code: str,
+        created_at: str, created_by: str,
+    ) -> bool:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", reason_code):
+            raise ValueError("reason_code must be an opaque code")
+        self._parse_timestamp(created_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            event = self._connection.execute(
+                "SELECT p.event_id FROM prediction_events p JOIN models m ON m.model_id=p.model_id "
+                "WHERE p.event_id=? AND m.workspace_id=?",
+                (event_id, workspace_id),
+            ).fetchone()
+            if event is None:
+                raise LookupError("prediction event not found")
+            existing = self._connection.execute(
+                "SELECT released_at FROM retention_holds WHERE workspace_id=? AND event_id=?",
+                (workspace_id, event_id),
+            ).fetchone()
+            if existing and existing["released_at"] is None:
+                return False
+            self._connection.execute(
+                "INSERT INTO retention_holds(workspace_id,event_id,reason_code,created_at,created_by,released_at,released_by) "
+                "VALUES(?,?,?,?,?,NULL,NULL) ON CONFLICT(workspace_id,event_id) DO UPDATE SET "
+                "reason_code=excluded.reason_code,created_at=excluded.created_at,created_by=excluded.created_by,released_at=NULL,released_by=NULL",
+                (workspace_id, event_id, reason_code, created_at, created_by),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=created_at,
+                actor_credential_id=created_by, action="retention.hold_created",
+                target_id=event_id, details={"reason_code": reason_code},
+            )
+            return True
+
+    def release_retention_hold(
+        self, *, workspace_id: str, event_id: str, occurred_at: str, released_by: str,
+    ) -> bool:
+        self._parse_timestamp(occurred_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            cursor = self._connection.execute(
+                "UPDATE retention_holds SET released_at=?,released_by=? "
+                "WHERE workspace_id=? AND event_id=? AND released_at IS NULL",
+                (occurred_at, released_by, workspace_id, event_id),
+            )
+            if cursor.rowcount:
+                self._append_security_audit_event_locked(
+                    workspace_id=workspace_id, occurred_at=occurred_at,
+                    actor_credential_id=released_by, action="retention.hold_released",
+                    target_id=event_id, details={},
+                )
+            return cursor.rowcount == 1
+
+    def apply_retention_policy(
+        self, *, workspace_id: str, data_class: str, policy_version: str,
+        now: str, actor_credential_id: str,
+    ) -> dict[str, Any]:
+        from datetime import datetime, timedelta, timezone
+        self._parse_timestamp(now)
+        if data_class not in {"prediction_events", "operational_events"}:
+            raise ValueError("unsupported retention data class")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            policy = self._connection.execute(
+                "SELECT retention_days,enabled FROM retention_policies "
+                "WHERE workspace_id=? AND data_class=? AND policy_version=?",
+                (workspace_id, data_class, policy_version),
+            ).fetchone()
+            if policy is None:
+                raise LookupError("retention policy not found")
+            if not policy["enabled"]:
+                raise ValueError("retention policy is disabled")
+            instant = datetime.fromisoformat(now.replace("Z", "+00:00"))
+            cutoff = (instant - timedelta(days=policy["retention_days"])).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if data_class == "prediction_events":
+                rows = self._connection.execute(
+                    "SELECT p.event_id FROM prediction_events p JOIN models m ON m.model_id=p.model_id "
+                    "WHERE m.workspace_id=? AND p.occurred_at < ? "
+                    "AND NOT EXISTS (SELECT 1 FROM retention_holds h WHERE h.workspace_id=? "
+                    "AND h.event_id=p.event_id AND h.released_at IS NULL) ORDER BY p.event_id",
+                    (workspace_id, cutoff, workspace_id),
+                ).fetchall()
+                identifiers = [row["event_id"] for row in rows]
+                if identifiers:
+                    marks = ",".join("?" for _ in identifiers)
+                    self._connection.execute(
+                        f"DELETE FROM label_revisions WHERE event_id IN ({marks})", identifiers,
+                    )
+                    self._connection.execute(
+                        f"DELETE FROM prediction_events WHERE event_id IN ({marks})", identifiers,
+                    )
+            else:
+                rows = self._connection.execute(
+                    "SELECT o.event_id FROM operational_events o JOIN models m ON m.model_id=o.model_id "
+                    "WHERE m.workspace_id=? AND o.occurred_at < ? ORDER BY o.event_id",
+                    (workspace_id, cutoff),
+                ).fetchall()
+                identifiers = [row["event_id"] for row in rows]
+                if identifiers:
+                    marks = ",".join("?" for _ in identifiers)
+                    self._connection.execute(
+                        f"DELETE FROM operational_events WHERE event_id IN ({marks})", identifiers,
+                    )
+            digest = hashlib.sha256(self._json(sorted(identifiers)).encode()).hexdigest()
+            batch_id = hashlib.sha256(
+                f"{workspace_id}:{data_class}:{policy_version}:{cutoff}:{digest}".encode()
+            ).hexdigest()
+            existing = self._connection.execute(
+                "SELECT deleted_count FROM retention_deletion_batches WHERE batch_id=?",
+                (batch_id,),
+            ).fetchone()
+            if existing is None:
+                self._connection.execute(
+                    "INSERT INTO retention_deletion_batches VALUES(?,?,?,?,?,?,?,?)",
+                    (batch_id, workspace_id, data_class, policy_version, cutoff,
+                     len(identifiers), digest, now),
+                )
+                self._append_security_audit_event_locked(
+                    workspace_id=workspace_id, occurred_at=now,
+                    actor_credential_id=actor_credential_id,
+                    action="retention.deletion_executed", target_id=batch_id,
+                    details={"data_class": data_class, "policy_version": policy_version,
+                             "cutoff": cutoff, "deleted_count": len(identifiers),
+                             "identifier_digest": digest},
+                )
+            return {"batch_id": batch_id, "deleted_count": len(identifiers),
+                    "cutoff": cutoff, "data_class": data_class,
+                    "policy_version": policy_version}

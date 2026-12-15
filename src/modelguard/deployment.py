@@ -7,8 +7,11 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
+
+from modelguard.validation import MetricConstraint, validate_candidate as evaluate_candidate
 
 
 class DeploymentError(RuntimeError):
@@ -43,6 +46,22 @@ class DeploymentController:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, model_id TEXT NOT NULL,
                 action TEXT NOT NULL, from_version TEXT, to_version TEXT NOT NULL,
                 actor TEXT NOT NULL, reason TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deployment_canaries (
+                deployment_id TEXT PRIMARY KEY, model_id TEXT NOT NULL,
+                version TEXT NOT NULL, status TEXT NOT NULL, metrics_json TEXT NOT NULL,
+                checked_by TEXT NOT NULL, checked_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deployment_approvals (
+                approval_id TEXT PRIMARY KEY, model_id TEXT NOT NULL,
+                version TEXT NOT NULL, approved_by TEXT NOT NULL, reason TEXT NOT NULL,
+                canary_deployment_id TEXT NOT NULL, consumed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS candidate_validations (
+                model_id TEXT NOT NULL, version TEXT NOT NULL,
+                status TEXT NOT NULL, reasons_json TEXT NOT NULL,
+                comparisons_json TEXT NOT NULL, validated_by TEXT NOT NULL,
+                PRIMARY KEY(model_id, version)
             );
         """)
 
@@ -94,27 +113,186 @@ class DeploymentController:
                     os.unlink(temporary)
         return digest
 
-    def promote(self, model_id: str, version: str, *, validation_status: str,
-                approved_by: str, reason: str = "validated candidate") -> dict[str, str | None]:
+    def record_canary(
+        self, model_id: str, version: str, *, deployment_id: str,
+        checked_by: str, requests: int, errors: int, p95_latency_ms: float,
+        regression: float, minimum_requests: int, maximum_error_rate: float,
+        maximum_p95_latency_ms: float, maximum_regression: float = 0.0,
+    ) -> dict[str, Any]:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
-        if validation_status != "approved":
-            raise DeploymentError("candidate has not passed the validation gate")
-        if not approved_by.strip():
-            raise ValueError("approved_by is required")
+        if not deployment_id.strip() or not checked_by.strip():
+            raise ValueError("deployment_id and checked_by are required")
+        if requests < 0 or errors < 0 or errors > requests or minimum_requests < 1:
+            raise ValueError("invalid canary sample counts")
+        if (not 0 <= maximum_error_rate <= 1 or not 0 <= maximum_regression <= 1
+                or maximum_p95_latency_ms < 0 or not 0 <= regression <= 1
+                or p95_latency_ms < 0):
+            raise ValueError("invalid canary thresholds or metrics")
+        if requests < minimum_requests:
+            status, reasons = "inconclusive", ["insufficient_canary_traffic"]
+        else:
+            reasons = []
+            if errors / requests > maximum_error_rate:
+                reasons.append("canary_error_rate_exceeded")
+            if p95_latency_ms > maximum_p95_latency_ms:
+                reasons.append("canary_latency_exceeded")
+            if regression > maximum_regression:
+                reasons.append("canary_regression_exceeded")
+            status = "failed" if reasons else "passed"
+        metrics = {"requests": requests, "errors": errors,
+                   "error_rate": None if not requests else errors / requests,
+                   "p95_latency_ms": p95_latency_ms, "regression": regression,
+                   "thresholds": {"minimum_requests": minimum_requests,
+                                  "maximum_error_rate": maximum_error_rate,
+                                  "maximum_p95_latency_ms": maximum_p95_latency_ms,
+                                  "maximum_regression": maximum_regression},
+                   "reasons": reasons}
+        metrics_json = json.dumps(metrics, allow_nan=False, sort_keys=True)
+        checked_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            artifact = self.db.execute("SELECT path, sha256 FROM artifacts WHERE model_id=? AND version=?", (model_id, version)).fetchone()
-            if artifact is None:
-                raise DeploymentError("candidate artifact is not registered")
-            if self._digest(Path(artifact["path"])) != artifact["sha256"]:
+            existing = self.db.execute(
+                "SELECT model_id,version,status,metrics_json,checked_by FROM deployment_canaries WHERE deployment_id=?",
+                (deployment_id,),
+            ).fetchone()
+            expected = (model_id, version, status, metrics_json, checked_by)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise DeploymentError("canary evidence is immutable; use a new deployment_id")
+            else:
+                self.db.execute(
+                    "INSERT INTO deployment_canaries VALUES(?,?,?,?,?,?,?)",
+                    (deployment_id, model_id, version, status, metrics_json,
+                     checked_by, checked_at),
+                )
+        return {"deployment_id": deployment_id, "status": status,
+                "reasons": reasons, **metrics}
+
+    def validate_candidate(
+        self, model_id: str, version: str, *,
+        incumbent_metrics: dict[str, float], candidate_metrics: dict[str, float],
+        constraints: dict[str, MetricConstraint], candidate_sample_size: int,
+        minimum_sample_size: int, validated_by: str,
+    ) -> dict[str, Any]:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        if not validated_by.strip():
+            raise ValueError("validated_by is required")
+        artifact = self.db.execute(
+            "SELECT sha256 FROM artifacts WHERE model_id=? AND version=?",
+            (model_id, version),
+        ).fetchone()
+        if artifact is None:
+            raise DeploymentError("candidate artifact is not registered")
+        result = evaluate_candidate(
+            incumbent_metrics, candidate_metrics, constraints,
+            candidate_sample_size=candidate_sample_size,
+            minimum_sample_size=minimum_sample_size,
+        )
+        reasons_json = json.dumps(result.reasons)
+        comparisons_json = json.dumps(result.comparisons, sort_keys=True, allow_nan=False)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute(
+                "SELECT status,reasons_json,comparisons_json,validated_by FROM candidate_validations "
+                "WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            expected = (result.status, reasons_json, comparisons_json, validated_by)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise DeploymentError("candidate validation is immutable for this artifact version")
+            else:
+                self.db.execute(
+                    "INSERT INTO candidate_validations VALUES(?,?,?,?,?,?)",
+                    (model_id, version, result.status, reasons_json,
+                     comparisons_json, validated_by),
+                )
+                self.db.execute(
+                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)",
+                    (model_id, "validate", None, version, validated_by,
+                     result.status + ":" + ",".join(result.reasons)),
+                )
+        return {"status": result.status, "reasons": result.reasons,
+                "comparisons": result.comparisons}
+
+    def approve_candidate(
+        self, model_id: str, version: str, *,
+        canary_deployment_id: str, approved_by: str, reason: str,
+    ) -> str:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        if not approved_by.strip() or not reason.strip():
+            raise ValueError("approver and reason are required")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            artifact = self.db.execute(
+                "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            if artifact is None or self._digest(Path(artifact["path"])) != artifact["sha256"]:
+                raise DeploymentError("candidate artifact is missing or fails checksum verification")
+            validation = self.db.execute(
+                "SELECT status FROM candidate_validations WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            if validation is None or validation["status"] != "approved":
+                raise DeploymentError("candidate has no persisted passing validation")
+            canary = self.db.execute(
+                "SELECT status FROM deployment_canaries WHERE deployment_id=? AND model_id=? AND version=?",
+                (canary_deployment_id, model_id, version),
+            ).fetchone()
+            if canary is None or canary["status"] != "passed":
+                raise DeploymentError("candidate has no passing canary evidence")
+            approval_id = uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO deployment_approvals VALUES(?,?,?,?,?,?,NULL)",
+                (approval_id, model_id, version, approved_by, reason, canary_deployment_id),
+            )
+            self.db.execute(
+                "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)",
+                (model_id, "approve", None, version, approved_by, reason),
+            )
+            return approval_id
+
+    def promote(self, model_id: str, version: str, *, approval_id: str) -> dict[str, str | None]:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            approval = self.db.execute(
+                "SELECT approved_by,reason FROM deployment_approvals "
+                "WHERE approval_id=? AND model_id=? AND version=? AND consumed_at IS NULL",
+                (approval_id, model_id, version),
+            ).fetchone()
+            if approval is None:
+                raise DeploymentError("a valid, unused explicit deployment approval is required")
+            artifact = self.db.execute(
+                "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            if artifact is None or self._digest(Path(artifact["path"])) != artifact["sha256"]:
                 raise DeploymentError("candidate artifact checksum verification failed")
-            current = self.db.execute("SELECT current_version FROM deployments WHERE model_id=?", (model_id,)).fetchone()
+            current = self.db.execute(
+                "SELECT current_version FROM deployments WHERE model_id=?", (model_id,),
+            ).fetchone()
             previous = current["current_version"] if current else None
             if previous == version:
                 raise DeploymentError("candidate is already deployed")
-            self.db.execute("INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?) ON CONFLICT(model_id) DO UPDATE SET current_version=excluded.current_version, rollback_version=excluded.rollback_version", (model_id, version, previous))
-            self.db.execute("INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)", (model_id,"promote",previous,version,approved_by,reason))
+            self.db.execute(
+                "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?) "
+                "ON CONFLICT(model_id) DO UPDATE SET current_version=excluded.current_version,rollback_version=excluded.rollback_version",
+                (model_id, version, previous),
+            )
+            self.db.execute(
+                "UPDATE deployment_approvals SET consumed_at=? WHERE approval_id=?",
+                (__import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(), approval_id),
+            )
+            self.db.execute(
+                "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)",
+                (model_id, "promote", previous, version, approval["approved_by"], approval["reason"]),
+            )
         return {"model_id": model_id, "current_version": version, "rollback_version": previous}
 
     def rollback(self, model_id: str, *, approved_by: str, reason: str = "operator rollback") -> dict[str, str | None]:
