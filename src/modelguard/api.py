@@ -37,6 +37,72 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+class RequestBodyLimitMiddleware:
+    """Bound request buffering for authenticated API endpoints, including chunked bodies."""
+
+    def __init__(self, app, *, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http" or not scope.get("path", "").startswith("/api/v1/"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        declared_length = headers.get(b"content-length")
+        if declared_length is not None:
+            try:
+                length = int(declared_length)
+            except ValueError:
+                response = JSONResponse(
+                    status_code=400, content={"detail": "invalid Content-Length"},
+                )
+                await response(scope, receive, send)
+                return
+            if length < 0:
+                response = JSONResponse(
+                    status_code=400, content={"detail": "invalid Content-Length"},
+                )
+                await response(scope, receive, send)
+                return
+            if length > self.max_bytes:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "request body exceeds configured limit"},
+                )
+                await response(scope, receive, send)
+                return
+
+        messages = []
+        total_bytes = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                messages.append(message)
+                continue
+            total_bytes += len(message.get("body", b""))
+            if total_bytes > self.max_bytes:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "request body exceeds configured limit"},
+                )
+                await response(scope, receive, send)
+                return
+            messages.append(message)
+            if not message.get("more_body", False):
+                break
+
+        async def replay_receive():
+            if messages:
+                return messages.pop(0)
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
 class ModelIn(BaseModel):
     model_id: str = Field(min_length=1, max_length=200)
     display_name: str = Field(min_length=1, max_length=200)
@@ -221,6 +287,7 @@ def create_app(
     retraining_policy_enabled: bool | None = None,
     retraining_min_labeled_samples: int | None = None,
     retraining_cooldown_seconds: int | None = None,
+    max_request_body_bytes: int | None = None,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
@@ -271,6 +338,12 @@ def create_app(
             "MODELGUARD_API_KEY. For isolated tests only, explicitly set "
             "allow_unauthenticated=True."
         )
+    if max_request_body_bytes is None:
+        max_request_body_bytes = int(os.environ.get(
+            "MODELGUARD_MAX_REQUEST_BODY_BYTES", str(1024 * 1024),
+        ))
+    if type(max_request_body_bytes) is not int or max_request_body_bytes < 1024:
+        raise ValueError("max_request_body_bytes must be an integer of at least 1024")
     default_workspace_id = workspace_id
     database = os.environ.get("MODELGUARD_DATABASE", database)
     store = SQLiteEventStore(database)
@@ -298,6 +371,7 @@ def create_app(
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(RequestBodyLimitMiddleware, max_bytes=max_request_body_bytes)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
 
