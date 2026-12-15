@@ -1,6 +1,17 @@
 """Workspace-scoped encrypted webhook outbox and supervised delivery worker."""
 from __future__ import annotations
-import base64, hashlib, hmac, ipaddress, json, os, socket, sqlite3, time, urllib.error, urllib.request, uuid
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import socket
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 try:
