@@ -393,3 +393,19 @@ def test_legacy_label_table_is_migrated_with_nullable_idempotency_key(tmp_path):
         model_id="legacy-model", prediction_id="legacy-prediction",
     )["label"] == 0
     store.close()
+
+
+def test_label_idempotency_key_serializes_concurrent_replays_once():
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = make_store()
+    record(store)
+    arguments = {
+        "model_id": "fraud", "prediction_id": "pred-1", "label": 0,
+        "observed_at": "2026-12-12T10:00:00Z",
+        "source": "ground-truth", "idempotency_key": "concurrent-label-1",
+    }
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: store.attach_label(**arguments), range(24)))
+    assert results.count(True) == 1
+    assert results.count(False) == 23
