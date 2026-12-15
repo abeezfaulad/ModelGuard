@@ -846,6 +846,7 @@ def test_notification_worker_records_receipt_and_terminal_failure(tmp_path, monk
         assert receipt["receipt_id"] == "receipt-42"
         assert receipt["response_status"] == 202
 
+        service.update_destination("ws", "success", False, "warning", 2, 1)
         service.create_destination(
             "ws", "failure", "Failure", "https://hooks.example.com/fail",
             "test-secret-material-that-is-long-enough", True, "warning", 1, 1, "admin",
