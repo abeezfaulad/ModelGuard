@@ -577,3 +577,99 @@ def test_oidc_membership_admin_requires_oidc_configuration(tmp_path):
         headers=headers,
     )
     assert result.status_code == 503
+
+
+
+def test_foreign_workspace_cannot_ingest_label_or_probe_prediction_existence(tmp_path):
+    client = _test_client(tmp_path / "workspace-probe.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    created = client.post(
+        "/api/v1/workspaces",
+        json={"workspace_id": "isolated-team", "name": "Isolated team"},
+        headers=owner,
+    )
+    assert created.status_code == 201
+    isolated = {"Authorization": f"Bearer {created.json()['initial_admin_api_key']}"}
+    _register_model(client, isolated)
+
+    foreign_event = {
+        "event_id": "foreign-event", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "secret-prediction", "occurred_at": "2026-12-14T10:00:00Z",
+        "prediction": 1,
+    }
+    # All foreign-resource operations use the same not-found boundary. The
+    # response must not reveal whether a model or prediction exists elsewhere.
+    assert client.post(
+        "/api/v1/predictions", json=foreign_event, headers=owner,
+    ).status_code == 404
+    assert client.post(
+        "/api/v1/labels",
+        json={
+            "model_id": "fraud", "prediction_id": "secret-prediction",
+            "label": 1, "observed_at": "2026-12-14T11:00:00Z",
+        },
+        headers=owner,
+    ).status_code == 404
+    assert client.get(
+        "/api/v1/models/fraud/predictions/secret-prediction/label",
+        headers=owner,
+    ).status_code == 404
+    assert client.get("/api/v1/models", headers=owner).json()["models"] == []
+
+
+def test_concurrent_duplicate_prediction_posts_are_idempotent(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = _test_client(tmp_path / "concurrent-idempotency.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    event = {
+        "event_id": "one-logical-event", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "one-logical-prediction",
+        "occurred_at": "2026-12-14T10:00:00Z", "prediction": 1,
+        "confidence": 0.91,
+    }
+
+    def submit(_):
+        response = client.post("/api/v1/predictions", json=event, headers=headers)
+        assert response.status_code == 200
+        return response.json()["inserted"]
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        inserted = list(pool.map(submit, range(48)))
+
+    assert inserted.count(True) == 1
+    assert inserted.count(False) == 47
+
+
+def test_concurrent_distinct_prediction_posts_are_all_persisted(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = _test_client(tmp_path / "concurrent-ingestion.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+
+    def submit(index):
+        event = {
+            "event_id": f"parallel-event-{index}", "model_id": "fraud",
+            "model_version": "1", "prediction_id": f"parallel-prediction-{index}",
+            "occurred_at": f"2026-12-14T10:{index // 60:02d}:{index % 60:02d}Z",
+            "prediction": index % 2,
+        }
+        response = client.post("/api/v1/predictions", json=event, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["inserted"] is True
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        list(pool.map(submit, range(60)))
+
+    from modelguard.storage import SQLiteEventStore
+
+    store = SQLiteEventStore(tmp_path / "concurrent-ingestion.db")
+    try:
+        count = store._connection.execute(
+            "SELECT COUNT(*) FROM prediction_events WHERE model_id = 'fraud'"
+        ).fetchone()[0]
+        assert count == 60
+    finally:
+        store.close()
