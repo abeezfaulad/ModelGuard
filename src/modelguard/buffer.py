@@ -143,6 +143,16 @@ class SQLiteTelemetryBuffer:
             self._connection.execute("ALTER TABLE telemetry_outbox ADD COLUMN last_flush_id TEXT")
 
     @staticmethod
+    def serialized_payload_size(payload: dict[str, Any]) -> int:
+        """Return canonical UTF-8 JSON payload size without writing to the outbox."""
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object")
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+        return len(encoded)
+
+    @staticmethod
     def _validate_queue_id(queue_id: str) -> None:
         if (
             not isinstance(queue_id, str)

@@ -280,3 +280,26 @@ def test_outbox_prunes_delivered_history_under_capacity_pressure(tmp_path):
     assert buffer.status()["pending"] == 1
     assert buffer.status()["delivered"] == 0
     buffer.close()
+
+
+
+def test_outbox_serialized_payload_size_matches_stored_byte_count(tmp_path):
+    buffer = SQLiteTelemetryBuffer(tmp_path / "serialized-size.db")
+    payload = {"name": "café", "prediction": 1}
+    expected = len(
+        __import__("json").dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+    )
+    assert buffer.serialized_payload_size(payload) == expected
+    buffer.enqueue(
+        queue_id="prediction:serialized",
+        endpoint="/api/v1/predictions",
+        payload=payload,
+    )
+    row = buffer._connection.execute(
+        "SELECT payload_bytes FROM telemetry_outbox WHERE queue_id=?",
+        ("prediction:serialized",),
+    ).fetchone()
+    assert row["payload_bytes"] == expected
+    buffer.close()
