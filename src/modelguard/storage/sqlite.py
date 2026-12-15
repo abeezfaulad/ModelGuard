@@ -208,6 +208,23 @@ class SQLiteEventStore:
                 ON prediction_events(model_id, occurred_at);
             CREATE INDEX IF NOT EXISTS idx_label_event
                 ON label_revisions(event_id, revision_id);
+            CREATE TABLE IF NOT EXISTS alert_events (
+                alert_id TEXT PRIMARY KEY,
+                investigation_id TEXT NOT NULL UNIQUE REFERENCES investigations(investigation_id),
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                severity TEXT NOT NULL CHECK(severity IN ('warning','degraded')),
+                status TEXT NOT NULL CHECK(status IN ('open','acknowledged')),
+                rationale TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                acknowledged_at TEXT,
+                acknowledged_by TEXT,
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
+            CREATE INDEX IF NOT EXISTS idx_alert_model_status_time
+                ON alert_events(model_id, model_version, status, created_at);
             CREATE TABLE IF NOT EXISTS retention_policies (
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
                 data_class TEXT NOT NULL CHECK(data_class IN ('prediction_events','operational_events')),
@@ -256,6 +273,27 @@ class SQLiteEventStore:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
             )
+
+        # Backfill alert records for pre-existing warning/degraded investigations.
+        with self._lock, self._connection:
+            prior_alerts = self._connection.execute(
+                "SELECT investigation_id, model_id, model_version, created_at, status, "
+                "rationale, evidence_json FROM investigations "
+                "WHERE status IN ('warning', 'degraded')"
+            ).fetchall()
+            for item in prior_alerts:
+                alert_id = "alert-" + hashlib.sha256(
+                    item["investigation_id"].encode("utf-8")
+                ).hexdigest()[:32]
+                self._connection.execute(
+                    "INSERT OR IGNORE INTO alert_events "
+                    "(alert_id, investigation_id, model_id, model_version, created_at, "
+                    "severity, status, rationale, evidence_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+                    (alert_id, item["investigation_id"], item["model_id"],
+                     item["model_version"], item["created_at"], item["status"],
+                     item["rationale"], item["evidence_json"]),
+                )
 
         # Upgrade databases created before the registry existed. Preserve historical
         # events by deriving only the model/version identities already present.
@@ -1135,6 +1173,16 @@ class SQLiteEventStore:
                 (investigation_id, model_id, model_version, created_at,
                  window_start, window_end, status, rationale, payload),
             )
+            if status in {"warning", "degraded"}:
+                alert_id = "alert-" + hashlib.sha256(investigation_id.encode("utf-8")).hexdigest()[:32]
+                self._connection.execute(
+                    "INSERT INTO alert_events "
+                    "(alert_id, investigation_id, model_id, model_version, created_at, "
+                    "severity, status, rationale, evidence_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+                    (alert_id, investigation_id, model_id, model_version, created_at,
+                     status, rationale, payload),
+                )
         return True
 
     def list_investigations(
@@ -1153,6 +1201,80 @@ class SQLiteEventStore:
             "status": row["status"], "rationale": row["rationale"],
             "evidence": json.loads(row["evidence_json"]),
         } for row in rows]
+
+    def list_alerts(
+        self, *, model_id: str, model_version: str, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT alert_id, investigation_id, created_at, severity, status, "
+                "rationale, evidence_json, acknowledged_at, acknowledged_by "
+                "FROM alert_events WHERE model_id = ? AND model_version = ? "
+                "ORDER BY created_at DESC, alert_id DESC LIMIT ?",
+                (model_id, model_version, limit),
+            ).fetchall()
+        return [{
+            "alert_id": row["alert_id"],
+            "investigation_id": row["investigation_id"],
+            "created_at": row["created_at"],
+            "severity": row["severity"],
+            "status": row["status"],
+            "rationale": row["rationale"],
+            "evidence": json.loads(row["evidence_json"]),
+            "acknowledged_at": row["acknowledged_at"],
+            "acknowledged_by": row["acknowledged_by"],
+        } for row in rows]
+
+    def acknowledge_alert(
+        self, *, alert_id: str, model_id: str, model_version: str,
+        acknowledged_at: str, acknowledged_by: str,
+    ) -> bool:
+        if any(not isinstance(value, str) or not value.strip()
+               for value in (alert_id, model_id, model_version, acknowledged_at, acknowledged_by)):
+            raise ValueError("alert acknowledgement fields must be non-empty strings")
+        self._parse_timestamp(acknowledged_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT status, acknowledged_by FROM alert_events "
+                "WHERE alert_id = ? AND model_id = ? AND model_version = ?",
+                (alert_id, model_id, model_version),
+            ).fetchone()
+            if row is None:
+                raise LookupError("alert not found")
+            if row["status"] == "acknowledged":
+                if row["acknowledged_by"] == acknowledged_by:
+                    return False
+                raise EventConflictError("alert was already acknowledged by another actor")
+            self._connection.execute(
+                "UPDATE alert_events SET status = 'acknowledged', acknowledged_at = ?, "
+                "acknowledged_by = ? WHERE alert_id = ? AND status = 'open'",
+                (acknowledged_at, acknowledged_by, alert_id),
+            )
+            # Commit the state transition and its audit evidence atomically.
+            details_json = self._json({"acknowledgement": "human_operator"})
+            previous = self._connection.execute(
+                "SELECT entry_hash FROM audit_events ORDER BY audit_id DESC LIMIT 1"
+            ).fetchone()
+            previous_hash = previous["entry_hash"] if previous else "0" * 64
+            canonical = self._json({
+                "occurred_at": acknowledged_at, "actor": acknowledged_by,
+                "action": "alert.acknowledged", "model_id": model_id,
+                "model_version": model_version, "entity_type": "alert",
+                "entity_id": alert_id, "details": json.loads(details_json),
+                "previous_hash": previous_hash,
+            })
+            entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            self._connection.execute(
+                "INSERT INTO audit_events "
+                "(occurred_at, actor, action, model_id, model_version, entity_type, entity_id, "
+                "details_json, previous_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (acknowledged_at, acknowledged_by, "alert.acknowledged", model_id,
+                 model_version, "alert", alert_id, details_json, previous_hash, entry_hash),
+            )
+        return True
 
     def save_investigation_policy(
         self, *, model_id: str, model_version: str, policy_id: str,
