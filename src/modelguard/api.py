@@ -314,9 +314,9 @@ def create_app(
         raise ValueError("retraining_policy_enabled must be a boolean")
     if type(retraining_min_labeled_samples) is not int or type(retraining_cooldown_seconds) is not int:
         raise ValueError("retraining policy thresholds must be integers")
-    oidc_issuer = oidc_issuer or os.environ.get("MODELGUARD_OIDC_ISSUER")
-    oidc_audience = oidc_audience or os.environ.get("MODELGUARD_OIDC_AUDIENCE")
-    oidc_jwks_url = oidc_jwks_url or os.environ.get("MODELGUARD_OIDC_JWKS_URL")
+    oidc_issuer = oidc_issuer or os.environ.get("MODELGUARD_OIDC_ISSUER") or None
+    oidc_audience = oidc_audience or os.environ.get("MODELGUARD_OIDC_AUDIENCE") or None
+    oidc_jwks_url = oidc_jwks_url or os.environ.get("MODELGUARD_OIDC_JWKS_URL") or None
     oidc_values = (oidc_issuer, oidc_audience, oidc_jwks_url)
     if any(value is not None for value in oidc_values) and not all(oidc_values):
         raise ValueError("OIDC issuer, audience and JWKS URL must be configured together")
