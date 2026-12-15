@@ -2,17 +2,25 @@
 
 ## Retraining authorization
 
-`POST /api/v1/lifecycle/retraining/authorize` accepts a request ID, model/version,
-persisted investigation ID, versioned policy identity, enabled flag, minimum labeled
-sample threshold and cooldown.
+`POST /api/v1/lifecycle/retraining/authorize` accepts only a request ID,
+model/version and persisted investigation ID. The active retraining policy is
+deployment-owned and frozen when the API process starts; callers cannot supply or
+override its identity, enabled state, sample threshold or cooldown.
 
-The server resolves the investigation from its own SQLite event store. It rejects
-caller-supplied investigation snapshots and requires the stored evidence provenance
+Configure the policy before startup with:
+- `MODELGUARD_RETRAINING_POLICY_ID` (default: `deployment-managed`)
+- `MODELGUARD_RETRAINING_POLICY_VERSION` (default: `1`)
+- `MODELGUARD_RETRAINING_ENABLED` (default: `false`; must be `true` or `false`)
+- `MODELGUARD_RETRAINING_MIN_LABELED_SAMPLES` (default: `30`)
+- `MODELGUARD_RETRAINING_COOLDOWN_SECONDS` (default: `86400`)
+
+Change the policy version whenever any policy value changes. Retraining is disabled
+unless the deployment explicitly enables it. The server resolves the investigation from
+its own SQLite event store and requires the stored evidence provenance
 `server_recomputed_from_persisted_event_store_snapshot`. The measured performance
-decision state and labeled sample count are taken from that persisted evidence; clients
-cannot override them in the authorization request. Drift-only or unknown performance
-evidence is not sufficient. The cooldown is derived from the lifecycle ledger's previous
-approved request, not from a caller-supplied timestamp.
+decision state and labeled sample count come from that persisted evidence; clients
+cannot override them. Drift-only or unknown performance evidence is not sufficient.
+The cooldown is derived from the lifecycle ledger's previous approved request.
 
 A successful result is `eligible_for_approval`, not an executed training job.
 `POST /api/v1/lifecycle/retraining/{request_id}/approve` records a separate explicit
