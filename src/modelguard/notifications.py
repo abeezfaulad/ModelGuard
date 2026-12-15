@@ -180,7 +180,13 @@ class NotificationService:
         with self.db:
             cur=self.db.execute("""UPDATE notification_outbox SET status='pending',attempt_count=0,
                 available_at=?,lease_until=NULL,last_error=NULL,updated_at=?
-                WHERE workspace_id=? AND delivery_id=? AND status='failed'""",
+                WHERE workspace_id=? AND delivery_id=? AND status='failed'
+                AND EXISTS (
+                    SELECT 1 FROM notification_destinations AS destination
+                    WHERE destination.workspace_id=notification_outbox.workspace_id
+                      AND destination.destination_id=notification_outbox.destination_id
+                      AND destination.enabled=1 AND destination.secret_ciphertext<>''
+                )""",
                 (time.time(),now(),workspace_id,delivery_id))
         return cur.rowcount==1
 
