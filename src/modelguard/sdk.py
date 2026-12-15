@@ -11,37 +11,74 @@ from typing import Any
 
 
 class ModelGuardClient:
-    """Synchronous SDK. Network failures raise; inference is never intercepted."""
+    """Synchronous SDK with opt-in bounded retries; inference is never intercepted."""
 
-    def __init__(self, api_url: str, model_name: str, model_version: str,
-                 *, api_key: str | None = None, timeout: float = 3.0) -> None:
+    def __init__(
+        self,
+        api_url: str,
+        model_name: str,
+        model_version: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 3.0,
+        retry_attempts: int = 0,
+        retry_backoff: float = 0.25,
+        max_retry_backoff: float = 2.0,
+    ) -> None:
         if not api_url.startswith(("http://", "https://")):
             raise ValueError("api_url must be an HTTP(S) URL")
         if not model_name.strip() or not model_version.strip():
             raise ValueError("model_name and model_version are required")
         if timeout <= 0:
             raise ValueError("timeout must be positive")
+        if not isinstance(retry_attempts, int) or isinstance(retry_attempts, bool) or not 0 <= retry_attempts <= 5:
+            raise ValueError("retry_attempts must be an integer between 0 and 5")
+        if retry_backoff < 0 or max_retry_backoff < 0:
+            raise ValueError("retry backoff values must be non-negative")
         self.api_url = api_url.rstrip("/")
         self.model_name = model_name
         self.model_version = model_version
         self.api_key = api_key
         self.timeout = timeout
+        self.retry_attempts = retry_attempts
+        self.retry_backoff = retry_backoff
+        self.max_retry_backoff = max_retry_backoff
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        request = urllib.request.Request(
-            self.api_url + path,
-            data=json.dumps(payload, allow_nan=False).encode("utf-8"),
-            headers=headers, method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read(2048).decode("utf-8", errors="replace")
-            raise RuntimeError(f"ModelGuard API returned HTTP {exc.code}: {detail}") from exc
+        # Serialize once so every retry sends byte-for-byte identical event data.
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
+        url = self.api_url + path
+
+        for attempt in range(self.retry_attempts + 1):
+            request = urllib.request.Request(
+                url, data=body, headers=headers, method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                retryable = exc.code == 429 or 500 <= exc.code <= 599
+                if not retryable or attempt >= self.retry_attempts:
+                    detail = exc.read(2048).decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"ModelGuard API returned HTTP {exc.code}: {detail}"
+                    ) from exc
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    delay = float(retry_after) if retry_after is not None else self.retry_backoff * (2 ** attempt)
+                except (TypeError, ValueError):
+                    delay = self.retry_backoff * (2 ** attempt)
+                time.sleep(min(max(delay, 0.0), self.max_retry_backoff))
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if attempt >= self.retry_attempts:
+                    raise
+                delay = min(self.retry_backoff * (2 ** attempt), self.max_retry_backoff)
+                time.sleep(delay)
+
+        raise RuntimeError("ModelGuard request exhausted its retry budget")
 
     def register_model(self, *, display_name: str | None = None,
                        metadata: dict[str, Any] | None = None) -> None:
