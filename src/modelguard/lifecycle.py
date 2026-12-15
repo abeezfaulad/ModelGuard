@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from math import isfinite
 import json
 import os
 import sqlite3
@@ -41,10 +42,24 @@ class RetrainingPolicy:
     cooldown_seconds: int = 86400
 
     def __post_init__(self) -> None:
-        if not self.policy_id.strip() or not self.version.strip():
+        if (
+            not isinstance(self.policy_id, str) or not self.policy_id.strip()
+            or not isinstance(self.version, str) or not self.version.strip()
+        ):
             raise LifecyclePolicyError("policy identity is required")
-        if self.min_labeled_samples < 1 or self.cooldown_seconds < 0:
+        if type(self.enabled) is not bool:
+            raise LifecyclePolicyError("policy enabled must be a boolean")
+        if (
+            not isinstance(self.min_labeled_samples, int)
+            or isinstance(self.min_labeled_samples, bool)
+            or self.min_labeled_samples < 1
+            or not isinstance(self.cooldown_seconds, int)
+            or isinstance(self.cooldown_seconds, bool)
+            or self.cooldown_seconds < 0
+        ):
             raise LifecyclePolicyError("invalid policy thresholds")
+        if type(self.require_performance_degradation) is not bool or type(self.allow_drift_only) is not bool:
+            raise LifecyclePolicyError("policy flags must be booleans")
         if self.allow_drift_only:
             raise LifecyclePolicyError("drift-only retraining is prohibited")
 
@@ -334,8 +349,18 @@ class LifecycleLedger:
                       model_id: str, checked_by: str, policy: CanaryPolicy,
                       requests: int, errors: int, p95_latency_ms: float,
                       regression: float) -> CanaryResult:
-        if requests < 0 or errors < 0 or errors > requests:
+        if (
+            not isinstance(requests, int) or isinstance(requests, bool)
+            or not isinstance(errors, int) or isinstance(errors, bool)
+            or requests < 0 or errors < 0 or errors > requests
+        ):
             raise LifecyclePolicyError("invalid canary request/error counts")
+        for name, value in (
+            ("p95_latency_ms", p95_latency_ms),
+            ("regression", regression),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+                raise LifecyclePolicyError(f"{name} must be a finite number")
         if p95_latency_ms < 0 or not 0 <= regression <= 1:
             raise LifecyclePolicyError("invalid canary metrics")
         if requests < policy.minimum_requests:
