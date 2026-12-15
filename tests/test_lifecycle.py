@@ -169,3 +169,20 @@ def test_retraining_approval_rejects_stale_or_disabled_policy(tmp_path):
             reason="policy disabled", policy=disabled,
         )
     ledger.close()
+
+def test_lifecycle_policies_reject_non_finite_and_non_integer_thresholds(tmp_path):
+    with pytest.raises(LifecyclePolicyError, match="minimum_requests"):
+        CanaryPolicy(1.5, 0.1, 100)
+    with pytest.raises(LifecyclePolicyError, match="finite"):
+        CanaryPolicy(100, 0.1, float("inf"))
+    with pytest.raises(LifecyclePolicyError, match="invalid policy thresholds"):
+        RetrainingPolicy("prod", "1", True, True)
+
+    ledger = LifecycleLedger(tmp_path / "invalid-canary.db")
+    with pytest.raises(LifecyclePolicyError, match="finite"):
+        ledger.record_canary(
+            deployment_id="invalid", workspace_id="w1", model_id="m1",
+            checked_by="operator", policy=CanaryPolicy(1, 0.1, 100),
+            requests=10, errors=0, p95_latency_ms=float("inf"), regression=0,
+        )
+    ledger.close()
