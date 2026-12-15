@@ -237,3 +237,12 @@ remain accepted for backward compatibility and are not implicitly schema-validat
 The supported schema format is intentionally a documented subset, not a claim of full
 JSON Schema compatibility. Feature values should be minimized and must not include
 secrets or raw sensitive data unless the deployment's data policy explicitly permits it.
+
+
+### Python SDK feature-schema integration
+
+The Python SDK exposes `register_feature_schema(schema_version=..., schema=...)`
+and accepts `features` plus `schema_version` in `log_prediction`. Both values
+must be supplied together. Synchronous and buffered asynchronous ingestion preserve
+the same schema metadata in the queued event. Existing calls that omit both remain
+backward compatible and do not claim schema validation.
