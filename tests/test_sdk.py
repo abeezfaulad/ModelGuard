@@ -135,3 +135,264 @@ def test_sdk_retries_rate_limit_and_honors_bounded_retry_after(monkeypatch):
 def test_sdk_rejects_invalid_retry_configuration(kwargs):
     with pytest.raises(ValueError):
         ModelGuardClient("https://example.test", "fraud", "v1", **kwargs)
+
+
+
+def test_sdk_accepts_workspace_and_sends_workspace_header(monkeypatch):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        api_key="token", workspace_id="risk-team",
+    )
+    captured = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_open(request, timeout):
+        captured.append(request)
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    client._post("/events", {"event_id": "stable"})
+    assert captured[0].get_header("X-modelguard-workspace") == "risk-team"
+    assert captured[0].get_header("Authorization") == "Bearer token"
+
+
+@pytest.mark.parametrize("url", [
+    "https:///missing-host",
+    "https://user:password@example.test",
+    "https://example.test:99999",
+    "https://example.test/path?token=secret",
+    "https://example.test/path#fragment",
+    "http://example.test",
+])
+def test_sdk_rejects_unsafe_or_malformed_urls(url):
+    with pytest.raises(ValueError):
+        ModelGuardClient(url, "fraud", "v1")
+
+
+@pytest.mark.parametrize("url", [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://[::1]:8000",
+    "https://example.test",
+])
+def test_sdk_accepts_https_and_loopback_urls(url):
+    assert ModelGuardClient(url, "fraud", "v1")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"timeout": float("nan")},
+    {"timeout": float("inf")},
+    {"timeout": float("-inf")},
+    {"timeout": True},
+    {"timeout": "3"},
+    {"retry_backoff": float("nan")},
+    {"retry_backoff": float("inf")},
+    {"retry_backoff": float("-inf")},
+    {"retry_backoff": True},
+    {"retry_backoff": "0.1"},
+    {"max_retry_backoff": float("nan")},
+    {"max_retry_backoff": float("inf")},
+    {"max_retry_backoff": float("-inf")},
+])
+def test_sdk_rejects_non_finite_or_non_numeric_timing_configuration(kwargs):
+    with pytest.raises(ValueError):
+        ModelGuardClient("https://example.test", "fraud", "v1", **kwargs)
+
+
+def test_sdk_accepts_zero_backoff_and_maximum_retry_count():
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=5, retry_backoff=0, max_retry_backoff=0,
+    )
+    assert client.retry_attempts == 5
+    assert client.retry_backoff == 0
+
+
+def test_sdk_parses_http_date_retry_after_and_caps_delay(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=1, retry_backoff=0.1, max_retry_backoff=0.5,
+    )
+    retry_at = datetime.now(timezone.utc) + timedelta(seconds=30)
+    delay_header = format_datetime(retry_at, usegmt=True)
+    delays = []
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b'{}'
+
+    def fake_open(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise _http_error(429, {"Retry-After": delay_header})
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    monkeypatch.setattr("time.sleep", delays.append)
+    client._post("/events", {"event_id": "stable"})
+    assert len(calls) == 2
+    assert delays == [0.5]
+
+
+def test_sdk_treats_past_retry_after_date_as_zero(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=1, retry_backoff=0.25, max_retry_backoff=1,
+    )
+    past = format_datetime(datetime.now(timezone.utc) - timedelta(seconds=60), usegmt=True)
+    delays = []
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b'{}'
+
+    def fake_open(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise _http_error(429, {"Retry-After": past})
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    monkeypatch.setattr("time.sleep", delays.append)
+    client._post("/events", {"event_id": "stable"})
+    assert delays == [0.0]
+
+
+def test_sdk_uses_fallback_for_malformed_retry_after(monkeypatch):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=1, retry_backoff=0.2, max_retry_backoff=1,
+    )
+    delays = []
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b'{}'
+
+    def fake_open(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise _http_error(429, {"Retry-After": "not-a-date"})
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    monkeypatch.setattr("time.sleep", delays.append)
+    client._post("/events", {"event_id": "stable"})
+    assert delays == [0.2]
+
+
+@pytest.mark.parametrize("error", [
+    urllib.error.URLError("temporary"),
+    TimeoutError("temporary timeout"),
+    ConnectionResetError("connection reset"),
+])
+def test_sdk_retries_transient_network_errors(monkeypatch, error):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=1, retry_backoff=0, max_retry_backoff=0,
+    )
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_open(request, timeout):
+        calls.append(request.data)
+        if len(calls) == 1:
+            raise error
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    assert client._post("/events", {"event_id": "stable"}) == {"ok": True}
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+
+
+def test_sdk_sanitizes_http_error_body(monkeypatch):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=0,
+    )
+    sensitive = "internal-db-path=/var/lib/private; token=secret"
+    error = urllib.error.HTTPError(
+        "https://example.test", 400, "bad request", Message(), None,
+    )
+    error.fp = type("Body", (), {
+        "read": lambda self, size=-1: sensitive.encode("utf-8"),
+    })()
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(error),
+    )
+    with pytest.raises(RuntimeError) as raised:
+        client._post("/events", {"event_id": "stable"})
+    assert "HTTP 400" in str(raised.value)
+    assert "private" not in str(raised.value)
+    assert "secret" not in str(raised.value)
+
+
+def test_sdk_prediction_id_replay_uses_stable_event_identity(monkeypatch):
+    client = ModelGuardClient("https://example.test", "fraud", "v1")
+    payloads = []
+    client._post = lambda path, payload: payloads.append(payload) or {"inserted": False}
+    client.log_prediction(1, prediction_id="pred-stable", occurred_at="2026-12-15T00:00:00Z")
+    client.log_prediction(1, prediction_id="pred-stable", occurred_at="2026-12-15T00:00:00Z")
+    assert payloads[0]["event_id"] == "pred-stable"
+    assert payloads[0] == payloads[1]
+
+
+def test_sdk_label_returns_and_reuses_idempotency_key(monkeypatch):
+    client = ModelGuardClient("https://example.test", "fraud", "v1")
+    payloads = []
+    client._post = lambda path, payload: payloads.append(payload) or {"inserted": False}
+    key = client.log_label(
+        "pred-1", 0, observed_at="2026-12-15T00:00:00Z", idempotency_key="label-evt-1",
+    )
+    replay_key = client.log_label(
+        "pred-1", 0, observed_at="2026-12-15T00:00:00Z", idempotency_key=key,
+    )
+    assert key == replay_key == "label-evt-1"
+    assert payloads[0] == payloads[1]
