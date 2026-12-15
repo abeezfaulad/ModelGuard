@@ -9,10 +9,22 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from pathlib import Path
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlsplit
 from typing import Any
+
+from modelguard.buffer import BufferFullError, SQLiteTelemetryBuffer
+
+
+class ModelGuardAPIError(RuntimeError):
+    """Sanitized HTTP failure; exposes status classification without response content."""
+
+    def __init__(self, status_code: int, *, retryable: bool) -> None:
+        self.status_code = status_code
+        self.retryable = retryable
+        super().__init__(f"ModelGuard API returned HTTP {status_code}")
 
 
 def _is_loopback_host(hostname: str) -> bool:
@@ -108,6 +120,9 @@ class ModelGuardClient:
         retry_attempts: int = 0,
         retry_backoff: float = 0.25,
         max_retry_backoff: float = 2.0,
+        buffer_path: str | Path | None = None,
+        max_buffer_events: int = 10_000,
+        max_buffer_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self.api_url = _validated_base_url(api_url)
         if not isinstance(model_name, str) or not model_name.strip():
@@ -145,6 +160,19 @@ class ModelGuardClient:
         self.retry_attempts = retry_attempts
         self.retry_backoff = retry_backoff_value
         self.max_retry_backoff = max_retry_backoff_value
+        self._buffer = (
+            SQLiteTelemetryBuffer(
+                buffer_path,
+                max_events=max_buffer_events,
+                max_bytes=max_buffer_bytes,
+            )
+            if buffer_path is not None else None
+        )
+
+    def _require_buffer(self) -> SQLiteTelemetryBuffer:
+        if self._buffer is None:
+            raise RuntimeError("configure buffer_path to use durable telemetry buffering")
+        return self._buffer
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -165,7 +193,7 @@ class ModelGuardClient:
                 retryable = exc.code == 429 or 500 <= exc.code <= 599
                 if not retryable or attempt >= self.retry_attempts:
                     # Do not copy server-controlled bodies into ordinary application errors.
-                    raise RuntimeError(f"ModelGuard API returned HTTP {exc.code}") from None
+                    raise ModelGuardAPIError(exc.code, retryable=retryable) from None
                 fallback = self.retry_backoff * (2 ** attempt)
                 delay = _retry_after_seconds(
                     exc.headers.get("Retry-After") if exc.headers else None,
@@ -217,7 +245,7 @@ class ModelGuardClient:
             raise ValueError("prediction_id must be a non-empty string")
         if not isinstance(event_id, str) or not event_id.strip():
             raise ValueError("event_id must be a non-empty string")
-        self._post("/api/v1/predictions", {
+        payload = {
             "event_id": event_id,
             "model_id": self.model_name,
             "model_version": self.model_version,
@@ -225,7 +253,15 @@ class ModelGuardClient:
             "occurred_at": occurred_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "prediction": prediction,
             "confidence": confidence,
-        })
+        }
+        if self._buffer is not None:
+            self._buffer.enqueue(
+                queue_id=f"prediction:{event_id}",
+                endpoint="/api/v1/predictions",
+                payload=payload,
+            )
+        else:
+            self._post("/api/v1/predictions", payload)
         return prediction_id
 
     def log_label(
@@ -242,12 +278,90 @@ class ModelGuardClient:
             idempotency_key = str(uuid.uuid4())
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be a non-empty string")
-        self._post("/api/v1/labels", {
+        payload = {
             "model_id": self.model_name,
             "prediction_id": prediction_id,
             "label": label,
             "observed_at": observed_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "source": source,
             "idempotency_key": idempotency_key,
-        })
+        }
+        if self._buffer is not None:
+            self._buffer.enqueue(
+                queue_id=f"label:{idempotency_key}",
+                endpoint="/api/v1/labels",
+                payload=payload,
+            )
+        else:
+            self._post("/api/v1/labels", payload)
         return idempotency_key
+
+    def flush(self, *, limit: int | None = None) -> dict[str, int]:
+        """Deliver due buffered events; server success is required to mark an item delivered."""
+        buffer = self._require_buffer()
+        if limit is not None and (
+            not isinstance(limit, int) or isinstance(limit, bool) or limit < 0
+        ):
+            raise ValueError("limit must be a non-negative integer or None")
+        sent = retried = dead_lettered = 0
+        processed = 0
+        while limit is None or processed < limit:
+            item = buffer.claim_due()
+            if item is None:
+                break
+            processed += 1
+            queue_id = item["queue_id"]
+            try:
+                self._post(item["endpoint"], item["payload"])
+            except ModelGuardAPIError as exc:
+                if exc.retryable:
+                    delay = min(
+                        self.retry_backoff * (2 ** max(item["attempts"] - 1, 0)),
+                        self.max_retry_backoff,
+                    )
+                    buffer.schedule_retry(
+                        queue_id, reason_code=f"http_{exc.status_code}", delay_seconds=delay,
+                    )
+                    retried += 1
+                else:
+                    buffer.mark_dead_letter(queue_id, reason_code=f"http_{exc.status_code}")
+                    dead_lettered += 1
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+                delay = min(
+                    self.retry_backoff * (2 ** max(item["attempts"] - 1, 0)),
+                    self.max_retry_backoff,
+                )
+                buffer.schedule_retry(queue_id, reason_code="delivery_uncertain", delay_seconds=delay)
+                retried += 1
+            else:
+                buffer.mark_delivered(queue_id)
+                sent += 1
+        status = buffer.status()
+        return {
+            "sent": sent,
+            "retried": retried,
+            "dead_lettered": dead_lettered,
+            "pending": status["pending"],
+            "in_flight": status["in_flight"],
+            "delivered": status["delivered"],
+            "dead_letter": status["dead_letter"],
+            "records": status["records"],
+            "payload_bytes": status["payload_bytes"],
+        }
+
+    def buffer_status(self) -> dict[str, int]:
+        return self._require_buffer().status()
+
+    def dead_letters(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        return self._require_buffer().list_dead_letters(limit=limit)
+
+    def requeue_dead_letter(self, queue_id: str) -> None:
+        self._require_buffer().requeue_dead_letter(queue_id)
+
+    def purge_delivered(self) -> int:
+        return self._require_buffer().purge_delivered()
+
+    def close(self) -> None:
+        """Close the local outbox; pending and in-flight records remain durable."""
+        if self._buffer is not None:
+            self._buffer.close()

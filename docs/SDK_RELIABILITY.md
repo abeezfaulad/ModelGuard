@@ -52,3 +52,39 @@ The idempotency key is not a delivery receipt. A caller may consider telemetry d
 
 
 For a replay after an ambiguous network failure, generate and persist the event identifier/idempotency key **before** the first send, then pass the same identifier and exactly the same payload (including timestamps and source) on every later attempt. An automatically generated key is returned only after a successful API response, so it cannot be recovered from a call that ends in a transport exception.
+
+
+## Optional durable local outbox
+
+For applications that want telemetry delivery decoupled from the inference call, configure a persistent SQLite outbox:
+
+```python
+client = ModelGuardClient(
+    "https://modelguard.example",
+    "fraud-detector",
+    "v1",
+    api_key="...",
+    buffer_path="./modelguard-outbox.db",
+    max_buffer_events=10_000,
+    max_buffer_bytes=64 * 1024 * 1024,
+)
+
+# These calls commit metadata to the local outbox; they do not contact the API.
+client.log_prediction(
+    1,
+    prediction_id="prediction-123",
+    occurred_at="2026-12-15T10:00:00Z",
+)
+
+# An application-owned worker or scheduled task drives delivery explicitly.
+result = client.flush(limit=100)
+print(result)
+```
+
+Buffering is opt-in. Without `buffer_path`, the SDK remains synchronous and sends immediately. With a buffer configured, `log_prediction` and `log_label` return after the local SQLite transaction commits; this means **durably queued locally**, not accepted by the ModelGuard server. Only a successful API response moves an item to delivered. A lost response can cause a replay, so stable prediction event IDs and label idempotency keys are preserved across queue restarts.
+
+The outbox uses SQLite WAL mode and `synchronous=FULL`, persists delivery state, leases in-flight items so an interrupted worker can be recovered, retries transient HTTP/network/ambiguous-response failures, and moves permanent HTTP 4xx failures to a dead-letter state. Dead letters can be inspected and explicitly requeued. `flush` is synchronous; this increment does not start background threads or make ingestion asynchronous.
+
+The queue is bounded by both record count and serialized payload bytes. Capacity includes pending, in-flight, delivered-history and dead-letter records. Only confirmed-delivered history is automatically trimmed to the configured bounded tail; dead letters are retained and can therefore consume capacity until operators explicitly requeue or remove them. A full queue raises `BufferFullError`; no event is silently dropped. The SQLite database contains prediction/label metadata, so place it on a trusted local filesystem with appropriate access controls and backup policy. Filesystem/disk failure can still prevent local persistence; a failed enqueue raises rather than claiming acceptance.
+
+Useful operations are `client.flush(limit=...)`, `client.buffer_status()`, `client.dead_letters()`, `client.requeue_dead_letter(queue_id)`, `client.purge_delivered()` and `client.close()`. `close()` does not discard pending records. Callers should persist caller-supplied prediction IDs and label idempotency keys before attempting delivery when they need to recover from an ambiguous process/network failure.
