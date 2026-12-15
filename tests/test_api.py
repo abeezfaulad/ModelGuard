@@ -702,7 +702,7 @@ def test_label_idempotency_key_deduplicates_late_replay_and_conflicts(tmp_path):
     assert replay.status_code == 200
     assert replay.json()["inserted"] is False
     conflict = client.post("/api/v1/labels", json={**first, "label": 1}, headers=headers)
-    assert conflict.status_code == 409
+    assert conflict.status_code == 409, conflict.text
     latest = client.get(
         "/api/v1/models/fraud/predictions/pred-label-idempotency/label",
         headers=headers,
