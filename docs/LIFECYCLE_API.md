@@ -20,7 +20,7 @@ its own SQLite event store and requires the stored evidence provenance
 `server_recomputed_from_persisted_event_store_snapshot`. The measured performance
 decision state and labeled sample count come from that persisted evidence; clients
 cannot override them. Drift-only or unknown performance evidence is not sufficient.
-The complete policy snapshot is persisted with each request. Approval checks both the policy ID/version and every policy value, so changing configuration without bumping the version also invalidates previously eligible requests. The cooldown is derived from the lifecycle ledger's previous approved request.
+The complete policy snapshot is persisted with each request. Approval checks both the policy ID/version and every policy value, so changing configuration without bumping the version also invalidates previously eligible requests. The cooldown is derived from the lifecycle ledger's previous approved request. After upgrading from a version that did not persist complete policy snapshots, any previously eligible but unapproved request must be re-authorized; the server fails closed rather than approving a legacy request with unknown policy values.
 
 A successful result is `eligible_for_approval`, not an executed training job.
 `POST /api/v1/lifecycle/retraining/{request_id}/approve` requires a distinct principal
