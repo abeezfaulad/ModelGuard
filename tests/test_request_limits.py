@@ -1,0 +1,37 @@
+from fastapi.testclient import TestClient
+import pytest
+
+from modelguard.api import create_app
+
+
+API_KEY = "request-limit-test-modelguard-key-32-bytes"
+
+
+def test_api_rejects_oversized_json_before_model_validation(tmp_path):
+    app = create_app(
+        str(tmp_path / "request-limit.db"),
+        api_key=API_KEY,
+        max_request_body_bytes=1024,
+    )
+    client = TestClient(app)
+    response = client.post(
+        "/api/v1/models",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        json={
+            "model_id": "large-model",
+            "display_name": "Large model",
+            "metadata": {"payload": "x" * 2048},
+        },
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"] == "request body exceeds configured limit"
+    assert client.get("/health").status_code == 200
+
+
+def test_request_body_limit_configuration_fails_closed(tmp_path):
+    with pytest.raises(ValueError, match="at least 1024"):
+        create_app(
+            str(tmp_path / "invalid-limit.db"),
+            api_key=API_KEY,
+            max_request_body_bytes=0,
+        )
