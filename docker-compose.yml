@@ -6,12 +6,21 @@ services:
     environment:
       MODELGUARD_API_KEY: ${MODELGUARD_API_KEY:?Set a random API key of at least 32 characters in .env}
       MODELGUARD_DATABASE: /data/modelguard.db
+      MODELGUARD_MAX_REQUEST_BODY_BYTES: ${MODELGUARD_MAX_REQUEST_BODY_BYTES:-1048576}
+      MODELGUARD_RETRAINING_POLICY_ID: ${MODELGUARD_RETRAINING_POLICY_ID:-deployment-managed}
+      MODELGUARD_RETRAINING_POLICY_VERSION: ${MODELGUARD_RETRAINING_POLICY_VERSION:-1}
+      MODELGUARD_RETRAINING_ENABLED: ${MODELGUARD_RETRAINING_ENABLED:-false}
+      MODELGUARD_RETRAINING_MIN_LABELED_SAMPLES: ${MODELGUARD_RETRAINING_MIN_LABELED_SAMPLES:-30}
+      MODELGUARD_RETRAINING_COOLDOWN_SECONDS: ${MODELGUARD_RETRAINING_COOLDOWN_SECONDS:-86400}
+      MODELGUARD_OIDC_ISSUER: ${MODELGUARD_OIDC_ISSUER:-}
+      MODELGUARD_OIDC_AUDIENCE: ${MODELGUARD_OIDC_AUDIENCE:-}
+      MODELGUARD_OIDC_JWKS_URL: ${MODELGUARD_OIDC_JWKS_URL:-}
     volumes:
       - modelguard-data:/data
     expose:
       - "8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 10

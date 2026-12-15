@@ -23,3 +23,27 @@ def test_non_finite_or_contradictory_policy_is_rejected():
         validate_candidate({"f1": 0.9}, {"f1": 0.95},
                            {"f1": MetricConstraint(max_regression=float("nan"))},
                            candidate_sample_size=100, minimum_sample_size=10)
+
+def test_metric_constraints_reject_non_boolean_direction_and_boolean_limits():
+    import pytest
+
+    with pytest.raises(ValueError, match="higher_is_better"):
+        MetricConstraint(higher_is_better="false")
+    with pytest.raises(ValueError, match="minimum"):
+        MetricConstraint(minimum=True)
+
+
+def test_candidate_validation_rejects_boolean_sample_sizes_and_metrics():
+    import pytest
+
+    with pytest.raises(ValueError, match="sample sizes"):
+        validate_candidate(
+            {"f1": 0.9}, {"f1": 0.95}, {"f1": MetricConstraint()},
+            candidate_sample_size=True, minimum_sample_size=10,
+        )
+    result = validate_candidate(
+        {"f1": True}, {"f1": 0.95}, {"f1": MetricConstraint()},
+        candidate_sample_size=100, minimum_sample_size=10,
+    )
+    assert result.status == "inconclusive"
+    assert "invalid_metric:f1" in result.reasons

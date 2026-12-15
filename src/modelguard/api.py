@@ -5,6 +5,7 @@ import os
 import re
 import hashlib
 import time
+import sqlite3
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from typing import Any
 try:
     from fastapi import FastAPI, Header, HTTPException, Request
     from fastapi.responses import JSONResponse
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, Field, StrictFloat, StrictInt
 except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
@@ -23,6 +24,7 @@ from modelguard.lifecycle import (
     CanaryPolicy, LifecycleLedger, LifecyclePolicyError, RetrainingPolicy,
 )
 from modelguard.validation import MetricConstraint, validate_candidate
+from modelguard.schemas import FeatureSchemaValidationError, validate_feature_schema, validate_features
 from modelguard.security import (
     Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
 )
@@ -36,6 +38,72 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+class RequestBodyLimitMiddleware:
+    """Bound request buffering for authenticated API endpoints, including chunked bodies."""
+
+    def __init__(self, app, *, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http" or not scope.get("path", "").startswith("/api/v1/"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        declared_length = headers.get(b"content-length")
+        if declared_length is not None:
+            try:
+                length = int(declared_length)
+            except ValueError:
+                response = JSONResponse(
+                    status_code=400, content={"detail": "invalid Content-Length"},
+                )
+                await response(scope, receive, send)
+                return
+            if length < 0:
+                response = JSONResponse(
+                    status_code=400, content={"detail": "invalid Content-Length"},
+                )
+                await response(scope, receive, send)
+                return
+            if length > self.max_bytes:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "request body exceeds configured limit"},
+                )
+                await response(scope, receive, send)
+                return
+
+        messages = []
+        total_bytes = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                messages.append(message)
+                continue
+            total_bytes += len(message.get("body", b""))
+            if total_bytes > self.max_bytes:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "request body exceeds configured limit"},
+                )
+                await response(scope, receive, send)
+                return
+            messages.append(message)
+            if not message.get("more_body", False):
+                break
+
+        async def replay_receive():
+            if messages:
+                return messages.pop(0)
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
 class ModelIn(BaseModel):
     model_id: str = Field(min_length=1, max_length=200)
     display_name: str = Field(min_length=1, max_length=200)
@@ -47,6 +115,11 @@ class ModelVersionIn(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class FeatureSchemaIn(BaseModel):
+    schema_version: str = Field(min_length=1, max_length=100)
+    schema_definition: dict[str, Any] = Field(alias="schema")
+
+
 class PredictionIn(BaseModel):
     event_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
@@ -55,6 +128,8 @@ class PredictionIn(BaseModel):
     occurred_at: str = Field(min_length=1, max_length=64)
     prediction: Any
     confidence: float | None = Field(default=None, ge=0, le=1)
+    features: dict[str, Any] | None = None
+    schema_version: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class LabelIn(BaseModel):
@@ -175,24 +250,24 @@ class LifecycleApprovalIn(BaseModel):
 class CandidateValidationIn(BaseModel):
     candidate_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
-    incumbent_metrics: dict[str, float]
-    candidate_metrics: dict[str, float]
+    incumbent_metrics: dict[str, StrictFloat | StrictInt]
+    candidate_metrics: dict[str, StrictFloat | StrictInt]
     constraints: dict[str, dict[str, Any]]
-    candidate_sample_size: int = Field(ge=0)
-    minimum_sample_size: int = Field(ge=1)
+    candidate_sample_size: StrictInt = Field(ge=0)
+    minimum_sample_size: StrictInt = Field(ge=1)
 
 
 class CanaryCheckIn(BaseModel):
     deployment_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
-    minimum_requests: int = Field(ge=1)
-    maximum_error_rate: float = Field(ge=0, le=1)
-    maximum_p95_latency_ms: float = Field(ge=0)
-    maximum_regression: float = Field(default=0, ge=0, le=1)
-    requests: int = Field(ge=0)
-    errors: int = Field(ge=0)
-    p95_latency_ms: float = Field(ge=0)
-    regression: float = Field(ge=0, le=1)
+    minimum_requests: StrictInt = Field(ge=1)
+    maximum_error_rate: StrictFloat | StrictInt = Field(ge=0, le=1)
+    maximum_p95_latency_ms: StrictFloat | StrictInt = Field(ge=0)
+    maximum_regression: StrictFloat | StrictInt = Field(default=0, ge=0, le=1)
+    requests: StrictInt = Field(ge=0)
+    errors: StrictInt = Field(ge=0)
+    p95_latency_ms: StrictFloat | StrictInt = Field(ge=0)
+    regression: StrictFloat | StrictInt = Field(ge=0, le=1)
 
 
 def create_app(
@@ -213,6 +288,7 @@ def create_app(
     retraining_policy_enabled: bool | None = None,
     retraining_min_labeled_samples: int | None = None,
     retraining_cooldown_seconds: int | None = None,
+    max_request_body_bytes: int | None = None,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
@@ -239,9 +315,9 @@ def create_app(
         raise ValueError("retraining_policy_enabled must be a boolean")
     if type(retraining_min_labeled_samples) is not int or type(retraining_cooldown_seconds) is not int:
         raise ValueError("retraining policy thresholds must be integers")
-    oidc_issuer = oidc_issuer or os.environ.get("MODELGUARD_OIDC_ISSUER")
-    oidc_audience = oidc_audience or os.environ.get("MODELGUARD_OIDC_AUDIENCE")
-    oidc_jwks_url = oidc_jwks_url or os.environ.get("MODELGUARD_OIDC_JWKS_URL")
+    oidc_issuer = oidc_issuer or os.environ.get("MODELGUARD_OIDC_ISSUER") or None
+    oidc_audience = oidc_audience or os.environ.get("MODELGUARD_OIDC_AUDIENCE") or None
+    oidc_jwks_url = oidc_jwks_url or os.environ.get("MODELGUARD_OIDC_JWKS_URL") or None
     oidc_values = (oidc_issuer, oidc_audience, oidc_jwks_url)
     if any(value is not None for value in oidc_values) and not all(oidc_values):
         raise ValueError("OIDC issuer, audience and JWKS URL must be configured together")
@@ -263,6 +339,12 @@ def create_app(
             "MODELGUARD_API_KEY. For isolated tests only, explicitly set "
             "allow_unauthenticated=True."
         )
+    if max_request_body_bytes is None:
+        max_request_body_bytes = int(os.environ.get(
+            "MODELGUARD_MAX_REQUEST_BODY_BYTES", str(1024 * 1024),
+        ))
+    if type(max_request_body_bytes) is not int or max_request_body_bytes < 1024:
+        raise ValueError("max_request_body_bytes must be an integer of at least 1024")
     default_workspace_id = workspace_id
     database = os.environ.get("MODELGUARD_DATABASE", database)
     store = SQLiteEventStore(database)
@@ -289,7 +371,8 @@ def create_app(
         lifecycle_ledger.close()
         store.close()
 
-    app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="ModelGuard API", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(RequestBodyLimitMiddleware, max_bytes=max_request_body_bytes)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
 
@@ -403,6 +486,15 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/ready")
+    def ready() -> dict[str, str]:
+        try:
+            store.health_check()
+            lifecycle_ledger.health_check()
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="storage is not ready") from exc
+        return {"status": "ready"}
+
     @app.post("/api/v1/models", status_code=201)
     def register_model(payload: ModelIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
         principal = authorize(authorization, workspace_id=workspace, permission="model:write")
@@ -440,6 +532,47 @@ def create_app(
             "model_id": model_id, "version": payload.version,
         }
 
+    @app.post("/api/v1/models/{model_id}/versions/{model_version}/feature-schemas", status_code=201)
+    def register_feature_schema(
+        model_id: str, model_version: str, payload: FeatureSchemaIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ):
+        authorize(authorization, workspace_id=workspace, permission="model:write", model_id=model_id)
+        try:
+            validate_feature_schema(payload.schema_definition)
+            inserted = store.register_feature_schema(
+                model_id=model_id, model_version=model_version,
+                schema_version=payload.schema_version, schema=payload.schema_definition, created_at=_now(),
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "registered": True, "inserted": inserted, "model_id": model_id,
+            "model_version": model_version, "schema_version": payload.schema_version,
+        }
+
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/feature-schemas/{schema_version}")
+    def get_feature_schema(
+        model_id: str, model_version: str, schema_version: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ):
+        authorize(authorization, workspace_id=workspace, permission="model:read", model_id=model_id)
+        result = store.get_feature_schema(
+            model_id=model_id, model_version=model_version, schema_version=schema_version,
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="feature schema not found")
+        return {
+            "model_id": model_id, "model_version": model_version,
+            "schema_version": schema_version, **result,
+        }
+
     @app.get("/api/v1/models")
     def list_models(authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
         principal = authorize(authorization, workspace_id=workspace, permission="model:read")
@@ -449,6 +582,17 @@ def create_app(
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
         authorize(authorization, workspace_id=workspace, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+        if payload.schema_version is not None:
+            registered = store.get_feature_schema(
+                model_id=payload.model_id, model_version=payload.model_version,
+                schema_version=payload.schema_version,
+            )
+            if registered is None:
+                raise HTTPException(status_code=422, detail="feature schema is not registered")
+            try:
+                validate_features(payload.features, registered["schema"])
+            except FeatureSchemaValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:
             inserted = store.record_prediction(**data)
         except EventConflictError as exc:
@@ -1500,6 +1644,7 @@ def create_app(
             lifecycle_ledger.approve_retraining(
                 request_id, workspace_id=principal.workspace_id,
                 approved_by=principal.credential_id, reason=payload.reason,
+                policy=retraining_policy,
             )
         except LifecyclePolicyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1525,16 +1670,32 @@ def create_app(
                 candidate_sample_size=payload.candidate_sample_size,
                 minimum_sample_size=payload.minimum_sample_size,
             )
+            decision_context = {
+                "evidence_source": "caller_supplied_metrics",
+                "candidate_sample_size": payload.candidate_sample_size,
+                "minimum_sample_size": payload.minimum_sample_size,
+                "constraints": {
+                    name: {
+                        "minimum": rule.minimum,
+                        "maximum": rule.maximum,
+                        "higher_is_better": rule.higher_is_better,
+                        "max_regression": rule.max_regression,
+                    }
+                    for name, rule in constraints.items()
+                },
+            }
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, status=result.status,
                 reasons=result.reasons, comparisons=result.comparisons,
+                decision_context=decision_context,
                 validated_by=principal.credential_id,
             )
         except (ValueError, TypeError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
                 "reasons": result.reasons, "comparisons": result.comparisons,
+                "decision_context": decision_context,
                 "deployment_authorized": False}
 
     @app.post("/api/v1/lifecycle/canary/check", status_code=201)

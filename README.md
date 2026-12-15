@@ -6,7 +6,7 @@ Monitor. Detect. Diagnose. Validate. Recover.
 
 ModelGuard is a model-agnostic reliability control layer for deployed machine-learning systems. It is designed to observe input and prediction changes, evaluate outcomes when labels arrive, investigate evidence, validate candidate models, and manage reversible local deployments.
 
-> **Project status: active foundation / not production-ready.** The current repository contains working statistical primitives, local event persistence, a basic ingestion API and SDK, conservative decision logic, a candidate validation gate, and a checksum-verified local deployment controller. Enterprise multi-tenancy, distributed ingestion, full observability, and production security qualification are not complete.
+> **Project status: pre-release qualification / not production-ready.** The current repository contains working statistical primitives, local event persistence, a basic ingestion API and SDK, conservative decision logic, a candidate validation gate, and a checksum-verified local deployment controller. Enterprise multi-tenancy, distributed ingestion, full observability, and production security qualification are not complete.
 
 ## Core safety principles
 
@@ -27,9 +27,11 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | Distribution statistics | Two-sample empirical KS distance and 1-D Wasserstein distance |
 | Performance | Delayed-label binary classification and regression windows; predicted-class confidence reliability |
 | Model registry | SQLite model identities and immutable versions; conflicting identity reuse is rejected |
-| Event storage | SQLite prediction events, idempotency, delayed-label revision history, aggregate reference profiles, operational events, policies and investigations |
-| API | Optional FastAPI registry, ingestion, historical performance, drift, operations, policy-backed investigations and audit verification |
-| SDK | Standard-library synchronous Python client |
+| Event storage | SQLite prediction events, idempotency, delayed-label revisions, optional schema-validated feature payloads, operational events, policies and investigations |
+| Feature schemas | Immutable model-version-scoped schemas; prediction payload validation before persistence |
+| API | Optional FastAPI registry, ingestion, historical performance, drift, operations, policy-backed investigations, workspace authorization and audit verification |
+| SDK | Standard-library client with bounded retries, durable SQLite outbox, async ingestion and explicit backpressure |
+| Retention | Workspace-scoped prediction, raw-feature and operational expiry with legal holds and hash-linked audit |
 | Decisions | Evidence-aware conservative intervention policy |
 | Candidate gate | Metric thresholds, regression tolerances and minimum sample size |
 | Local deployment | Immutable SHA-256 artifacts, explicit promotion, audit history and exact rollback |
@@ -74,7 +76,7 @@ export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
 uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service API keys, role permissions, revocation, expiry and API-boundary workspace isolation are implemented. This is not yet human identity/SSO, and the local SQLite deployment is not yet qualified for production multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters and keep the API bound to localhost until deployment hardening is complete.
+**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service credentials, role permissions, revocation, expiry, API-boundary workspace isolation, fixed-window rate limits and optional OIDC bearer authentication with issuer/audience/JWKS validation and workspace membership checks are implemented. This is not a browser login/session or SAML implementation, and the local SQLite deployment is not qualified for production multi-node or internet-facing multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters, TLS/reverse-proxy controls and managed secret storage.
 
 ### Python SDK
 
@@ -94,7 +96,7 @@ prediction_id = guard.log_prediction(1, confidence=0.91)
 guard.log_label(prediction_id, 0)
 ```
 
-The default SDK records prediction metadata, not raw feature vectors. Its synchronous calls raise on network failure; integrate them off the inference critical path or wrap them in your own bounded queue. It does not silently swallow monitoring failures or guarantee offline buffering.
+The default SDK records prediction metadata, not raw feature vectors. Raw features are opt-in and must be validated against a registered schema. Direct transport remains synchronous; bounded retries are opt-in. A persistent SQLite outbox, asynchronous ingestion worker and explicit backpressure are also available as opt-in delivery modes. Local queue acceptance is not the same as server acceptance; the application must monitor flush/worker results and dead letters. See [SDK delivery reliability](docs/SDK_RELIABILITY.md).
 
 ## Local candidate validation and deployment
 
@@ -125,7 +127,8 @@ The local deployment controller is single-host infrastructure. It is not a distr
 
 ## API endpoints
 
-- `GET /health`
+- `GET /health` — process liveness
+- `GET /ready` — event-store and lifecycle-ledger readiness
 - `POST /api/v1/models` — register an external model identity
 - `POST /api/v1/models/{model_id}/versions` — register an immutable version
 - `GET /api/v1/models` — list registered models and versions
@@ -186,14 +189,14 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 - The new `/investigations/evaluate` workflow recomputes delayed-label performance, aggregate profile drift and operational health from a consistent local SQLite read snapshot under an immutable policy version. It requires caller-supplied aggregate current-feature counts; it does not extract raw features.
 - Investigation policies currently support binary accuracy or regression MAE thresholds, PSI drift thresholds, operational failure-rate thresholds and optional p95 latency. They are model/version scoped, immutable by policy ID/version, and require explicit selection for each evaluation.
 - Audit events are append-only through SQLite triggers and linked with SHA-256 hashes. This detects accidental or direct row tampering while the schema remains intact; it is not a signed external log and cannot protect against a privileged database administrator replacing the database or dropping triggers.
-- Audit actor attribution is currently `api_key_holder` or `local_process`; per-user identity and RBAC are not implemented. The legacy `/investigations` endpoint remains caller-supplied and is explicitly labeled with its provenance.
-- The event store currently stores prediction outputs and labels, not a complete feature-event warehouse. Registry metadata is caller-supplied and should not contain secrets or personal data.
-- SDK async batching, retries, offline buffering and queue backpressure are not implemented.
-- API workspace isolation, service-credential RBAC, OIDC bearer membership checks and fixed-window rate limits are implemented foundations. Manual workspace-scoped prediction/operational retention is implemented with legal holds and hash-linked audit records; automatic scheduling, broader data-class deletion and production secret rotation remain outstanding.
+- Audit events are hash-linked and append-only at the SQLite layer. API-key actors are attributed to credential identities and OIDC actors to validated issuer/subject identities; this is not an externally signed or independently anchored audit log and cannot resist a privileged database administrator replacing the database or dropping triggers. The legacy `/investigations` endpoint remains caller-supplied and is explicitly labeled with its provenance.
+- The event store supports optional schema-validated raw feature payloads, but it is not a complete feature-event warehouse. Raw feature collection is opt-in and has a separate retention class; registry metadata must not contain secrets or unnecessary personal data.
+- SDK retries, a durable local SQLite outbox, asynchronous ingestion and explicit queue backpressure are optional application-driven delivery modes. They do not guarantee remote acceptance until the API confirms success; operators must monitor dead letters, retries and queue capacity.
+- API workspace isolation, service-credential RBAC, OIDC bearer membership checks and fixed-window rate limits are implemented foundations. Manual workspace-scoped prediction, raw-feature and operational retention is implemented with legal holds and hash-linked audit records; automatic scheduling, derived-artifact/backup expiry and production secret rotation remain outstanding.
 - Policy-gated retraining authorization, persisted candidate validation and local canary/approval/rollback controls are implemented foundations. Actual training-job orchestration, MLflow integration, a complete web console, distributed workers, cloud mode and live-traffic staged rollouts remain roadmap work.
 - The historical local prototype has not been recovered or reconciled with this repository.
 
-See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), [the threat model](docs/THREAT_MODEL.md), and [the lifecycle API guide](docs/LIFECYCLE_API.md).
+See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), [the threat model](docs/THREAT_MODEL.md), [the lifecycle API guide](docs/LIFECYCLE_API.md), and the [release qualification checklist](docs/RELEASE_CHECKLIST.md).
 
 
 ### Service identities and workspace access

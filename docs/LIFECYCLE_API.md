@@ -20,18 +20,22 @@ its own SQLite event store and requires the stored evidence provenance
 `server_recomputed_from_persisted_event_store_snapshot`. The measured performance
 decision state and labeled sample count come from that persisted evidence; clients
 cannot override them. Drift-only or unknown performance evidence is not sufficient.
-The cooldown is derived from the lifecycle ledger's previous approved request.
+The complete policy snapshot is persisted with each request. Approval checks both the policy ID/version and every policy value, so changing configuration without bumping the version also invalidates previously eligible requests. The cooldown is derived from the lifecycle ledger's previous approved request. After upgrading from a version that did not persist complete policy snapshots, any previously eligible but unapproved request must be re-authorized; the server fails closed rather than approving a legacy request with unknown policy values.
 
 A successful result is `eligible_for_approval`, not an executed training job.
-`POST /api/v1/lifecycle/retraining/{request_id}/approve` records a separate explicit
-approval and reason. The system does not start a training worker, construct a dataset,
-or launch MLflow. Those integrations remain unimplemented.
+`POST /api/v1/lifecycle/retraining/{request_id}/approve` requires a distinct principal
+from the requester, the same active deployment policy version, and a fresh cooldown
+check inside the approval transaction. This prevents self-approval and prevents two
+requests that were eligible before the first approval from both bypassing cooldown.
+Use a separate approver identity/credential; a shared credential cannot satisfy this
+separation-of-duties rule. The system does not start a training worker, construct a
+dataset, or launch MLflow. Those integrations remain unimplemented.
 
 ## Candidate validation
 
 `POST /api/v1/lifecycle/candidates/validate` compares candidate metrics against the
 incumbent using explicit metric constraints and a minimum sample size. Results are
-persisted immutably and hash-linked in the lifecycle ledger. The response always sets
+persisted immutably with the exact metric constraints, sample thresholds and an explicit `caller_supplied_metrics` provenance marker, then hash-linked in the lifecycle ledger. ModelGuard does not independently recompute candidate metrics from a dataset or signed evaluation receipt. The response always sets
 `deployment_authorized: false`; passing validation is only eligibility evidence.
 
 The local `DeploymentController` also persists validation results for an immutable
@@ -44,7 +48,7 @@ Promotion consumes a one-use approval record. Direct promotion with a caller-sup
 
 The lifecycle API endpoint `POST /api/v1/lifecycle/canary/check` evaluates minimum
 traffic, error rate, p95 latency and regression. Insufficient traffic is inconclusive;
-failed or inconclusive checks cannot authorize promotion.
+failed or inconclusive checks cannot authorize promotion. The API currently receives observed counts, latency and regression values from the caller; it does not collect live traffic or independently measure those values. Each record stores both the supplied observations and the exact policy thresholds used.
 
 The local deployment controller persists immutable canary evidence and its thresholds.
 A new canary attempt requires a new deployment ID. Rollback verifies the previously
@@ -59,10 +63,13 @@ traffic or automatically observe real serving metrics.
 - `POST /api/v1/retention/holds` places a prediction event on legal/incident hold.
 - `DELETE /api/v1/retention/holds/{event_id}` releases an active hold.
 
-The implemented classes are prediction events (with linked labels) and operational
-events. Security audit records, investigations, profiles, derived artifacts and backups
-are not removed by these policies. The apply operation is transactional with its
-hash-linked security audit append. It is manually invoked; no scheduler is included.
+The implemented classes are prediction events (with linked labels), raw feature payloads
+and operational events. Feature-payload expiry clears only the raw feature values from
+eligible prediction records; it preserves prediction metadata and linked labels. Active
+legal holds prevent both event deletion and feature clearing. Security audit records,
+investigations, profiles, derived artifacts and backups are not removed by these policies.
+The apply operation is transactional with its hash-linked security audit append. It is
+manually invoked; no scheduler is included.
 
 ## Console and current API coverage
 

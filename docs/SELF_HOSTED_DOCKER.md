@@ -29,10 +29,11 @@ development/small-team profile, not a hardened internet-facing deployment.
 
 5. Open `http://localhost:3000`. Paste the API key from `.env` into the console
    connection panel. The key is held in page memory and cleared on refresh.
-6. Verify the API health endpoint from inside the API container:
+
+6. Verify storage-aware API readiness from inside the API container:
 
    ```sh
-   docker compose exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"
+   docker compose exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/ready').read().decode())"
    ```
 
 ## Persistence and backups
@@ -43,6 +44,8 @@ destroying all local state. Use the documented SQLite online backup primitive an
 off-host encrypted backup procedure; volume persistence is not a backup.
 
 ## Security boundary
+
+- API request bodies are limited to 1 MiB by default. Set `MODELGUARD_MAX_REQUEST_BODY_BYTES` in `.env` only when larger telemetry payloads are required, and keep the reverse proxy limit aligned.
 
 - The API is exposed only to the internal Compose network.
 - The console is published on the configured host port. Put it behind a TLS-terminating
@@ -65,7 +68,7 @@ docker compose build --no-cache
 docker compose up -d
 docker compose ps
 curl --fail http://localhost:3000/
-docker compose exec api python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/health').status == 200"
+docker compose exec api python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/ready').status == 200"
 docker compose down
 ```
 
