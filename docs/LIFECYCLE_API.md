@@ -87,6 +87,27 @@ renders the returned evidence and status without treating missing samples as hea
 The monitoring form requires the operator to enter a model ID and version. The current API does
 not expose a model-version listing endpoint, so the console does not infer or fabricate versions.
 
+## Investigation alerts
+
+A persisted alert event is created when a newly recorded investigation has a `warning` or
+`degraded` status. Healthy and insufficient-evidence investigations do not create alerts.
+Alert identifiers are deterministic per investigation, and the SQLite uniqueness constraint
+prevents duplicate alert events for the same investigation. On startup, the store backfills alert
+events for pre-existing warning/degraded investigations.
+
+- `GET /api/v1/models/{model_id}/versions/{model_version}/alerts?limit=100` lists alert
+  events for the authorized model/version. The limit is constrained to 1–1000.
+- `POST /api/v1/models/{model_id}/versions/{model_version}/alerts/{alert_id}/acknowledge`
+  records an explicit human acknowledgement. It requires `investigation:write` permission.
+  Repeating the acknowledgement by the same actor is idempotent; a different actor cannot
+  overwrite the original acknowledgement.
+- Alert state transition and the `alert.acknowledged` hash-linked model audit append occur in one SQLite transaction.
+
+Acknowledgement is not resolution, suppression, or deployment authorization. This increment
+does not deliver email, call external webhooks, retry failed deliveries, or configure notification
+destinations. Outbound delivery and notification routing remain unimplemented; no external
+network calls are made by the alert subsystem.
+
 It does not execute training, construct reproducible datasets, collect live serving
 telemetry, register/promote deployment artifacts, or perform deployment promotion and
 rollback. The local `DeploymentController` remains a separate Python interface.

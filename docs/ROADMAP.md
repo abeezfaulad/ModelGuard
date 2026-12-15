@@ -40,7 +40,8 @@ This is a target plan, not a claim that every capability exists.
 - [ ] Workspace-scoped policy inheritance, policy approval workflow and policy change authorization.
 - [x] Initial investigation history and operational event persistence.
 - [x] Append-only audit history with SHA-256 hash chaining and verification endpoint (local SQLite trust boundary).
-- [ ] Trusted per-user actor identity, external immutable log export, alert delivery and notification routing.
+- [ ] Trusted per-user actor identity and external immutable log export.
+- [ ] Outbound alert delivery and notification routing (email/webhook adapters, retry policy, delivery receipts and secret management).
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and dataset construction.
@@ -57,7 +58,8 @@ This is a target plan, not a claim that every capability exists.
 - [x] Starter Next.js console for workspace API connection, model registry, and security-audit verification.
 - [x] Initial console controls for manual retention, retraining authorization/approval, candidate validation, and canary evaluation.
 - [x] Operator console monitoring queries for delayed-label classification/regression, confidence reliability, and operational health; investigation history/evaluation and model audit history.
-- [ ] Complete remaining operator workflows: alert delivery, artifact management, deployment promotion, and rollback.
+- [x] Persist warning/degraded investigation alerts, expose model-version-scoped alert history, and support audited human acknowledgement.
+- [ ] Complete remaining operator workflows: outbound alert delivery, artifact management, deployment promotion, and rollback.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
