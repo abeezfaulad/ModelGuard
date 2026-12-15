@@ -1,6 +1,7 @@
 """Small standard-library client for sending prediction and label events."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import math
@@ -130,6 +131,7 @@ class ModelGuardClient:
         buffer_path: str | Path | None = None,
         max_buffer_events: int = 10_000,
         max_buffer_bytes: int = 64 * 1024 * 1024,
+        buffer_scope_id: str | None = None,
     ) -> None:
         self.api_url = _validated_base_url(api_url)
         if not isinstance(model_name, str) or not model_name.strip():
@@ -167,14 +169,37 @@ class ModelGuardClient:
         self.retry_attempts = retry_attempts
         self.retry_backoff = retry_backoff_value
         self.max_retry_backoff = max_retry_backoff_value
-        self._buffer = (
-            SQLiteTelemetryBuffer(
+        if buffer_scope_id is not None and (
+            not isinstance(buffer_scope_id, str)
+            or not buffer_scope_id.strip()
+            or len(buffer_scope_id) > 128
+        ):
+            raise ValueError("buffer_scope_id must be a non-empty string of at most 128 characters")
+        self._buffer = None
+        if buffer_path is not None:
+            auth_binding = (
+                f"workspace:{workspace_id}"
+                if workspace_id is not None
+                else f"credential:{hashlib.sha256((api_key or '').encode('utf-8')).hexdigest()}"
+                if buffer_scope_id is None
+                else f"operator:{buffer_scope_id}"
+            )
+            scope_material = json.dumps(
+                {
+                    "api_url": self.api_url,
+                    "model_name": model_name,
+                    "auth_binding": auth_binding,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            scope_id = hashlib.sha256(scope_material.encode("utf-8")).hexdigest()
+            self._buffer = SQLiteTelemetryBuffer(
                 buffer_path,
                 max_events=max_buffer_events,
                 max_bytes=max_buffer_bytes,
+                scope_id=scope_id,
             )
-            if buffer_path is not None else None
-        )
 
     def _require_buffer(self) -> SQLiteTelemetryBuffer:
         if self._buffer is None:
@@ -280,8 +305,9 @@ class ModelGuardClient:
             "confidence": confidence,
         }
         if self._buffer is not None:
+            queue_id = "prediction:" + hashlib.sha256(event_id.encode("utf-8")).hexdigest()
             self._buffer.enqueue(
-                queue_id=f"prediction:{event_id}",
+                queue_id=queue_id,
                 endpoint="/api/v1/predictions",
                 payload=payload,
             )
@@ -312,8 +338,10 @@ class ModelGuardClient:
             "idempotency_key": idempotency_key,
         }
         if self._buffer is not None:
+            queue_material = f"{self.model_name}\0{prediction_id}\0{idempotency_key}"
+            queue_id = "label:" + hashlib.sha256(queue_material.encode("utf-8")).hexdigest()
             self._buffer.enqueue(
-                queue_id=f"label:{idempotency_key}",
+                queue_id=queue_id,
                 endpoint="/api/v1/labels",
                 payload=payload,
             )

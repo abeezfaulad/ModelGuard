@@ -20,6 +20,10 @@ class BufferConflictError(ValueError):
     """A queue identifier was reused for a different endpoint or payload."""
 
 
+class BufferScopeError(RuntimeError):
+    """An outbox was opened for a different service/model/workspace scope."""
+
+
 _ALLOWED_ENDPOINTS = {"/api/v1/predictions", "/api/v1/labels"}
 _QUEUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,511}\Z")
 _REASON = re.compile(r"[a-z0-9_.-]{1,80}\Z")
@@ -40,6 +44,7 @@ class SQLiteTelemetryBuffer:
         max_events: int = 10_000,
         max_bytes: int = 64 * 1024 * 1024,
         history_limit: int = 256,
+        scope_id: str = "default",
     ) -> None:
         if not isinstance(database, (str, Path)) or not str(database).strip() or str(database) == ":memory:":
             raise ValueError("database must be a persistent filesystem path")
@@ -52,7 +57,10 @@ class SQLiteTelemetryBuffer:
                 raise ValueError(f"{name} must be a non-negative integer")
         if max_events < 1 or max_bytes < 1:
             raise ValueError("max_events and max_bytes must be positive")
+        if not isinstance(scope_id, str) or not scope_id or len(scope_id) > 128:
+            raise ValueError("scope_id must be a non-empty string of at most 128 characters")
 
+        self.scope_id = scope_id
         self.database = Path(database).expanduser()
         self.database.parent.mkdir(parents=True, exist_ok=True)
         if not self.database.exists():
@@ -94,8 +102,34 @@ class SQLiteTelemetryBuffer:
                 ON telemetry_outbox(state, next_attempt_at, created_at);
             CREATE INDEX IF NOT EXISTS idx_telemetry_outbox_history
                 ON telemetry_outbox(state, updated_at);
+            CREATE TABLE IF NOT EXISTS telemetry_outbox_metadata (
+                metadata_key TEXT PRIMARY KEY,
+                metadata_value TEXT NOT NULL
+            );
             """
         )
+        scope_record = self._connection.execute(
+            "SELECT metadata_value FROM telemetry_outbox_metadata WHERE metadata_key='scope_id'"
+        ).fetchone()
+        if scope_record is None:
+            existing_records = self._connection.execute(
+                "SELECT COUNT(*) FROM telemetry_outbox"
+            ).fetchone()[0]
+            if existing_records:
+                self._connection.close()
+                raise BufferScopeError(
+                    "existing outbox records have no destination binding; drain or migrate them explicitly"
+                )
+            self._connection.execute(
+                "INSERT INTO telemetry_outbox_metadata(metadata_key, metadata_value) "
+                "VALUES ('scope_id', ?)",
+                (scope_id,),
+            )
+        elif scope_record["metadata_value"] != scope_id:
+            self._connection.close()
+            raise BufferScopeError(
+                "buffer_path is already bound to a different API/model/workspace scope"
+            )
         columns = {
             row["name"] for row in self._connection.execute("PRAGMA table_info(telemetry_outbox)")
         }
@@ -104,8 +138,13 @@ class SQLiteTelemetryBuffer:
 
     @staticmethod
     def _validate_queue_id(queue_id: str) -> None:
-        if not isinstance(queue_id, str) or not _QUEUE_ID.fullmatch(queue_id):
-            raise ValueError("queue_id must be a safe identifier of at most 512 characters")
+        if (
+            not isinstance(queue_id, str)
+            or not queue_id
+            or len(queue_id) > 512
+            or any(ord(character) < 32 for character in queue_id)
+        ):
+            raise ValueError("queue_id must be a non-empty identifier of at most 512 characters without control characters")
 
     @staticmethod
     def _now(value: float | None) -> float:

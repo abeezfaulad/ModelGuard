@@ -572,8 +572,73 @@ def test_buffered_sdk_honors_capped_retry_after_hint(monkeypatch, tmp_path):
     result = client.flush()
     assert result["retried"] == 1
     row = client._buffer._connection.execute(
-        "SELECT next_attempt_at FROM telemetry_outbox WHERE queue_id=?",
-        ("prediction:pred-retry-after",),
+        "SELECT next_attempt_at FROM telemetry_outbox WHERE state='pending'",
     ).fetchone()
     assert row["next_attempt_at"] == 1000.5
+    client.close()
+
+
+
+def test_buffered_sdk_binds_database_to_endpoint_model_and_workspace(tmp_path):
+    from modelguard.buffer import BufferScopeError
+
+    path = tmp_path / "scoped-outbox.db"
+    original = ModelGuardClient(
+        "https://one.example", "fraud", "v1",
+        api_key="first-token", workspace_id="risk-workspace", buffer_path=path,
+    )
+    original.close()
+    with pytest.raises(BufferScopeError):
+        ModelGuardClient(
+            "https://two.example", "fraud", "v1",
+            api_key="first-token", workspace_id="risk-workspace", buffer_path=path,
+        )
+    with pytest.raises(BufferScopeError):
+        ModelGuardClient(
+            "https://one.example", "fraud", "v1",
+            api_key="first-token", workspace_id="other-workspace", buffer_path=path,
+        )
+
+
+def test_buffered_sdk_allows_token_rotation_with_same_workspace_binding(tmp_path):
+    path = tmp_path / "oidc-outbox.db"
+    first = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        api_key="oidc-token-one", workspace_id="risk-workspace", buffer_path=path,
+    )
+    first.close()
+    second = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        api_key="oidc-token-two", workspace_id="risk-workspace", buffer_path=path,
+    )
+    assert second.buffer_status()["records"] == 0
+    second.close()
+
+
+def test_buffered_sdk_rejects_credential_scope_change_without_workspace_binding(tmp_path):
+    from modelguard.buffer import BufferScopeError
+
+    path = tmp_path / "credential-outbox.db"
+    first = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        api_key="workspace-one-token", buffer_path=path,
+    )
+    first.close()
+    with pytest.raises(BufferScopeError):
+        ModelGuardClient(
+            "https://modelguard.example", "fraud", "v1",
+            api_key="workspace-two-token", buffer_path=path,
+        )
+
+
+def test_buffered_sdk_hashes_non_ascii_or_path_like_event_ids(tmp_path):
+    client = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        buffer_path=tmp_path / "unicode-outbox.db",
+    )
+    assert client.log_prediction(
+        1, prediction_id="预测/one", event_id="event/α",
+        occurred_at="2026-12-15T00:00:00Z",
+    ) == "预测/one"
+    assert client.buffer_status()["pending"] == 1
     client.close()

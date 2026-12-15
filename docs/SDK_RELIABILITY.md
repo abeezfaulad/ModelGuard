@@ -90,3 +90,8 @@ The queue is bounded by both record count and serialized payload bytes. Capacity
 Useful operations are `client.flush(limit=...)`, `client.buffer_status()`, `client.dead_letters()`, `client.requeue_dead_letter(queue_id)`, `client.discard_dead_letter(queue_id)`, `client.purge_delivered()` and `client.close()`. `close()` does not discard pending records. Callers should persist caller-supplied prediction IDs and label idempotency keys before attempting delivery when they need to recover from an ambiguous process/network failure.
 
 The durable `flush` path also carries a parsed `Retry-After` delay from an exhausted HTTP retry into the outbox scheduler; the same maximum-backoff cap applies across process-level flush attempts.
+
+
+## Outbox destination binding
+
+A durable outbox database is cryptographically bound to its API URL and model identity, plus the configured workspace or a credential fingerprint. Reopening the same database for another endpoint/workspace (or another API-key identity when no workspace ID is provided) fails closed with `BufferScopeError`; it will not silently forward queued telemetry to a different tenant or server. For rotating OIDC tokens, set the stable `workspace_id`; that binding allows token refresh without changing the outbox scope. For credential rotations without a stable workspace header, provide a stable operator-managed `buffer_scope_id` (or drain the queue before changing credentials). SDK-generated queue identifiers are hashed, so arbitrary event IDs and label keys are supported without placing them in queue primary keys.
