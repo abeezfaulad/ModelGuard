@@ -1208,7 +1208,7 @@ def create_app(
                 },
             )
         queued = 0
-        if inserted and correlated["status"] in {"warning", "degraded"}:
+        if correlated["status"] in {"warning", "degraded"}:
             alert = next((item for item in store.list_alerts(
                 model_id=payload.model_id, model_version=payload.model_version, limit=1000
             ) if item["investigation_id"] == payload.investigation_id), None)
