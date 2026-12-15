@@ -25,7 +25,6 @@ class BufferScopeError(RuntimeError):
 
 
 _ALLOWED_ENDPOINTS = {"/api/v1/predictions", "/api/v1/labels"}
-_QUEUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,511}\Z")
 _REASON = re.compile(r"[a-z0-9_.-]{1,80}\Z")
 
 
@@ -108,28 +107,34 @@ class SQLiteTelemetryBuffer:
             );
             """
         )
-        scope_record = self._connection.execute(
-            "SELECT metadata_value FROM telemetry_outbox_metadata WHERE metadata_key='scope_id'"
-        ).fetchone()
-        if scope_record is None:
-            existing_records = self._connection.execute(
-                "SELECT COUNT(*) FROM telemetry_outbox"
-            ).fetchone()[0]
-            if existing_records:
-                self._connection.close()
-                raise BufferScopeError(
-                    "existing outbox records have no destination binding; drain or migrate them explicitly"
-                )
-            self._connection.execute(
-                "INSERT INTO telemetry_outbox_metadata(metadata_key, metadata_value) "
-                "VALUES ('scope_id', ?)",
-                (scope_id,),
-            )
-        elif scope_record["metadata_value"] != scope_id:
+        try:
+            with self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                scope_record = self._connection.execute(
+                    "SELECT metadata_value FROM telemetry_outbox_metadata "
+                    "WHERE metadata_key='scope_id'"
+                ).fetchone()
+                if scope_record is None:
+                    existing_records = self._connection.execute(
+                        "SELECT COUNT(*) FROM telemetry_outbox"
+                    ).fetchone()[0]
+                    if existing_records:
+                        raise BufferScopeError(
+                            "existing outbox records have no destination binding; "
+                            "drain or migrate them explicitly"
+                        )
+                    self._connection.execute(
+                        "INSERT INTO telemetry_outbox_metadata(metadata_key, metadata_value) "
+                        "VALUES ('scope_id', ?)",
+                        (scope_id,),
+                    )
+                elif scope_record["metadata_value"] != scope_id:
+                    raise BufferScopeError(
+                        "buffer_path is already bound to a different API/model/workspace scope"
+                    )
+        except Exception:
             self._connection.close()
-            raise BufferScopeError(
-                "buffer_path is already bound to a different API/model/workspace scope"
-            )
+            raise
         columns = {
             row["name"] for row in self._connection.execute("PRAGMA table_info(telemetry_outbox)")
         }

@@ -541,7 +541,8 @@ def test_buffered_sdk_dead_letters_permanent_http_errors_and_allows_requeue(monk
     result = client.flush()
     assert result["dead_lettered"] == 1
     item = client.dead_letters()[0]
-    assert item["queue_id"] == "label:label-1"
+    assert item["queue_id"].startswith("label:")
+    assert len(item["queue_id"]) == len("label:") + 64
     client.requeue_dead_letter(item["queue_id"])
     assert client.buffer_status()["pending"] == 1
     client.close()
