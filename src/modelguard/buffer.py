@@ -159,14 +159,34 @@ class SQLiteTelemetryBuffer:
             raise ValueError("timestamp must be a finite number")
         return float(result)
 
-    def _prune_delivered(self) -> None:
-        self._connection.execute(
-            "DELETE FROM telemetry_outbox WHERE queue_id IN ("
-            "SELECT queue_id FROM telemetry_outbox WHERE state = 'delivered' "
-            "ORDER BY updated_at DESC, queue_id DESC LIMIT -1 OFFSET ?"
-            ")",
-            (self.history_limit,),
-        )
+    def _prune_delivered(self, *, incoming_bytes: int = 0) -> None:
+        """Trim delivered history to its target and under pressure to admit new work."""
+        totals = self._connection.execute(
+            "SELECT COUNT(*) AS records, COALESCE(SUM(payload_bytes),0) AS bytes "
+            "FROM telemetry_outbox"
+        ).fetchone()
+        delivered = self._connection.execute(
+            "SELECT queue_id, payload_bytes FROM telemetry_outbox "
+            "WHERE state='delivered' ORDER BY updated_at ASC, queue_id ASC"
+        ).fetchall()
+        record_count = int(totals["records"])
+        byte_count = int(totals["bytes"])
+        delivered_count = len(delivered)
+        for row in delivered:
+            over_history = delivered_count > self.history_limit
+            over_capacity = (
+                record_count >= self.max_events
+                or byte_count + incoming_bytes > self.max_bytes
+            )
+            if not over_history and not over_capacity:
+                break
+            self._connection.execute(
+                "DELETE FROM telemetry_outbox WHERE queue_id=? AND state='delivered'",
+                (row["queue_id"],),
+            )
+            record_count -= 1
+            byte_count -= int(row["payload_bytes"])
+            delivered_count -= 1
 
     def enqueue(self, *, queue_id: str, endpoint: str, payload: dict[str, Any]) -> bool:
         """Durably persist one event; return False for an exact replay."""
@@ -191,7 +211,7 @@ class SQLiteTelemetryBuffer:
                     return False
                 raise BufferConflictError("queue_id already exists with different content")
 
-            self._prune_delivered()
+            self._prune_delivered(incoming_bytes=payload_bytes)
             totals = self._connection.execute(
                 "SELECT COUNT(*) AS records, COALESCE(SUM(payload_bytes), 0) AS bytes "
                 "FROM telemetry_outbox"
@@ -316,6 +336,7 @@ class SQLiteTelemetryBuffer:
                 raise LookupError("dead-letter item was not found")
 
     def status(self) -> dict[str, int]:
+        """Return queue depth, capacity and oldest outstanding-event age."""
         with self._lock:
             rows = self._connection.execute(
                 "SELECT state, COUNT(*) AS count, COALESCE(SUM(payload_bytes),0) AS bytes "
@@ -329,6 +350,26 @@ class SQLiteTelemetryBuffer:
                 result[row["state"]] = int(row["count"])
                 result["records"] += int(row["count"])
                 result["payload_bytes"] += int(row["bytes"])
+            oldest = self._connection.execute(
+                "SELECT MIN(created_at) FROM telemetry_outbox "
+                "WHERE state IN ('pending','in_flight')"
+            ).fetchone()[0]
+            result.update({
+                "max_events": self.max_events,
+                "max_bytes": self.max_bytes,
+                "available_event_slots": max(0, self.max_events - result["records"]),
+                "available_payload_bytes": max(0, self.max_bytes - result["payload_bytes"]),
+                "queue_depth": result["pending"] + result["in_flight"],
+                "oldest_unfinished_age_seconds": (
+                    max(0, int(time.time() - float(oldest))) if oldest is not None else 0
+                ),
+                "utilization_percent": (
+                    min(100, int(max(
+                        result["records"] / self.max_events,
+                        result["payload_bytes"] / self.max_bytes,
+                    ) * 100))
+                ),
+            })
             return result
 
     def list_dead_letters(self, *, limit: int = 100) -> list[dict[str, Any]]:
