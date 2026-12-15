@@ -330,22 +330,22 @@ class ModelGuardClient:
             raise ValueError("limit must be a non-negative integer or None")
         sent = retried = dead_lettered = 0
         processed = 0
+        attempted_queue_ids: set[str] = set()
         while limit is None or processed < limit:
-            item = buffer.claim_due()
+            item = buffer.claim_due(exclude_queue_ids=attempted_queue_ids)
             if item is None:
                 break
             processed += 1
             queue_id = item["queue_id"]
+            attempted_queue_ids.add(queue_id)
             try:
                 self._post(item["endpoint"], item["payload"])
             except ModelGuardAPIError as exc:
                 if exc.retryable:
                     delay = exc.retry_after_seconds
                     if delay is None:
-                        delay = min(
-                            self.retry_backoff * (2 ** max(item["attempts"] - 1, 0)),
-                            self.max_retry_backoff,
-                        )
+                        delay = self.retry_backoff * (2 ** max(item["attempts"] - 1, 0))
+                    delay = min(max(delay, 0.0), self.max_retry_backoff)
                     buffer.schedule_retry(
                         queue_id, reason_code=f"http_{exc.status_code}", delay_seconds=delay,
                     )

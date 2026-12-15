@@ -157,7 +157,13 @@ class SQLiteTelemetryBuffer:
             )
         return True
 
-    def claim_due(self, *, now: float | None = None, lease_seconds: float = 30.0) -> dict[str, Any] | None:
+    def claim_due(
+        self,
+        *,
+        now: float | None = None,
+        lease_seconds: float = 30.0,
+        exclude_queue_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
         """Atomically claim the oldest due event or recover an expired in-flight lease."""
         current = self._now(now)
         if (
@@ -167,15 +173,22 @@ class SQLiteTelemetryBuffer:
             or lease_seconds <= 0
         ):
             raise ValueError("lease_seconds must be finite and positive")
+        excluded = sorted(exclude_queue_ids or ())
+        if any(not isinstance(value, str) for value in excluded):
+            raise ValueError("excluded queue identifiers must be strings")
+        query = (
+            "SELECT * FROM telemetry_outbox WHERE ("
+            "(state = 'pending' AND next_attempt_at <= ?) OR "
+            "(state = 'in_flight' AND lease_until <= ?))"
+        )
+        parameters: list[Any] = [current, current]
+        if excluded:
+            query += " AND queue_id NOT IN (" + ",".join("?" for _ in excluded) + ")"
+            parameters.extend(excluded)
+        query += " ORDER BY created_at, queue_id LIMIT 1"
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            row = self._connection.execute(
-                "SELECT * FROM telemetry_outbox WHERE "
-                "(state = 'pending' AND next_attempt_at <= ?) OR "
-                "(state = 'in_flight' AND lease_until <= ?) "
-                "ORDER BY created_at, queue_id LIMIT 1",
-                (current, current),
-            ).fetchone()
+            row = self._connection.execute(query, parameters).fetchone()
             if row is None:
                 return None
             self._connection.execute(

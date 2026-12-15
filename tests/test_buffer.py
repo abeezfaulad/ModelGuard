@@ -1,5 +1,6 @@
 import pytest
 
+from modelguard.sdk import ModelGuardClient
 from modelguard.buffer import BufferConflictError, BufferFullError, SQLiteTelemetryBuffer
 
 
