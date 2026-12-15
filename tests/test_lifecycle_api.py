@@ -126,7 +126,7 @@ def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
     })
     assert response.status_code == 201
     assert response.json()["status"] == "denied"
-    assert "retraining_disabled_by_policy" in response.json()["reasons"]
+    assert "retraining_disabled" in response.json()["reasons"]
     assert response.json()["policy_id"] == "integration-managed"
     assert response.json()["policy_version"] == "test-1"
 
