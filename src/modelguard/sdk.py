@@ -21,9 +21,16 @@ from modelguard.buffer import SQLiteTelemetryBuffer
 class ModelGuardAPIError(RuntimeError):
     """Sanitized HTTP failure; exposes status classification without response content."""
 
-    def __init__(self, status_code: int, *, retryable: bool) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        *,
+        retryable: bool,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
         super().__init__(f"ModelGuard API returned HTTP {status_code}")
 
 
@@ -192,8 +199,26 @@ class ModelGuardClient:
             except urllib.error.HTTPError as exc:
                 retryable = exc.code == 429 or 500 <= exc.code <= 599
                 if not retryable or attempt >= self.retry_attempts:
+                    # Preserve a bounded server retry hint for an outer durable queue.
+                    retry_after = None
+                    header = exc.headers.get("Retry-After") if exc.headers else None
+                    if retryable and header is not None:
+                        retry_after = min(
+                            max(
+                                _retry_after_seconds(
+                                    header,
+                                    self.retry_backoff * (2 ** attempt),
+                                ),
+                                0.0,
+                            ),
+                            self.max_retry_backoff,
+                        )
                     # Do not copy server-controlled bodies into ordinary application errors.
-                    raise ModelGuardAPIError(exc.code, retryable=retryable) from None
+                    raise ModelGuardAPIError(
+                        exc.code,
+                        retryable=retryable,
+                        retry_after_seconds=retry_after,
+                    ) from None
                 fallback = self.retry_backoff * (2 ** attempt)
                 delay = _retry_after_seconds(
                     exc.headers.get("Retry-After") if exc.headers else None,
@@ -315,10 +340,12 @@ class ModelGuardClient:
                 self._post(item["endpoint"], item["payload"])
             except ModelGuardAPIError as exc:
                 if exc.retryable:
-                    delay = min(
-                        self.retry_backoff * (2 ** max(item["attempts"] - 1, 0)),
-                        self.max_retry_backoff,
-                    )
+                    delay = exc.retry_after_seconds
+                    if delay is None:
+                        delay = min(
+                            self.retry_backoff * (2 ** max(item["attempts"] - 1, 0)),
+                            self.max_retry_backoff,
+                        )
                     buffer.schedule_retry(
                         queue_id, reason_code=f"http_{exc.status_code}", delay_seconds=delay,
                     )

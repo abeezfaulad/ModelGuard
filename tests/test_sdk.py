@@ -551,3 +551,29 @@ def test_buffered_sdk_requires_explicit_buffer_configuration(tmp_path):
     client = ModelGuardClient("https://example.test", "fraud", "v1")
     with pytest.raises(RuntimeError, match="buffer_path"):
         client.flush()
+
+
+
+def test_buffered_sdk_honors_capped_retry_after_hint(monkeypatch, tmp_path):
+    from modelguard.sdk import ModelGuardAPIError
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "outbox.db",
+        retry_attempts=0, retry_backoff=0.1, max_retry_backoff=0.5,
+    )
+    monkeypatch.setattr("modelguard.buffer.time.time", lambda: 1000.0)
+    client._post = lambda path, payload: (_ for _ in ()).throw(
+        ModelGuardAPIError(429, retryable=True, retry_after_seconds=30.0)
+    )
+    client.log_prediction(
+        1, prediction_id="pred-retry-after", occurred_at="2026-12-15T00:00:00Z",
+    )
+    result = client.flush()
+    assert result["retried"] == 1
+    row = client._buffer._connection.execute(
+        "SELECT next_attempt_at FROM telemetry_outbox WHERE queue_id=?",
+        ("prediction:pred-retry-after",),
+    ).fetchone()
+    assert row["next_attempt_at"] == 1000.5
+    client.close()
