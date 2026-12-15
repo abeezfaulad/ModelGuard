@@ -207,14 +207,37 @@ def create_app(
     oidc_issuer: str | None = None,
     oidc_audience: str | None = None,
     oidc_jwks_url: str | None = None,
-    retraining_policy_id: str = "deployment-managed",
-    retraining_policy_version: str = "1",
-    retraining_policy_enabled: bool = False,
-    retraining_min_labeled_samples: int = 30,
-    retraining_cooldown_seconds: int = 86400,
+    retraining_policy_id: str | None = None,
+    retraining_policy_version: str | None = None,
+    retraining_policy_enabled: bool | None = None,
+    retraining_min_labeled_samples: int | None = None,
+    retraining_cooldown_seconds: int | None = None,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
+    retraining_policy_id = retraining_policy_id or os.environ.get(
+        "MODELGUARD_RETRAINING_POLICY_ID", "deployment-managed",
+    )
+    retraining_policy_version = retraining_policy_version or os.environ.get(
+        "MODELGUARD_RETRAINING_POLICY_VERSION", "1",
+    )
+    if retraining_policy_enabled is None:
+        enabled_value = os.environ.get("MODELGUARD_RETRAINING_ENABLED", "false").strip().lower()
+        if enabled_value not in {"true", "false"}:
+            raise ValueError("MODELGUARD_RETRAINING_ENABLED must be true or false")
+        retraining_policy_enabled = enabled_value == "true"
+    if retraining_min_labeled_samples is None:
+        retraining_min_labeled_samples = int(os.environ.get(
+            "MODELGUARD_RETRAINING_MIN_LABELED_SAMPLES", "30",
+        ))
+    if retraining_cooldown_seconds is None:
+        retraining_cooldown_seconds = int(os.environ.get(
+            "MODELGUARD_RETRAINING_COOLDOWN_SECONDS", "86400",
+        ))
+    if type(retraining_policy_enabled) is not bool:
+        raise ValueError("retraining_policy_enabled must be a boolean")
+    if type(retraining_min_labeled_samples) is not int or type(retraining_cooldown_seconds) is not int:
+        raise ValueError("retraining policy thresholds must be integers")
     oidc_issuer = oidc_issuer or os.environ.get("MODELGUARD_OIDC_ISSUER")
     oidc_audience = oidc_audience or os.environ.get("MODELGUARD_OIDC_AUDIENCE")
     oidc_jwks_url = oidc_jwks_url or os.environ.get("MODELGUARD_OIDC_JWKS_URL")
