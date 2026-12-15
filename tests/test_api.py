@@ -790,9 +790,27 @@ def test_notification_destinations_are_encrypted_workspace_scoped_and_auto_enque
         },
         "evidence_refs": [],
     }
+    enqueue_attempts = []
+    original_enqueue = service.enqueue_alert
+
+    def track_enqueue(*args, **kwargs):
+        enqueue_attempts.append((args, kwargs))
+        return original_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(service, "enqueue_alert", track_enqueue)
     response = client.post("/api/v1/investigations", json=investigation, headers=headers)
     assert response.status_code == 201
     assert response.json()["notification_deliveries_queued"] == 1
+    assert len(enqueue_attempts) == 1
+
+    # Replaying an already-persisted investigation retries the enqueue path.
+    # The outbox uniqueness constraint prevents a duplicate delivery.
+    replayed = client.post("/api/v1/investigations", json=investigation, headers=headers)
+    assert replayed.status_code == 201
+    assert replayed.json()["inserted"] is False
+    assert replayed.json()["notification_deliveries_queued"] == 0
+    assert len(enqueue_attempts) == 2
+
     deliveries = client.get("/api/v1/notifications/deliveries", headers=headers)
     assert deliveries.status_code == 200
     assert len(deliveries.json()["deliveries"]) == 1
