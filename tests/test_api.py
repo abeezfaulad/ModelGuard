@@ -815,6 +815,33 @@ def test_notification_destinations_are_encrypted_workspace_scoped_and_auto_enque
     )
     assert reenabled.status_code == 404
 
+    # Destination IDs remain reserved because historical outbox rows reference
+    # them. Re-provisioning requires a fresh ID and secret.
+    duplicate = client.post(
+        "/api/v1/notifications/destinations",
+        headers=headers,
+        json={
+            "destination_id": "ops", "name": "Operations replacement",
+            "endpoint_url": "https://hooks.example.com/ingest",
+            "secret": "replacement-secret-material-that-is-long-enough",
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert duplicate.status_code == 409
+    replacement = client.post(
+        "/api/v1/notifications/destinations",
+        headers=headers,
+        json={
+            "destination_id": "ops-v2", "name": "Operations replacement",
+            "endpoint_url": "https://hooks.example.com/ingest",
+            "secret": "replacement-secret-material-that-is-long-enough",
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert replacement.status_code == 201
+
 
 def test_notification_destination_rejects_non_allowlisted_host(tmp_path, monkeypatch):
     import base64
