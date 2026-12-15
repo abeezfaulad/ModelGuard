@@ -1670,16 +1670,32 @@ def create_app(
                 candidate_sample_size=payload.candidate_sample_size,
                 minimum_sample_size=payload.minimum_sample_size,
             )
+            decision_context = {
+                "evidence_source": "caller_supplied_metrics",
+                "candidate_sample_size": payload.candidate_sample_size,
+                "minimum_sample_size": payload.minimum_sample_size,
+                "constraints": {
+                    name: {
+                        "minimum": rule.minimum,
+                        "maximum": rule.maximum,
+                        "higher_is_better": rule.higher_is_better,
+                        "max_regression": rule.max_regression,
+                    }
+                    for name, rule in constraints.items()
+                },
+            }
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, status=result.status,
                 reasons=result.reasons, comparisons=result.comparisons,
+                decision_context=decision_context,
                 validated_by=principal.credential_id,
             )
         except (ValueError, TypeError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
                 "reasons": result.reasons, "comparisons": result.comparisons,
+                "decision_context": decision_context,
                 "deployment_authorized": False}
 
     @app.post("/api/v1/lifecycle/canary/check", status_code=201)
