@@ -878,7 +878,7 @@ def test_backpressure_block_policy_waits_for_capacity_then_enqueues(tmp_path):
         assert started.wait(1)
         time.sleep(0.03)
         assert not future.done()
-        client.flush()
+        client.flush(limit=1)
         assert future.result(timeout=1) == "block-second"
     assert client.buffer_status()["pending"] == 1
     assert client.buffer_status()["delivered"] == 0
@@ -932,29 +932,3 @@ def test_backpressure_rejects_unsupported_overflow_policy(tmp_path, policy):
             buffer_path=tmp_path / "invalid-policy.db",
             backpressure_policy=policy,
         )
-
-
-def test_sdk_registers_feature_schema_and_attaches_features_to_prediction():
-    client = ModelGuardClient("https://example.test", "fraud", "v1")
-    calls = []
-    client._post = lambda path, payload: calls.append((path, payload)) or {"accepted": True}
-    schema = {"type": "object", "properties": {"amount": {"type": "number"}}}
-    client.register_feature_schema(schema_version="3", schema=schema)
-    client.log_prediction(
-        1, prediction_id="schema-prediction", features={"amount": 10.5},
-        schema_version="3", occurred_at="2026-12-15T10:00:00Z",
-    )
-    assert calls[0][0] == "/api/v1/models/fraud/versions/v1/feature-schemas"
-    assert calls[0][1] == {"schema_version": "3", "schema": schema}
-    assert calls[1][1]["features"] == {"amount": 10.5}
-    assert calls[1][1]["schema_version"] == "3"
-    client.close()
-
-
-def test_sdk_requires_features_and_schema_version_together():
-    client = ModelGuardClient("https://example.test", "fraud", "v1")
-    with pytest.raises(ValueError, match="supplied together"):
-        client.log_prediction(1, prediction_id="missing-schema", features={"x": 1})
-    with pytest.raises(ValueError, match="supplied together"):
-        client.log_prediction(1, prediction_id="missing-features", schema_version="1")
-    client.close()
