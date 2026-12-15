@@ -165,11 +165,6 @@ class RetrainingAuthorizationIn(BaseModel):
     model_id: str = Field(min_length=1, max_length=200)
     model_version: str = Field(min_length=1, max_length=100)
     investigation_id: str = Field(min_length=1, max_length=200)
-    policy_id: str = Field(min_length=1, max_length=100)
-    policy_version: str = Field(min_length=1, max_length=100)
-    enabled: bool = False
-    min_labeled_samples: int = Field(ge=1, le=1000000)
-    cooldown_seconds: int = Field(default=86400, ge=0, le=31536000)
 
 
 class LifecycleApprovalIn(BaseModel):
@@ -212,6 +207,11 @@ def create_app(
     oidc_issuer: str | None = None,
     oidc_audience: str | None = None,
     oidc_jwks_url: str | None = None,
+    retraining_policy_id: str = "deployment-managed",
+    retraining_policy_version: str = "1",
+    retraining_policy_enabled: bool = False,
+    retraining_min_labeled_samples: int = 30,
+    retraining_cooldown_seconds: int = 86400,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
@@ -244,6 +244,15 @@ def create_app(
     store = SQLiteEventStore(database)
     lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
     lifecycle_ledger = LifecycleLedger(lifecycle_database)
+    # Lifecycle policy is deployment-owned, frozen for this app process, and never
+    # accepted from an authorization request. Change its version when changing values.
+    retraining_policy = RetrainingPolicy(
+        policy_id=retraining_policy_id,
+        version=retraining_policy_version,
+        enabled=retraining_policy_enabled,
+        min_labeled_samples=retraining_min_labeled_samples,
+        cooldown_seconds=retraining_cooldown_seconds,
+    )
     store.create_workspace(workspace_id=workspace_id, name=workspace_name, created_at=_now())
     if expected_key is not None:
         store.upsert_bootstrap_credential(
@@ -1434,18 +1443,13 @@ def create_app(
             performance = evidence.get("performance", {})
             performance_state = performance.get("decision_state", "unknown")
             labeled_samples = performance.get("labeled_count", 0)
-            policy = RetrainingPolicy(
-                policy_id=payload.policy_id, version=payload.policy_version,
-                enabled=payload.enabled, min_labeled_samples=payload.min_labeled_samples,
-                cooldown_seconds=payload.cooldown_seconds,
-            )
             last_approved = lifecycle_ledger.last_approved_retraining_at(
                 workspace_id=principal.workspace_id, model_id=payload.model_id,
             )
             result = lifecycle_ledger.authorize_retraining(
                 request_id=payload.request_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, investigation_id=payload.investigation_id,
-                requested_by=principal.credential_id, policy=policy,
+                requested_by=principal.credential_id, policy=retraining_policy,
                 investigation_status=investigation["status"],
                 performance_status=performance_state,
                 labeled_samples=labeled_samples,
