@@ -119,10 +119,21 @@ class EvidenceInvestigationIn(BaseModel):
     current_features: dict[str, Any]
 
 
-def create_app(database: str = "modelguard.db", *, api_key: str | None = None) -> FastAPI:
-    """Create an API app. Configure an API key before exposing it beyond localhost."""
-    store = SQLiteEventStore(database)
+def create_app(
+    database: str = "modelguard.db",
+    *,
+    api_key: str | None = None,
+    allow_unauthenticated: bool = False,
+) -> FastAPI:
+    """Create the API; unauthenticated operation requires an explicit unsafe opt-in."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
+    if expected_key is None and not allow_unauthenticated:
+        raise RuntimeError(
+            "ModelGuard API authentication is not configured. Set api_key or "
+            "MODELGUARD_API_KEY. For isolated tests only, explicitly set "
+            "allow_unauthenticated=True."
+        )
+    store = SQLiteEventStore(database)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
