@@ -14,8 +14,9 @@ from typing import Final
 ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     "owner": frozenset({
         "workspace:read", "workspace:admin", "model:read", "model:write",
-        "ingest:write", "monitor:read", "investigation:write", "audit:read",
+        "ingest:write", "monitor:read", "investigation:write", "audit:read", "notification:read", "notification:send",
         "credential:admin", "identity:admin", "retention:admin", "lifecycle:admin", "deployment:approve",
+        "notification:admin", "notification:read", "notification:send",
     }),
     "admin": frozenset({
         "workspace:read", "model:read", "model:write", "ingest:write",
@@ -31,7 +32,7 @@ ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
         "audit:read",
     }),
     "ingestor": frozenset({"workspace:read", "model:read", "ingest:write"}),
-    "reader": frozenset({"workspace:read", "model:read", "monitor:read"}),
+    "reader": frozenset({"workspace:read", "model:read", "monitor:read", "notification:read"}),
 }
 KEY_RE: Final[re.Pattern[str]] = re.compile(r"^mgk_([a-f0-9]{16})_([A-Za-z0-9_-]{32,})$")
 
