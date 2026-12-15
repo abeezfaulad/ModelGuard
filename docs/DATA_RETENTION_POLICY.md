@@ -1,10 +1,12 @@
 # Data retention and privacy policy contract
 
 **Status:** Workspace-scoped policy creation, manual expiry execution, legal holds and
-hash-linked security-audit records are implemented for prediction events and operational
-events. Automated scheduling, API listing/version selection, derived-artifact cleanup,
-backup expiry and a production privacy certification are not implemented. Expiry runs
-only when an authorized administrator explicitly invokes the apply endpoint.
+hash-linked security-audit records are implemented for prediction events, raw feature
+payloads and operational events. Raw feature expiry is independent: it clears only the
+stored feature payload while retaining the prediction event and its labels. Automated
+scheduling, API listing/version selection, derived-artifact cleanup, backup expiry and a
+production privacy certification are not implemented. Expiry runs only when an
+authorized administrator explicitly invokes the apply endpoint.
 
 ## Principles
 
@@ -31,7 +33,7 @@ duration is inferred from a UI default.
 | Data class | Required treatment |
 |---|---|
 | Prediction events | Configurable expiry; delete linked label revisions in the same transaction |
-| Raw feature payloads | Opt-in only; shortest separately configured expiry; redaction before storage |
+| Raw feature payloads | Opt-in only; independently configured expiry; expiry clears feature values but preserves event metadata; legal holds prevent clearing |
 | Delayed labels | Retain no longer than linked prediction unless a documented evaluation need applies |
 | Operational events | Configurable expiry independent of prediction retention |
 | Reference profiles | Explicit owner-controlled expiry; preserve only the minimum aggregate needed |
@@ -42,14 +44,16 @@ duration is inferred from a UI default.
 
 ## Deletion protocol
 
-The implemented prediction/operational expiry path performs the following transactionally:
+The implemented prediction, raw-feature and operational expiry paths perform the following transactionally:
 
 1. Resolve workspace and data-class scope server-side; never accept a caller-supplied
    workspace identifier as the sole authorization check.
 2. Evaluate policy version, expiry cutoff, legal holds, dependency references and actor
    permissions before mutation.
 3. Execute deletion atomically. For prediction deletion, remove dependent label revisions
-   in the same transaction and reject partial completion.
+   in the same transaction. For raw feature expiry, clear only `features_json` on eligible
+   prediction events; do not delete prediction events or labels. Legal holds exclude both
+   event deletion and feature clearing.
 4. Append a hash-linked audit event containing actor, workspace, policy/version, data
    class, cutoff, counts and a one-way digest of the deletion batch. Do not include
    deleted values, raw features, labels, tokens or direct personal identifiers.
@@ -74,6 +78,6 @@ The implemented prediction/operational expiry path performs the following transa
 ## Release gate
 
 Do not advertise automatic retention scheduling or broad privacy-compliant deletion.
-The current implementation covers only manually triggered prediction/operational event
-expiry in SQLite; derived records, exports, backups, legal requirements and scheduled
-worker recovery remain outside its verified scope.
+The current implementation covers only manually triggered prediction, raw-feature and
+operational expiry in SQLite; derived records, exports, backups, legal requirements and
+scheduled worker recovery remain outside its verified scope.

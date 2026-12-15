@@ -391,6 +391,20 @@ class ModelGuardClient:
             "metadata": metadata or {},
         })
 
+    def register_feature_schema(
+        self, *, schema_version: str, schema: dict[str, Any],
+    ) -> None:
+        """Register an immutable feature contract for this model version."""
+        self._ensure_open()
+        if not isinstance(schema_version, str) or not schema_version.strip():
+            raise ValueError("schema_version must be a non-empty string")
+        model_path = quote(self.model_name, safe="")
+        version_path = quote(self.model_version, safe="")
+        self._post(
+            f"/api/v1/models/{model_path}/versions/{version_path}/feature-schemas",
+            {"schema_version": schema_version, "schema": schema},
+        )
+
     def log_prediction(
         self,
         prediction: Any,
@@ -399,6 +413,8 @@ class ModelGuardClient:
         event_id: str | None = None,
         confidence: float | None = None,
         occurred_at: str | None = None,
+        features: dict[str, Any] | None = None,
+        schema_version: str | None = None,
     ) -> str:
         """Send prediction metadata; persist IDs to replay the same event across calls."""
         self._ensure_open()
@@ -410,6 +426,14 @@ class ModelGuardClient:
             raise ValueError("prediction_id must be a non-empty string")
         if not isinstance(event_id, str) or not event_id.strip():
             raise ValueError("event_id must be a non-empty string")
+        if (features is None) != (schema_version is None):
+            raise ValueError("features and schema_version must be supplied together")
+        if features is not None and not isinstance(features, dict):
+            raise ValueError("features must be an object")
+        if schema_version is not None and (
+            not isinstance(schema_version, str) or not schema_version.strip()
+        ):
+            raise ValueError("schema_version must be a non-empty string")
         payload = {
             "event_id": event_id,
             "model_id": self.model_name,
@@ -419,6 +443,9 @@ class ModelGuardClient:
             "prediction": prediction,
             "confidence": confidence,
         }
+        if features is not None:
+            payload["features"] = features
+            payload["schema_version"] = schema_version
         if self._buffer is not None:
             queue_id = "prediction:" + hashlib.sha256(event_id.encode("utf-8")).hexdigest()
             self._enqueue_telemetry(

@@ -59,10 +59,13 @@ traffic or automatically observe real serving metrics.
 - `POST /api/v1/retention/holds` places a prediction event on legal/incident hold.
 - `DELETE /api/v1/retention/holds/{event_id}` releases an active hold.
 
-The implemented classes are prediction events (with linked labels) and operational
-events. Security audit records, investigations, profiles, derived artifacts and backups
-are not removed by these policies. The apply operation is transactional with its
-hash-linked security audit append. It is manually invoked; no scheduler is included.
+The implemented classes are prediction events (with linked labels), raw feature payloads
+and operational events. Feature-payload expiry clears only the raw feature values from
+eligible prediction records; it preserves prediction metadata and linked labels. Active
+legal holds prevent both event deletion and feature clearing. Security audit records,
+investigations, profiles, derived artifacts and backups are not removed by these policies.
+The apply operation is transactional with its hash-linked security audit append. It is
+manually invoked; no scheduler is included.
 
 ## Console and current API coverage
 
