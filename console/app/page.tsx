@@ -49,6 +49,8 @@ export default function Home() {
   const [monitorResults, setMonitorResults] = useState<Record<string, unknown> | null>(null);
   const [investigationResults, setInvestigationResults] = useState<unknown>(null);
   const [auditEvents, setAuditEvents] = useState<unknown>(null);
+  const [alertResults, setAlertResults] = useState<unknown>(null);
+  const [alertId, setAlertId] = useState("");
   const [investigationPayload, setInvestigationPayload] = useState(JSON.stringify({
     investigation_id: "investigation-001", model_id: "risk", model_version: "1",
     policy_id: "production", policy_version: "1", profile_id: "production-reference",
@@ -175,6 +177,31 @@ export default function Home() {
     } finally { setMonitorBusy(false); }
   };
 
+  const loadAlerts = async () => {
+    if (!connected || !monitorModelId.trim() || !monitorVersion.trim()) return;
+    setMonitorBusy(true);
+    try {
+      const data = await api(`${monitoringBase()}/alerts?limit=100`, key, workspace);
+      setAlertResults(data);
+    } catch (error) {
+      setAlertResults({ error: error instanceof Error ? error.message : "Request failed" });
+    } finally { setMonitorBusy(false); }
+  };
+
+  const acknowledgeAlert = async () => {
+    if (!connected || !alertId.trim()) return;
+    setMonitorBusy(true);
+    try {
+      await api(`${monitoringBase()}/alerts/${encodeURIComponent(alertId)}/acknowledge`, key, workspace, { method: "POST" });
+      setAlertId("");
+      await loadAlerts();
+      setStatus("Alert acknowledged and audit event recorded.");
+    } catch (error) {
+      setAlertResults({ error: error instanceof Error ? error.message : "Acknowledgement failed" });
+      setMonitorBusy(false);
+    }
+  };
+
   return (
     <main className="shell">
       <aside className="sidebar">
@@ -186,6 +213,7 @@ export default function Home() {
           <a href="#registry">Model registry</a>
           <a href="#monitoring">Monitoring</a>
           <a href="#investigations">Investigations</a>
+          <a href="#alerts">Alerts</a>
           <a href="#retention">Data retention</a>
           <a href="#lifecycle">Lifecycle gates</a>
           <a href="#governance">Governance</a>
@@ -263,6 +291,20 @@ export default function Home() {
           {monitorResults && <div className="evidence-output"><div className="subsection-heading"><h3>Monitoring evidence</h3><span className="privacy-note">Each endpoint reports its own evidence status.</span></div><pre>{JSON.stringify(monitorResults,null,2)}</pre></div>}
           {investigationResults !== null && <div className="evidence-output"><h3>Investigation history</h3><pre>{JSON.stringify(investigationResults,null,2)}</pre></div>}
           {auditEvents !== null && <div className="evidence-output"><h3>Model audit history</h3><pre>{JSON.stringify(auditEvents,null,2)}</pre></div>}
+        </section>
+
+        <section id="alerts" className="panel operation-panel">
+          <div className="eyebrow">ALERT CENTER / HUMAN ACKNOWLEDGEMENT</div><h2>Investigation alerts</h2>
+          <p className="section-copy">Warnings and degraded investigation outcomes create durable, model-version-scoped alerts. Insufficient evidence does not create a healthy or failure alert. Acknowledgement is an auditable operator action; it does not resolve the underlying condition.</p>
+          <div className="action-row">
+            <button disabled={!connected || monitorBusy} onClick={()=>void loadAlerts()}>{monitorBusy ? "Loading…" : "Load alerts"}</button>
+          </div>
+          {alertResults !== null && <div className="evidence-output"><h3>Alert events</h3><pre>{JSON.stringify(alertResults,null,2)}</pre></div>}
+          <div className="monitor-grid">
+            <label>Alert ID to acknowledge<input value={alertId} onChange={e=>setAlertId(e.target.value)} placeholder="alert identifier" /></label>
+          </div>
+          <button disabled={!connected || monitorBusy || !alertId.trim()} onClick={()=>void acknowledgeAlert()}>Acknowledge alert</button>
+          <p className="privacy-note">Acknowledgement is idempotent for the same actor. A different actor cannot overwrite an existing acknowledgement.</p>
         </section>
 
         <section id="investigations" className="panel operation-panel">
