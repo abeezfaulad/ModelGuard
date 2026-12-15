@@ -5,6 +5,7 @@ import os
 import re
 import hashlib
 import time
+import sqlite3
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -484,6 +485,15 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/ready")
+    def ready() -> dict[str, str]:
+        try:
+            store.health_check()
+            lifecycle_ledger.health_check()
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="storage is not ready") from exc
+        return {"status": "ready"}
 
     @app.post("/api/v1/models", status_code=201)
     def register_model(payload: ModelIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
