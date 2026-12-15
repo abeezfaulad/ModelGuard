@@ -63,6 +63,7 @@ class LabelIn(BaseModel):
     label: Any
     observed_at: str = Field(min_length=1, max_length=64)
     source: str = Field(default="ground-truth", min_length=1, max_length=200)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class ReferenceProfileIn(BaseModel):
@@ -432,6 +433,8 @@ def create_app(
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         try:
             inserted = store.attach_label(**data)
+        except EventConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
