@@ -104,7 +104,7 @@ class NotificationService:
             raise NotificationConfigurationError("backoff_seconds must be between 1 and 3600")
         stamp=now()
         with self.db:
-            self.db.execute("INSERT INTO notification_destinations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO notification_destinations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (destination_id,workspace_id,name,endpoint_url,self._encrypt(secret),int(enabled),
                  minimum_severity,max_attempts,backoff_seconds,stamp,actor,stamp))
 
