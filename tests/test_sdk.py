@@ -878,7 +878,7 @@ def test_backpressure_block_policy_waits_for_capacity_then_enqueues(tmp_path):
         assert started.wait(1)
         time.sleep(0.03)
         assert not future.done()
-        client.flush()
+        client.flush(limit=1)
         assert future.result(timeout=1) == "block-second"
     assert client.buffer_status()["pending"] == 1
     assert client.buffer_status()["delivered"] == 0
