@@ -220,7 +220,10 @@ class NotificationService:
                                           row["payload_json"],row["delivery_id"])
                 if 200<=status<300:
                     self._finish(row,True,status,receipt,None); counts["delivered"]+=1
-                else: raise RuntimeError(f"webhook returned HTTP {status}")
+                else:
+                    terminal=row["attempt_count"]+1>=row["max_attempts"]
+                    self._finish(row,False,status,receipt,f"webhook returned HTTP {status}",terminal)
+                    counts["failed" if terminal else "retried"]+=1
             except Exception as exc:
                 terminal=row["attempt_count"]+1>=row["max_attempts"]
                 msg=str(exc)
