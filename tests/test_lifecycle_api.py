@@ -482,12 +482,12 @@ def test_api_candidate_and_canary_gates_reject_invalid_numeric_types(tmp_path):
 
     infinite_latency = client.post(
         "/api/v1/lifecycle/canary/check",
-        headers=headers,
-        json={
-            "deployment_id": "infinite-latency-policy", "model_id": "risk",
-            "minimum_requests": 10, "maximum_error_rate": 0.02,
-            "maximum_p95_latency_ms": float("inf"), "maximum_regression": 0.05,
-            "requests": 10, "errors": 0, "p95_latency_ms": 10, "regression": 0,
-        },
+        headers={**headers, "Content-Type": "application/json"},
+        content=(
+            '{"deployment_id":"infinite-latency-policy","model_id":"risk",'
+            '"minimum_requests":10,"maximum_error_rate":0.02,'
+            '"maximum_p95_latency_ms":1e309,"maximum_regression":0.05,'
+            '"requests":10,"errors":0,"p95_latency_ms":10,"regression":0}'
+        ),
     )
     assert infinite_latency.status_code == 422
