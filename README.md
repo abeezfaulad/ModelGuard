@@ -74,7 +74,7 @@ export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
 uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-**Security warning:** the API now refuses to start unless `api_key` or `MODELGUARD_API_KEY` is configured. Unauthenticated operation is available only through the explicit `allow_unauthenticated=True` development/test opt-in and must never be exposed to a network. Production identity, RBAC and workspace isolation are not implemented.
+**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service API keys, role permissions, revocation, expiry and API-boundary workspace isolation are implemented. This is not yet human identity/SSO, and the local SQLite deployment is not yet qualified for production multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters and keep the API bound to localhost until deployment hardening is complete.
 
 ### Python SDK
 
@@ -194,6 +194,15 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 - The historical local prototype has not been recovered or reconciled with this repository.
 
 See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), and [the threat model](docs/THREAT_MODEL.md).
+
+
+### Service identities and workspace access
+
+The configured `MODELGUARD_API_KEY` is the owner-level bootstrap credential for the configured workspace. Use it to issue scoped service credentials; generated secrets are returned once and only their SHA-256 digests are persisted.
+
+Available service roles are `owner`, `admin`, `operator`, `analyst`, `ingestor`, and `reader`. Create and revoke credentials through the authenticated `/api/v1/security/api-keys` endpoints. An owner can create a workspace through `POST /api/v1/workspaces`; the response contains a one-time initial administrator key for that workspace. Model listing and model-bound API operations are restricted to the credential's workspace, and foreign model references return 404.
+
+This is machine/service credential RBAC, not human login. Do not share a bootstrap key with applications. Issue a separate least-privilege key per integration, rotate/revoke compromised keys, and keep all keys in a secret manager. Workspace isolation currently applies at the API boundary; SQLite remains a local single-process deployment profile, model identifiers are globally unique, and external audit anchoring, OIDC/MFA and production multi-tenant qualification remain outstanding. SQLite-backed fixed-window API limits apply per credential and to unauthenticated client IPs; these do not replace edge abuse controls. Credential and workspace lifecycle events are recorded in a separate workspace-scoped hash-linked security audit ledger. See [the security guide](docs/SECURITY.md).
 
 ## License
 

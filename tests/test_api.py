@@ -1,7 +1,12 @@
+import sqlite3
+
 import pytest
 
 
-def _test_client(database, key="secret"):
+TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
+
+
+def _test_client(database, key=TEST_API_KEY):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
@@ -26,7 +31,7 @@ def _register_model(client, headers):
 
 def test_model_registry_prediction_ingestion_and_delayed_label(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     registry = client.get("/api/v1/models", headers=headers)
     assert registry.status_code == 200
@@ -53,18 +58,19 @@ def test_model_registry_prediction_ingestion_and_delayed_label(tmp_path):
 
 def test_prediction_requires_registered_model_version(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     event = {
         "event_id": "evt-1", "model_id": "fraud", "model_version": "unknown",
         "prediction_id": "pred-1", "occurred_at": "2026-12-11T10:00:00Z",
         "prediction": 1,
     }
-    assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 409
+    # Unknown and foreign-workspace model identities are deliberately indistinguishable.
+    assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 404
 
 
 def test_registry_rejects_conflicting_model_identity(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.post(
         "/api/v1/models",
@@ -81,7 +87,7 @@ def test_api_rejects_missing_credentials(tmp_path):
 
 def test_monitoring_performance_window_respects_label_as_of_and_reports_sufficiency(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     event = {
         "event_id": "evt-window", "model_id": "fraud", "model_version": "1",
@@ -123,7 +129,7 @@ def test_monitoring_performance_window_respects_label_as_of_and_reports_sufficie
 
 def test_monitoring_performance_requires_timezone_aware_window(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.get(
         "/api/v1/models/fraud/versions/1/monitoring/performance",
@@ -139,7 +145,7 @@ def test_monitoring_performance_requires_timezone_aware_window(tmp_path):
 
 def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     for index, (prediction, label) in enumerate([(0, 0), (1, 1), (2, 2)]):
         event = {
@@ -173,7 +179,7 @@ def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
 
 def test_monitoring_performance_distinguishes_unknown_version_from_empty_window(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.get(
         "/api/v1/models/fraud/versions/does-not-exist/monitoring/performance",
@@ -185,6 +191,7 @@ def test_monitoring_performance_distinguishes_unknown_version_from_empty_window(
         headers=headers,
     )
     assert response.status_code == 404
+
 
 def test_api_refuses_to_start_without_authentication_by_default(tmp_path, monkeypatch):
     pytest.importorskip("fastapi")
@@ -206,3 +213,261 @@ def test_unauthenticated_mode_requires_explicit_opt_in(tmp_path, monkeypatch):
         str(tmp_path / "events.db"), allow_unauthenticated=True,
     ))
     assert client.get("/api/v1/models").status_code == 200
+
+
+def test_scoped_api_key_role_permissions_and_revocation(tmp_path):
+    client = _test_client(tmp_path / "security.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, owner)
+
+    issued = client.post(
+        "/api/v1/security/api-keys",
+        json={"role": "ingestor"},
+        headers=owner,
+    )
+    assert issued.status_code == 201
+    body = issued.json()
+    key = body["api_key"]
+    credential_id = body["credential_id"]
+    ingestor = {"Authorization": f"Bearer {key}"}
+
+    # A scoped ingestor can submit telemetry for its workspace but cannot
+    # mutate the model registry or mint further credentials.
+    event = {
+        "event_id": "evt-ingestor", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "pred-ingestor", "occurred_at": "2026-12-11T10:00:00Z",
+        "prediction": 1,
+    }
+    assert client.post("/api/v1/predictions", json=event, headers=ingestor).status_code == 200
+    assert client.post(
+        "/api/v1/models",
+        json={"model_id": "blocked", "display_name": "Blocked"},
+        headers=ingestor,
+    ).status_code == 403
+    assert client.post(
+        "/api/v1/security/api-keys", json={"role": "owner"}, headers=ingestor,
+    ).status_code == 403
+
+    revoked = client.delete(
+        f"/api/v1/security/api-keys/{credential_id}", headers=owner,
+    )
+    assert revoked.status_code == 200
+    assert client.get("/api/v1/models", headers=ingestor).status_code == 401
+
+
+def test_workspace_isolation_hides_foreign_models_and_filters_registry(tmp_path):
+    client = _test_client(tmp_path / "workspaces.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    created = client.post(
+        "/api/v1/workspaces",
+        json={"workspace_id": "team-b", "name": "Team B"},
+        headers=owner,
+    )
+    assert created.status_code == 201
+    team_b_key = created.json()["initial_admin_api_key"]
+    team_b = {"Authorization": f"Bearer {team_b_key}"}
+
+    model = client.post(
+        "/api/v1/models",
+        json={"model_id": "team-b-model", "display_name": "Team B model"},
+        headers=team_b,
+    )
+    assert model.status_code == 201
+    assert [item["model_id"] for item in client.get("/api/v1/models", headers=team_b).json()["models"]] == ["team-b-model"]
+    assert client.get("/api/v1/models/team-b-model/predictions/nope/label", headers=owner).status_code == 404
+    assert client.get("/api/v1/models", headers=owner).json()["models"] == []
+
+
+def test_api_key_secret_is_not_persisted_in_plaintext(tmp_path):
+    from modelguard.storage import SQLiteEventStore
+
+    database = tmp_path / "hashed-keys.db"
+    client = _test_client(database)
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    response = client.post(
+        "/api/v1/security/api-keys",
+        json={"role": "reader"},
+        headers=owner,
+    )
+    assert response.status_code == 201
+    plaintext = response.json()["api_key"]
+    store = SQLiteEventStore(database)
+    try:
+        rows = store._connection.execute(
+            "SELECT key_hash FROM api_credentials"
+        ).fetchall()
+        assert plaintext not in [row["key_hash"] for row in rows]
+        assert all(len(row["key_hash"]) == 64 for row in rows)
+    finally:
+        store.close()
+
+
+def test_expired_api_key_cannot_authenticate(tmp_path):
+    client = _test_client(tmp_path / "expired.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    issued = client.post(
+        "/api/v1/security/api-keys",
+        json={"role": "reader", "expires_at": "2000-01-01T00:00:00Z"},
+        headers=owner,
+    )
+    assert issued.status_code == 422
+
+
+def test_admin_cannot_revoke_higher_privilege_owner_credential(tmp_path):
+    client = _test_client(tmp_path / "credential-hierarchy.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    issued_owner = client.post(
+        "/api/v1/security/api-keys", json={"role": "owner"}, headers=owner,
+    )
+    assert issued_owner.status_code == 201
+    owner_id = issued_owner.json()["credential_id"]
+
+    issued_admin = client.post(
+        "/api/v1/security/api-keys", json={"role": "admin"}, headers=owner,
+    )
+    assert issued_admin.status_code == 201
+    admin = {"Authorization": f"Bearer {issued_admin.json()['api_key']}"}
+    response = client.delete(
+        f"/api/v1/security/api-keys/{owner_id}", headers=admin,
+    )
+    assert response.status_code == 403
+
+
+def test_model_id_cannot_be_claimed_by_another_workspace(tmp_path):
+    client = _test_client(tmp_path / "model-collision.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, owner)
+    created = client.post(
+        "/api/v1/workspaces",
+        json={"workspace_id": "other", "name": "Other"},
+        headers=owner,
+    )
+    other = {"Authorization": f"Bearer {created.json()['initial_admin_api_key']}"}
+    response = client.post(
+        "/api/v1/models",
+        json={"model_id": "fraud", "display_name": "Fraud detector"},
+        headers=other,
+    )
+    assert response.status_code == 409
+
+
+def test_security_credential_events_are_audited_and_chain_verifies(tmp_path):
+    client = _test_client(tmp_path / "security-audit.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    issued = client.post(
+        "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
+    )
+    assert issued.status_code == 201
+    credential_id = issued.json()["credential_id"]
+    revoked = client.delete(
+        f"/api/v1/security/api-keys/{credential_id}", headers=owner,
+    )
+    assert revoked.status_code == 200
+
+    events = client.get("/api/v1/security/audit", headers=owner)
+    assert events.status_code == 200
+    actions = [event["action"] for event in events.json()["events"]]
+    assert actions == ["credential.revoked", "credential.created"]
+    verified = client.get("/api/v1/security/audit/verify", headers=owner)
+    assert verified.status_code == 200
+    assert verified.json()["valid"] is True
+
+
+def test_security_audit_events_are_append_only(tmp_path):
+    from modelguard.storage import SQLiteEventStore
+
+    database = tmp_path / "security-audit-immutable.db"
+    client = _test_client(database)
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    response = client.post(
+        "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
+    )
+    assert response.status_code == 201
+
+    store = SQLiteEventStore(database)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            store._connection.execute(
+                "UPDATE security_audit_events SET action = 'forged' WHERE audit_id = 1"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            store._connection.execute(
+                "DELETE FROM security_audit_events WHERE audit_id = 1"
+            )
+    finally:
+        store.close()
+
+
+def test_authenticated_api_requests_are_rate_limited_per_credential(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    client = TestClient(create_app(
+        str(tmp_path / "rate-limit.db"),
+        api_key=TEST_API_KEY,
+        rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+    ))
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    assert client.get("/api/v1/models", headers=headers).status_code == 200
+    assert client.get("/api/v1/models", headers=headers).status_code == 200
+    limited = client.get("/api/v1/models", headers=headers)
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) >= 1
+
+
+def test_unauthenticated_api_requests_are_rate_limited_by_client_ip(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    client = TestClient(create_app(
+        str(tmp_path / "unauth-rate-limit.db"),
+        api_key=TEST_API_KEY,
+        unauthenticated_rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+    ))
+    assert client.get("/api/v1/models").status_code == 401
+    assert client.get("/api/v1/models").status_code == 401
+    assert client.get("/api/v1/models").status_code == 429
+
+
+def test_rate_limit_configuration_rejects_invalid_values(tmp_path):
+    pytest.importorskip("fastapi")
+    from modelguard.api import create_app
+
+    with pytest.raises(ValueError, match="positive integers"):
+        create_app(
+            str(tmp_path / "bad-rate-limit.db"),
+            api_key=TEST_API_KEY,
+            rate_limit_requests=0,
+        )
+
+
+def test_generated_api_key_is_verified_against_its_credential_id(tmp_path):
+    client = _test_client(tmp_path / "key-id-verification.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    issued = client.post(
+        "/api/v1/security/api-keys", json={"role": "reader"}, headers=owner,
+    )
+    assert issued.status_code == 201
+    key = issued.json()["api_key"]
+    assert client.get("/api/v1/models", headers={"Authorization": f"Bearer {key}"}).status_code == 200
+
+    prefix, credential_id, secret = key.split("_", 2)
+    replacement = "A" if secret[-1] != "A" else "B"
+    tampered = f"{prefix}_{credential_id}_{secret[:-1]}{replacement}"
+    assert client.get(
+        "/api/v1/models", headers={"Authorization": f"Bearer {tampered}"},
+    ).status_code == 401
+
+
+def test_api_rejects_short_bootstrap_secret(tmp_path):
+    pytest.importorskip("fastapi")
+    from modelguard.api import create_app
+
+    with pytest.raises(ValueError, match="at least 32 characters"):
+        create_app(str(tmp_path / "weak-bootstrap.db"), api_key="short-secret")

@@ -1,7 +1,10 @@
 import pytest
 
 
-def _test_client(database, key="secret"):
+TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
+
+
+def _test_client(database, key=TEST_API_KEY):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
@@ -53,7 +56,7 @@ def _post_label(client, headers, *, prediction_id, label, model="fraud"):
 
 def test_regression_and_confidence_monitoring_end_to_end(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
 
     for index, (prediction, label, confidence) in enumerate([
@@ -84,7 +87,7 @@ def test_regression_and_confidence_monitoring_end_to_end(tmp_path):
 
 def test_regression_monitoring_requires_numeric_finite_evidence(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     model = client.post(
         "/api/v1/models", json={"model_id": "reg", "display_name": "Regressor"},
         headers=headers,
@@ -113,7 +116,7 @@ def test_regression_monitoring_requires_numeric_finite_evidence(tmp_path):
 
 def test_reference_profile_drift_operations_and_investigation_workflow(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
 
     profile = {
@@ -210,7 +213,7 @@ def test_reference_profile_drift_operations_and_investigation_workflow(tmp_path)
 
 def test_operational_events_are_idempotent_and_bound_error_code_length(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     event = {
         "event_id": "ops-idem", "model_id": "fraud", "model_version": "1",
@@ -229,7 +232,7 @@ def test_operational_events_are_idempotent_and_bound_error_code_length(tmp_path)
 
 def test_reference_profile_rejects_unhashable_categorical_categories(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.post(
         "/api/v1/models/fraud/versions/1/reference-profiles",
@@ -250,7 +253,7 @@ def test_reference_profile_rejects_unhashable_categorical_categories(tmp_path):
 
 def test_operational_event_timestamp_must_be_timezone_aware(tmp_path):
     client = _test_client(tmp_path / "events.db")
-    headers = {"Authorization": "Bearer secret"}
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     response = client.post(
         "/api/v1/operational-events",
