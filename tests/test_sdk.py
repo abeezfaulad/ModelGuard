@@ -471,3 +471,175 @@ def test_sdk_does_not_replace_explicit_empty_idempotency_values(monkeypatch):
     with pytest.raises(ValueError, match="idempotency_key"):
         client.log_label("pred-1", 0, idempotency_key="")
 
+
+
+
+def test_buffered_sdk_queues_prediction_until_flush_and_marks_server_ack(monkeypatch, tmp_path):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "outbox.db",
+    )
+    sent = []
+    client._post = lambda path, payload: sent.append((path, payload)) or {"accepted": True}
+    prediction_id = client.log_prediction(
+        1, prediction_id="pred-buffered", occurred_at="2026-12-15T10:00:00Z",
+    )
+    assert prediction_id == "pred-buffered"
+    assert sent == []
+    assert client.buffer_status()["pending"] == 1
+
+    result = client.flush()
+    assert result["sent"] == 1
+    assert result["pending"] == 0
+    assert result["delivered"] == 1
+    assert sent[0][1]["event_id"] == "pred-buffered"
+    client.close()
+
+
+def test_buffered_sdk_retries_transient_http_failure_and_replays_same_payload(monkeypatch, tmp_path):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "outbox.db",
+        retry_attempts=0, retry_backoff=0, max_retry_backoff=0,
+    )
+    calls = []
+
+    def send(path, payload):
+        calls.append((path, dict(payload)))
+        if len(calls) == 1:
+            from modelguard.sdk import ModelGuardAPIError
+            raise ModelGuardAPIError(503, retryable=True)
+        return {"accepted": True}
+
+    client._post = send
+    client.log_prediction(1, prediction_id="pred-buffered", occurred_at="2026-12-15T10:00:00Z")
+    first = client.flush()
+    second = client.flush()
+    assert first["retried"] == 1
+    assert first["pending"] == 1
+    assert second["sent"] == 1
+    assert calls[0] == calls[1]
+    client.close()
+
+
+def test_buffered_sdk_dead_letters_permanent_http_errors_and_allows_requeue(monkeypatch, tmp_path):
+    from modelguard.sdk import ModelGuardAPIError
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "outbox.db",
+    )
+    calls = []
+    client._post = lambda path, payload: (
+        calls.append((path, payload)) or (_ for _ in ()).throw(
+            ModelGuardAPIError(400, retryable=False)
+        )
+    )
+    client.log_label(
+        "pred-1", 0, observed_at="2026-12-15T10:00:00Z", idempotency_key="label-1",
+    )
+    result = client.flush()
+    assert result["dead_lettered"] == 1
+    item = client.dead_letters()[0]
+    assert item["queue_id"].startswith("label:")
+    assert len(item["queue_id"]) == len("label:") + 64
+    client.requeue_dead_letter(item["queue_id"])
+    assert client.buffer_status()["pending"] == 1
+    client.close()
+
+
+def test_buffered_sdk_requires_explicit_buffer_configuration(tmp_path):
+    client = ModelGuardClient("https://example.test", "fraud", "v1")
+    with pytest.raises(RuntimeError, match="buffer_path"):
+        client.flush()
+
+
+
+def test_buffered_sdk_honors_capped_retry_after_hint(monkeypatch, tmp_path):
+    from modelguard.sdk import ModelGuardAPIError
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "outbox.db",
+        retry_attempts=0, retry_backoff=0.1, max_retry_backoff=0.5,
+    )
+    monkeypatch.setattr("modelguard.buffer.time.time", lambda: 1000.0)
+    client._post = lambda path, payload: (_ for _ in ()).throw(
+        ModelGuardAPIError(429, retryable=True, retry_after_seconds=30.0)
+    )
+    client.log_prediction(
+        1, prediction_id="pred-retry-after", occurred_at="2026-12-15T00:00:00Z",
+    )
+    result = client.flush()
+    assert result["retried"] == 1
+    row = client._buffer._connection.execute(
+        "SELECT next_attempt_at FROM telemetry_outbox WHERE state='pending'",
+    ).fetchone()
+    assert row["next_attempt_at"] == 1000.5
+    client.close()
+
+
+
+def test_buffered_sdk_binds_database_to_endpoint_model_and_workspace(tmp_path):
+    from modelguard.buffer import BufferScopeError
+
+    path = tmp_path / "scoped-outbox.db"
+    original = ModelGuardClient(
+        "https://one.example", "fraud", "v1",
+        api_key="first-token", workspace_id="risk-workspace", buffer_path=path,
+    )
+    original.close()
+    with pytest.raises(BufferScopeError):
+        ModelGuardClient(
+            "https://two.example", "fraud", "v1",
+            api_key="first-token", workspace_id="risk-workspace", buffer_path=path,
+        )
+    with pytest.raises(BufferScopeError):
+        ModelGuardClient(
+            "https://one.example", "fraud", "v1",
+            api_key="first-token", workspace_id="other-workspace", buffer_path=path,
+        )
+
+
+def test_buffered_sdk_allows_token_rotation_with_same_workspace_binding(tmp_path):
+    path = tmp_path / "oidc-outbox.db"
+    first = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        api_key="oidc-token-one", workspace_id="risk-workspace", buffer_path=path,
+    )
+    first.close()
+    second = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        api_key="oidc-token-two", workspace_id="risk-workspace", buffer_path=path,
+    )
+    assert second.buffer_status()["records"] == 0
+    second.close()
+
+
+def test_buffered_sdk_rejects_credential_scope_change_without_workspace_binding(tmp_path):
+    from modelguard.buffer import BufferScopeError
+
+    path = tmp_path / "credential-outbox.db"
+    first = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        api_key="workspace-one-token", buffer_path=path,
+    )
+    first.close()
+    with pytest.raises(BufferScopeError):
+        ModelGuardClient(
+            "https://modelguard.example", "fraud", "v1",
+            api_key="workspace-two-token", buffer_path=path,
+        )
+
+
+def test_buffered_sdk_hashes_non_ascii_or_path_like_event_ids(tmp_path):
+    client = ModelGuardClient(
+        "https://modelguard.example", "fraud", "v1",
+        buffer_path=tmp_path / "unicode-outbox.db",
+    )
+    assert client.log_prediction(
+        1, prediction_id="预测/one", event_id="event/α",
+        occurred_at="2026-12-15T00:00:00Z",
+    ) == "预测/one"
+    assert client.buffer_status()["pending"] == 1
+    client.close()
