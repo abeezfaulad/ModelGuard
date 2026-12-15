@@ -5,10 +5,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import re
 import sqlite3
-import tempfile
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -26,7 +24,6 @@ class SQLiteEventStore:
     """Persist model identities, predictions and delayed labels in local SQLite."""
 
     def __init__(self, database: str | Path = ":memory:") -> None:
-        self._database_path = str(database)
         self._connection = sqlite3.connect(str(database), timeout=5.0, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._lock = RLock()
@@ -1287,41 +1284,6 @@ class SQLiteEventStore:
                 return {"valid": False, "event_count": len(rows), "broken_at": row["audit_id"]}
             previous_hash = row["entry_hash"]
         return {"valid": True, "event_count": len(rows), "broken_at": None}
-
-    def backup_to(self, destination: str | Path) -> Path:
-        """Create an integrity-checked, transactionally consistent SQLite backup.
-
-        The backup is written to a temporary file in the destination directory
-        and atomically replaces the destination only after SQLite's backup API
-        completes and PRAGMA integrity_check succeeds. This is a local backup
-        primitive, not an off-host backup or restore orchestration service.
-        """
-        target_path = Path(destination).expanduser().resolve()
-        if self._database_path != ":memory:" and target_path == Path(self._database_path).expanduser().resolve():
-            raise ValueError("backup destination must differ from the live database")
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path: Path | None = None
-        with self._lock:
-            try:
-                with tempfile.NamedTemporaryFile(
-                    prefix=f".{target_path.name}.", suffix=".backup",
-                    dir=target_path.parent, delete=False,
-                ) as temporary:
-                    temporary_path = Path(temporary.name)
-                backup_connection = sqlite3.connect(str(temporary_path), timeout=5.0)
-                try:
-                    self._connection.backup(backup_connection)
-                    result = backup_connection.execute("PRAGMA integrity_check").fetchone()
-                    if result is None or result[0] != "ok":
-                        raise sqlite3.DatabaseError("SQLite backup integrity check failed")
-                finally:
-                    backup_connection.close()
-                os.replace(temporary_path, target_path)
-                temporary_path = None
-                return target_path
-            finally:
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
 
     def close(self) -> None:
         with self._lock:
