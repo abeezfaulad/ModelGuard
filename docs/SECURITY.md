@@ -115,3 +115,8 @@ X-ModelGuard-Workspace: default
 Manage memberships with `GET /api/v1/identity/memberships` and revoke one with `DELETE /api/v1/identity/memberships?subject=<provider-subject>`. Only workspace owners/admins can manage memberships, and they cannot grant a role whose permissions exceed their own. Membership revocation takes effect on the next request. An identity with no active membership receives 401; a member lacking permission receives 403.
 
 This integration deliberately does not implement browser sessions or cookies, so it does not add a CSRF cookie-authentication surface. MFA/step-up authentication, group synchronization, SCIM, multi-issuer trust, OIDC discovery and human identity lifecycle automation remain future work.
+
+
+## API request-size boundary
+
+The API limits request bodies to 1 MiB by default, including chunked requests to `/api/v1/`. Set `MODELGUARD_MAX_REQUEST_BODY_BYTES` to a larger integer when legitimate feature payloads require it; values below 1024 bytes are rejected at startup. Keep this limit aligned with the reverse proxy or ingress limit. The API limit protects the application process but does not replace edge-level connection, timeout and rate controls.
