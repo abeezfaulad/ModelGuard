@@ -23,9 +23,13 @@ cannot override them. Drift-only or unknown performance evidence is not sufficie
 The cooldown is derived from the lifecycle ledger's previous approved request.
 
 A successful result is `eligible_for_approval`, not an executed training job.
-`POST /api/v1/lifecycle/retraining/{request_id}/approve` records a separate explicit
-approval and reason. The system does not start a training worker, construct a dataset,
-or launch MLflow. Those integrations remain unimplemented.
+`POST /api/v1/lifecycle/retraining/{request_id}/approve` requires a distinct principal
+from the requester, the same active deployment policy version, and a fresh cooldown
+check inside the approval transaction. This prevents self-approval and prevents two
+requests that were eligible before the first approval from both bypassing cooldown.
+Use a separate approver identity/credential; a shared credential cannot satisfy this
+separation-of-duties rule. The system does not start a training worker, construct a
+dataset, or launch MLflow. Those integrations remain unimplemented.
 
 ## Candidate validation
 
