@@ -746,3 +746,192 @@ def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     alerts = client.get("/api/v1/models/fraud/versions/1/alerts", headers=headers)
     assert alerts.status_code == 200
     assert alerts.json()["alerts"] == []
+
+
+def test_notification_destinations_are_encrypted_workspace_scoped_and_auto_enqueue(tmp_path, monkeypatch):
+    import base64
+    import os
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    client = _test_client(tmp_path / "notifications.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    service = client.app.state.notification_service
+    monkeypatch.setattr(service, "validate_url", lambda url: "hooks.example.com")
+
+    created = client.post(
+        "/api/v1/notifications/destinations",
+        headers=headers,
+        json={
+            "destination_id": "ops", "name": "Operations",
+            "endpoint_url": "https://hooks.example.com/ingest",
+            "secret": "test-secret-material-that-is-long-enough",
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["secret_stored_encrypted"] is True
+    destinations = client.get("/api/v1/notifications/destinations", headers=headers)
+    assert destinations.status_code == 200
+    assert len(destinations.json()["destinations"]) == 1
+    assert "secret" not in str(destinations.json()).lower()
+
+    _register_model(client, headers)
+    investigation = {
+        "investigation_id": "notification-auto-enqueue",
+        "model_id": "fraud", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "signals": {
+            "performance": "healthy", "drift": "drift_detected", "operations": "healthy",
+        },
+        "evidence_refs": [],
+    }
+    enqueue_attempts = []
+    original_enqueue = service.enqueue_alert
+
+    def track_enqueue(*args, **kwargs):
+        enqueue_attempts.append((args, kwargs))
+        return original_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(service, "enqueue_alert", track_enqueue)
+    response = client.post("/api/v1/investigations", json=investigation, headers=headers)
+    assert response.status_code == 201
+    assert response.json()["notification_deliveries_queued"] == 1
+    assert len(enqueue_attempts) == 1
+
+    # Replaying an already-persisted investigation retries the enqueue path.
+    # The outbox uniqueness constraint prevents a duplicate delivery.
+    replayed = client.post("/api/v1/investigations", json=investigation, headers=headers)
+    assert replayed.status_code == 201
+    assert replayed.json()["inserted"] is False
+    assert replayed.json()["notification_deliveries_queued"] == 0
+    assert len(enqueue_attempts) == 2
+
+    deliveries = client.get("/api/v1/notifications/deliveries", headers=headers)
+    assert deliveries.status_code == 200
+    assert len(deliveries.json()["deliveries"]) == 1
+    assert deliveries.json()["deliveries"][0]["status"] == "pending"
+
+    # Erasing a destination's credential retires it permanently. It must not
+    # remain visible or be re-enabled through the operator API.
+    deleted = client.delete("/api/v1/notifications/destinations/ops", headers=headers)
+    assert deleted.status_code == 200
+    retired = client.get("/api/v1/notifications/destinations", headers=headers)
+    assert retired.status_code == 200
+    assert retired.json()["destinations"] == []
+    reenabled = client.patch(
+        "/api/v1/notifications/destinations/ops",
+        headers=headers,
+        json={
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert reenabled.status_code == 404
+
+    # Destination IDs remain reserved because historical outbox rows reference
+    # them. Re-provisioning requires a fresh ID and secret.
+    duplicate = client.post(
+        "/api/v1/notifications/destinations",
+        headers=headers,
+        json={
+            "destination_id": "ops", "name": "Operations replacement",
+            "endpoint_url": "https://hooks.example.com/ingest",
+            "secret": "replacement-secret-material-that-is-long-enough",
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert duplicate.status_code == 409
+    replacement = client.post(
+        "/api/v1/notifications/destinations",
+        headers=headers,
+        json={
+            "destination_id": "ops-v2", "name": "Operations replacement",
+            "endpoint_url": "https://hooks.example.com/ingest",
+            "secret": "replacement-secret-material-that-is-long-enough",
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert replacement.status_code == 201
+
+
+def test_notification_destination_rejects_non_allowlisted_host(tmp_path, monkeypatch):
+    import base64
+    import os
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    monkeypatch.setenv("MODELGUARD_WEBHOOK_ALLOWED_HOSTS", "allowed.example.com")
+    client = _test_client(tmp_path / "notifications.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    response = client.post(
+        "/api/v1/notifications/destinations", headers=headers,
+        json={
+            "destination_id": "bad", "name": "Bad target",
+            "endpoint_url": "https://not-allowed.example.net/hook",
+            "secret": "test-secret-material-that-is-long-enough",
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_notification_worker_records_receipt_and_terminal_failure(tmp_path, monkeypatch):
+    import base64
+    import os
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    from modelguard.notifications import NotificationService
+
+    service = NotificationService(str(tmp_path / "worker.db"), allowed_hosts="hooks.example.com")
+    try:
+        monkeypatch.setattr(service, "validate_url", lambda url: "hooks.example.com")
+        service.create_destination(
+            "ws", "success", "Success", "https://hooks.example.com/hook",
+            "test-secret-material-that-is-long-enough", True, "warning", 2, 1, "admin",
+        )
+        service.enqueue_alert("ws", {"alert_id":"alert-ok","severity":"warning"})
+        monkeypatch.setattr(service, "_send", lambda *args: (202, "receipt-42"))
+        assert service.deliver_pending(1)["delivered"] == 1
+        receipt = service.list_deliveries("ws")[0]
+        assert receipt["status"] == "delivered"
+        assert receipt["receipt_id"] == "receipt-42"
+        assert receipt["response_status"] == 202
+
+        service.update_destination("ws", "success", False, "warning", 2, 1)
+        service.create_destination(
+            "ws", "failure", "Failure", "https://hooks.example.com/fail",
+            "test-secret-material-that-is-long-enough", True, "warning", 1, 1, "admin",
+        )
+        service.enqueue_alert("ws", {"alert_id":"alert-fail","severity":"warning"})
+        monkeypatch.setattr(service, "_send", lambda *args: (_ for _ in ()).throw(RuntimeError("connection refused")))
+        assert service.deliver_pending(1)["failed"] == 1
+        failed = next(x for x in service.list_deliveries("ws") if x["alert_id"] == "alert-fail")
+        assert failed["status"] == "failed"
+        assert failed["attempt_count"] == 1
+        assert service.retry_delivery("ws", failed["delivery_id"]) is True
+        reset = next(x for x in service.list_deliveries("ws") if x["alert_id"] == "alert-fail")
+        assert reset["status"] == "pending"
+        assert reset["attempt_count"] == 0
+
+        # Exhaust the retried attempt, retire the destination, and ensure
+        # operators cannot queue another delivery to an inactive target.
+        assert service.deliver_pending(1)["failed"] == 1
+        retired_failure = next(
+            x for x in service.list_deliveries("ws")
+            if x["alert_id"] == "alert-fail"
+        )
+        assert service.delete_destination("ws", "failure") is True
+        assert service.retry_delivery("ws", retired_failure["delivery_id"]) is False
+    finally:
+        service.close()

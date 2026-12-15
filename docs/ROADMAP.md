@@ -41,7 +41,7 @@ This is a target plan, not a claim that every capability exists.
 - [x] Initial investigation history and operational event persistence.
 - [x] Append-only audit history with SHA-256 hash chaining and verification endpoint (local SQLite trust boundary).
 - [ ] Trusted per-user actor identity and external immutable log export.
-- [ ] Outbound alert delivery and notification routing (email/webhook adapters, retry policy, delivery receipts and secret management).
+- [x] Workspace-scoped HTTPS webhook destinations, encrypted credentials, persistent outbox, bounded retry/backoff, delivery receipts and failure tracking; KMS integration and delivery SLOs remain open.
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and dataset construction.

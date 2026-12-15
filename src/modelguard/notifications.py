@@ -1,0 +1,268 @@
+"""Workspace-scoped encrypted webhook outbox and supervised delivery worker."""
+from __future__ import annotations
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import socket
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+except ImportError:
+    AESGCM = None
+
+def now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+class NotificationConfigurationError(ValueError):
+    pass
+
+class NotificationService:
+    def __init__(self, database, encryption_key=None, allowed_hosts=None):
+        self.key = encryption_key or os.getenv("MODELGUARD_NOTIFICATION_ENCRYPTION_KEY")
+        hosts = allowed_hosts if allowed_hosts is not None else os.getenv("MODELGUARD_WEBHOOK_ALLOWED_HOSTS", "")
+        self.allowed_hosts = frozenset(x.strip().lower().rstrip(".") for x in hosts.split(",") if x.strip())
+        self.db = sqlite3.connect(database, timeout=5, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS notification_destinations(
+          destination_id TEXT NOT NULL, workspace_id TEXT NOT NULL, name TEXT NOT NULL,
+          endpoint_url TEXT NOT NULL, secret_ciphertext TEXT NOT NULL,
+          enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+          minimum_severity TEXT NOT NULL CHECK(minimum_severity IN ('warning','degraded')),
+          max_attempts INTEGER NOT NULL, backoff_seconds INTEGER NOT NULL,
+          created_at TEXT NOT NULL, created_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+          PRIMARY KEY(workspace_id,destination_id));
+        CREATE INDEX IF NOT EXISTS idx_notify_dest_workspace ON notification_destinations(workspace_id,enabled);
+        CREATE TABLE IF NOT EXISTS notification_outbox(
+          delivery_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, destination_id TEXT NOT NULL,
+          alert_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('pending','sending','delivered','failed')),
+          attempt_count INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
+          backoff_seconds INTEGER NOT NULL, available_at REAL NOT NULL, lease_until REAL,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivered_at TEXT,
+          receipt_id TEXT, response_status INTEGER, last_error TEXT,
+          UNIQUE(workspace_id,destination_id,alert_id),
+          FOREIGN KEY(workspace_id,destination_id) REFERENCES notification_destinations(workspace_id,destination_id));
+        CREATE INDEX IF NOT EXISTS idx_notify_due ON notification_outbox(status,available_at,lease_until);
+        """)
+        self.db.commit()
+
+    def _cipher(self):
+        if AESGCM is None:
+            raise RuntimeError("cryptography is required for encrypted webhook credentials")
+        if not self.key:
+            raise RuntimeError("MODELGUARD_NOTIFICATION_ENCRYPTION_KEY is required")
+        try:
+            key = base64.urlsafe_b64decode(self.key.encode("ascii"))
+        except Exception as exc:
+            raise RuntimeError("notification key must be URL-safe base64") from exc
+        if len(key) != 32:
+            raise RuntimeError("notification key must decode to exactly 32 bytes")
+        return AESGCM(key)
+
+    def _encrypt(self, value):
+        nonce = os.urandom(12)
+        encrypted = self._cipher().encrypt(nonce, value.encode(), b"modelguard:webhook:v1")
+        return base64.urlsafe_b64encode(nonce + encrypted).decode()
+
+    def _decrypt(self, value):
+        raw = base64.urlsafe_b64decode(value.encode())
+        return self._cipher().decrypt(raw[:12], raw[12:], b"modelguard:webhook:v1").decode()
+
+    def validate_url(self, url):
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.port not in (None,443):
+            raise NotificationConfigurationError("endpoint must be HTTPS on port 443 without embedded credentials")
+        host = parsed.hostname.lower().rstrip(".")
+        if host not in self.allowed_hosts:
+            raise NotificationConfigurationError("webhook host is not in MODELGUARD_WEBHOOK_ALLOWED_HOSTS")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise NotificationConfigurationError("IP-literal webhook hosts are not allowed")
+        try:
+            addresses = {x[4][0] for x in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)}
+        except OSError as exc:
+            raise NotificationConfigurationError("webhook DNS lookup failed") from exc
+        if not addresses or any(not ipaddress.ip_address(x).is_global for x in addresses):
+            raise NotificationConfigurationError("webhook host must resolve only to public IP addresses")
+        return host
+
+    def create_destination(self, workspace_id, destination_id, name, endpoint_url, secret,
+                           enabled=True, minimum_severity="warning", max_attempts=5, backoff_seconds=30, actor=""):
+        self.validate_url(endpoint_url)
+        if not all(isinstance(x,str) and x.strip() for x in (workspace_id,destination_id,name,secret,actor)):
+            raise NotificationConfigurationError("destination identity, name, secret and actor are required")
+        if len(secret)>4096 or len(name)>120 or len(destination_id)>100:
+            raise NotificationConfigurationError("destination field exceeds maximum length")
+        if type(enabled) is not bool or minimum_severity not in ("warning","degraded"):
+            raise NotificationConfigurationError("invalid enabled state or severity")
+        if type(max_attempts) is not int or not 1<=max_attempts<=20:
+            raise NotificationConfigurationError("max_attempts must be between 1 and 20")
+        if type(backoff_seconds) is not int or not 1<=backoff_seconds<=3600:
+            raise NotificationConfigurationError("backoff_seconds must be between 1 and 3600")
+        stamp=now()
+        with self.db:
+            self.db.execute("INSERT INTO notification_destinations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (destination_id,workspace_id,name,endpoint_url,self._encrypt(secret),int(enabled),
+                 minimum_severity,max_attempts,backoff_seconds,stamp,actor,stamp))
+
+    def list_destinations(self, workspace_id):
+        # A destination whose secret has been erased is permanently retired.
+        rows=self.db.execute("""SELECT destination_id,name,endpoint_url,enabled,minimum_severity,
+            max_attempts,backoff_seconds,created_at,updated_at FROM notification_destinations
+            WHERE workspace_id=? AND secret_ciphertext<>'' ORDER BY created_at""",
+            (workspace_id,)).fetchall()
+        return [dict(x) for x in rows]
+
+    def update_destination(self, workspace_id, destination_id, enabled, minimum_severity, max_attempts, backoff_seconds):
+        if type(enabled) is not bool or minimum_severity not in ("warning","degraded"):
+            raise NotificationConfigurationError("invalid enabled state or severity")
+        if type(max_attempts) is not int or not 1<=max_attempts<=20 or type(backoff_seconds) is not int or not 1<=backoff_seconds<=3600:
+            raise NotificationConfigurationError("retry settings are outside allowed bounds")
+        with self.db:
+            # Secret erasure is terminal; reactivation requires a newly provisioned ID.
+            cur=self.db.execute("""UPDATE notification_destinations SET enabled=?,minimum_severity=?,
+                max_attempts=?,backoff_seconds=?,updated_at=?
+                WHERE workspace_id=? AND destination_id=? AND secret_ciphertext<>''""",
+                (int(enabled),minimum_severity,max_attempts,backoff_seconds,now(),workspace_id,destination_id))
+        return cur.rowcount==1
+
+    def delete_destination(self, workspace_id, destination_id):
+        with self.db:
+            cur=self.db.execute("UPDATE notification_destinations SET enabled=0,secret_ciphertext='',updated_at=? WHERE workspace_id=? AND destination_id=?",
+                                (now(),workspace_id,destination_id))
+        return cur.rowcount==1
+
+    def enqueue_alert(self, workspace_id, alert):
+        if alert.get("severity") not in ("warning","degraded"):
+            raise NotificationConfigurationError("unsupported alert severity")
+        payload=json.dumps(alert,sort_keys=True,separators=(",",":"),allow_nan=False)
+        rows=self.db.execute("""SELECT * FROM notification_destinations
+            WHERE workspace_id=? AND enabled=1 AND secret_ciphertext<>''""",
+            (workspace_id,)).fetchall()
+        stamp=now(); created=0
+        with self.db:
+            for row in rows:
+                if row["minimum_severity"]=="degraded" and alert["severity"]!="degraded":
+                    continue
+                did=str(uuid.uuid5(uuid.NAMESPACE_URL,f"modelguard:{workspace_id}:{row['destination_id']}:{alert['alert_id']}"))
+                cur=self.db.execute("""INSERT OR IGNORE INTO notification_outbox
+                    (delivery_id,workspace_id,destination_id,alert_id,payload_json,status,attempt_count,
+                     max_attempts,backoff_seconds,available_at,created_at,updated_at)
+                    VALUES(?,?,?,?,?,'pending',0,?,?,?,?,?)""",
+                    (did,workspace_id,row["destination_id"],alert["alert_id"],payload,
+                     row["max_attempts"],row["backoff_seconds"],time.time(),stamp,stamp))
+                created+=cur.rowcount
+        return created
+
+    def list_deliveries(self, workspace_id, limit=100):
+        if not 1<=limit<=500: raise ValueError("limit must be between 1 and 500")
+        rows=self.db.execute("""SELECT delivery_id,destination_id,alert_id,status,attempt_count,max_attempts,
+            created_at,updated_at,delivered_at,receipt_id,response_status,last_error,available_at
+            FROM notification_outbox WHERE workspace_id=? ORDER BY created_at DESC LIMIT ?""",
+            (workspace_id,limit)).fetchall()
+        return [dict(x) for x in rows]
+
+    def retry_delivery(self, workspace_id, delivery_id):
+        with self.db:
+            cur=self.db.execute("""UPDATE notification_outbox SET status='pending',attempt_count=0,
+                available_at=?,lease_until=NULL,last_error=NULL,updated_at=?
+                WHERE workspace_id=? AND delivery_id=? AND status='failed'
+                AND EXISTS (
+                    SELECT 1 FROM notification_destinations AS destination
+                    WHERE destination.workspace_id=notification_outbox.workspace_id
+                      AND destination.destination_id=notification_outbox.destination_id
+                      AND destination.enabled=1 AND destination.secret_ciphertext<>''
+                )""",
+                (time.time(),now(),workspace_id,delivery_id))
+        return cur.rowcount==1
+
+    def _send(self, url, secret, payload, delivery_id):
+        self.validate_url(url)
+        stamp=str(int(time.time()))
+        sig=hmac.new(secret.encode(),f"{stamp}.{payload}".encode(),hashlib.sha256).hexdigest()
+        req=urllib.request.Request(url,data=payload.encode(),method="POST",headers={
+            "Content-Type":"application/json","User-Agent":"ModelGuard-Webhook/1",
+            "X-ModelGuard-Delivery":delivery_id,"X-ModelGuard-Timestamp":stamp,
+            "X-ModelGuard-Signature":f"sha256={sig}"})
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args): return None
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        try:
+            with opener.open(req,timeout=8) as response:
+                if len(response.read(4097))>4096: raise RuntimeError("response size limit exceeded")
+                return response.status,response.headers.get("X-Request-Id") or response.headers.get("X-Delivery-Id")
+        except urllib.error.HTTPError as exc:
+            return exc.code,None
+
+    def _finish(self,row,success,status,receipt,error,terminal=False):
+        attempts=row["attempt_count"]+1
+        delay=min(3600,row["backoff_seconds"]*(2**min(attempts-1,10)))
+        stamp=now()
+        with self.db:
+            self.db.execute("""UPDATE notification_outbox SET status=?,attempt_count=?,available_at=?,
+                lease_until=NULL,updated_at=?,delivered_at=?,receipt_id=?,response_status=?,last_error=?
+                WHERE delivery_id=?""",
+                ("delivered" if success else "failed" if terminal else "pending",attempts,
+                 time.time()+delay,stamp,stamp if success else None,receipt,status,error,row["delivery_id"]))
+
+    def deliver_pending(self,limit=10):
+        if not 1<=limit<=100: raise ValueError("limit must be between 1 and 100")
+        counts={"delivered":0,"retried":0,"failed":0}
+        for _ in range(limit):
+            instant=time.time()
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                row=self.db.execute("""SELECT * FROM notification_outbox
+                    WHERE (status='pending' AND available_at<=?) OR (status='sending' AND lease_until<?)
+                    ORDER BY available_at,created_at LIMIT 1""",(instant,instant)).fetchone()
+                if row is None: break
+                self.db.execute("UPDATE notification_outbox SET status='sending',lease_until=?,updated_at=? WHERE delivery_id=?",
+                                (instant+30,now(),row["delivery_id"]))
+                dest=self.db.execute("""SELECT endpoint_url,secret_ciphertext FROM notification_destinations
+                    WHERE workspace_id=? AND destination_id=? AND enabled=1""",
+                    (row["workspace_id"],row["destination_id"])).fetchone()
+            if dest is None:
+                self._finish(row,False,None,None,"destination disabled or deleted",True); counts["failed"]+=1; continue
+            try:
+                status,receipt=self._send(dest["endpoint_url"],self._decrypt(dest["secret_ciphertext"]),
+                                          row["payload_json"],row["delivery_id"])
+                if 200<=status<300:
+                    self._finish(row,True,status,receipt,None); counts["delivered"]+=1
+                else:
+                    terminal=row["attempt_count"]+1>=row["max_attempts"]
+                    self._finish(row,False,status,receipt,f"webhook returned HTTP {status}",terminal)
+                    counts["failed" if terminal else "retried"]+=1
+            except Exception as exc:
+                terminal=row["attempt_count"]+1>=row["max_attempts"]
+                msg=str(exc)
+                safe=msg[:200] if "http" not in msg.lower() else "webhook delivery failed"
+                self._finish(row,False,None,None,safe,terminal)
+                counts["failed" if terminal else "retried"]+=1
+        return counts
+
+    def close(self):
+        self.db.close()
+
+def worker_main():
+    service=NotificationService(os.getenv("MODELGUARD_DATABASE","modelguard.db"))
+    try:
+        interval=max(1,int(os.getenv("MODELGUARD_NOTIFICATION_POLL_SECONDS","3")))
+        while True:
+            service.deliver_pending(25)
+            time.sleep(interval)
+    finally:
+        service.close()

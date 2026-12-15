@@ -103,10 +103,28 @@ events for pre-existing warning/degraded investigations.
   overwrite the original acknowledgement.
 - Alert state transition and the `alert.acknowledged` hash-linked model audit append occur in one SQLite transaction.
 
-Acknowledgement is not resolution, suppression, or deployment authorization. This increment
-does not deliver email, call external webhooks, retry failed deliveries, or configure notification
-destinations. Outbound delivery and notification routing remain unimplemented; no external
-network calls are made by the alert subsystem.
+Acknowledgement is not resolution, suppression, or deployment authorization.
+
+## Webhook notification routing
+
+Workspace-scoped API controls manage HTTPS webhook destinations, severity filters,
+delivery history and manual retry. Destination credentials are encrypted at rest using
+AES-256-GCM. Configure MODELGUARD_NOTIFICATION_ENCRYPTION_KEY as URL-safe base64
+for 32 random bytes and MODELGUARD_WEBHOOK_ALLOWED_HOSTS as a comma-separated
+exact-host allowlist. Only HTTPS on port 443 is accepted. IP literals, redirects, proxy
+environment variables and non-public DNS answers are rejected. Requests include HMAC-SHA256
+signatures in X-ModelGuard-Signature and a timestamp in X-ModelGuard-Timestamp.
+
+The SQLite outbox is unique per workspace/destination/alert. A separate supervised
+modelguard-notify-worker leases due work, stores HTTP status and receipt IDs, and retries
+with capped exponential backoff. The worker must share the database, encryption key and
+host allowlist with the API. The API never sends requests while configuring destinations.
+Deleting a destination disables it and erases its credential; the destination ID remains
+reserved so historical delivery records retain their identity. Provision a replacement
+with a new destination ID and secret. Retired destinations cannot be re-enabled.
+Use network egress controls as a second SSRF boundary; the deployment-level hostname
+allowlist must not be writable by workspace administrators.
+
 
 It does not execute training, construct reproducible datasets, collect live serving
 telemetry, register/promote deployment artifacts, or perform deployment promotion and

@@ -51,6 +51,10 @@ export default function Home() {
   const [auditEvents, setAuditEvents] = useState<unknown>(null);
   const [alertResults, setAlertResults] = useState<unknown>(null);
   const [alertId, setAlertId] = useState("");
+  const [notificationDestinations, setNotificationDestinations] = useState<unknown>(null);
+  const [notificationDeliveries, setNotificationDeliveries] = useState<unknown>(null);
+  const [notificationPayload, setNotificationPayload] = useState(JSON.stringify({destination_id:"ops-primary",name:"Operations webhook",endpoint_url:"https://hooks.example.com/modelguard",secret:"replace-with-random-secret-value",enabled:true,minimum_severity:"warning",max_attempts:5,backoff_seconds:30},null,2));
+  const [notificationDeliveryId, setNotificationDeliveryId] = useState("");
   const [investigationPayload, setInvestigationPayload] = useState(JSON.stringify({
     investigation_id: "investigation-001", model_id: "risk", model_version: "1",
     policy_id: "production", policy_version: "1", profile_id: "production-reference",
@@ -177,6 +181,32 @@ export default function Home() {
     } finally { setMonitorBusy(false); }
   };
 
+
+  const loadNotificationDestinations = async () => {
+    try { setNotificationDestinations(await api("/api/v1/notifications/destinations", key, workspace)); }
+    catch (error) { setNotificationDestinations({error:error instanceof Error ? error.message : "Request failed"}); }
+  };
+  const loadNotificationDeliveries = async () => {
+    try { setNotificationDeliveries(await api("/api/v1/notifications/deliveries?limit=100", key, workspace)); }
+    catch (error) { setNotificationDeliveries({error:error instanceof Error ? error.message : "Request failed"}); }
+  };
+  const createNotificationDestination = async () => {
+    try {
+      const payload = JSON.parse(notificationPayload);
+      await api("/api/v1/notifications/destinations", key, workspace, {method:"POST",body:JSON.stringify(payload)});
+      setStatus("Destination created. Its secret is encrypted and will not be shown again.");
+      await loadNotificationDestinations();
+    } catch (error) { setStatus(error instanceof Error ? error.message : "Destination creation failed."); }
+  };
+  const retryNotificationDelivery = async () => {
+    try {
+      await api("/api/v1/notifications/deliveries/" + encodeURIComponent(notificationDeliveryId) + "/retry", key, workspace, {method:"POST"});
+      setNotificationDeliveryId("");
+      await loadNotificationDeliveries();
+      setStatus("Delivery returned to the outbox.");
+    } catch (error) { setStatus(error instanceof Error ? error.message : "Retry failed."); }
+  };
+
   const loadAlerts = async () => {
     if (!connected || !monitorModelId.trim() || !monitorVersion.trim()) return;
     setMonitorBusy(true);
@@ -214,6 +244,7 @@ export default function Home() {
           <a href="#monitoring">Monitoring</a>
           <a href="#investigations">Investigations</a>
           <a href="#alerts">Alerts</a>
+          <a href="#notifications">Notifications</a>
           <a href="#retention">Data retention</a>
           <a href="#lifecycle">Lifecycle gates</a>
           <a href="#governance">Governance</a>
@@ -305,6 +336,23 @@ export default function Home() {
           </div>
           <button disabled={!connected || monitorBusy || !alertId.trim()} onClick={()=>void acknowledgeAlert()}>Acknowledge alert</button>
           <p className="privacy-note">Acknowledgement is idempotent for the same actor. A different actor cannot overwrite an existing acknowledgement.</p>
+        </section>
+
+
+        <section id="notifications" className="panel operation-panel">
+          <div className="eyebrow">DELIVERY / WORKSPACE ROUTING</div><h2>Notification destinations</h2>
+          <p className="section-copy">Configure HTTPS webhooks on deployment-allowlisted hosts. Credentials are encrypted at rest and never returned. Configuration does not send a test request; a separate supervised worker performs delivery.</p>
+          <label>Destination configuration (JSON)<textarea rows={9} value={notificationPayload} onChange={e=>setNotificationPayload(e.target.value)} /></label>
+          <div className="action-row">
+            <button disabled={!connected} onClick={()=>void createNotificationDestination()}>Create destination</button>
+            <button className="quiet" disabled={!connected} onClick={()=>void loadNotificationDestinations()}>Load destinations</button>
+            <button className="quiet" disabled={!connected} onClick={()=>void loadNotificationDeliveries()}>Load delivery history</button>
+          </div>
+          {notificationDestinations !== null && <div className="evidence-output"><h3>Destinations (secrets omitted)</h3><pre>{JSON.stringify(notificationDestinations,null,2)}</pre></div>}
+          {notificationDeliveries !== null && <div className="evidence-output"><h3>Delivery receipts and failures</h3><pre>{JSON.stringify(notificationDeliveries,null,2)}</pre></div>}
+          <label>Failed delivery ID to retry<input value={notificationDeliveryId} onChange={e=>setNotificationDeliveryId(e.target.value)} placeholder="delivery identifier" /></label>
+          <button disabled={!connected || !notificationDeliveryId.trim()} onClick={()=>void retryNotificationDelivery()}>Retry failed delivery</button>
+          <p className="privacy-note">Use the alert notify endpoint to enqueue an alert for configured destinations. The worker handles delivery and bounded retry.</p>
         </section>
 
         <section id="investigations" className="panel operation-panel">
