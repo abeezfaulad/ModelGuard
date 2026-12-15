@@ -261,8 +261,8 @@ export default function Home() {
             <button className="quiet" disabled={!connected || monitorBusy} onClick={()=>void loadModelAudit()}>Load model audit</button>
           </div>
           {monitorResults && <div className="evidence-output"><div className="subsection-heading"><h3>Monitoring evidence</h3><span className="privacy-note">Each endpoint reports its own evidence status.</span></div><pre>{JSON.stringify(monitorResults,null,2)}</pre></div>}
-          {investigationResults && <div className="evidence-output"><h3>Investigation history</h3><pre>{JSON.stringify(investigationResults,null,2)}</pre></div>}
-          {auditEvents && <div className="evidence-output"><h3>Model audit history</h3><pre>{JSON.stringify(auditEvents,null,2)}</pre></div>}
+          {investigationResults !== null && <div className="evidence-output"><h3>Investigation history</h3><pre>{JSON.stringify(investigationResults,null,2)}</pre></div>}
+          {auditEvents !== null && <div className="evidence-output"><h3>Model audit history</h3><pre>{JSON.stringify(auditEvents,null,2)}</pre></div>}
         </section>
 
         <section id="investigations" className="panel operation-panel">
