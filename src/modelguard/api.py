@@ -1560,6 +1560,7 @@ def create_app(
             lifecycle_ledger.approve_retraining(
                 request_id, workspace_id=principal.workspace_id,
                 approved_by=principal.credential_id, reason=payload.reason,
+                policy=retraining_policy,
             )
         except LifecyclePolicyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
