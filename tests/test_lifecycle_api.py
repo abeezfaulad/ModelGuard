@@ -451,3 +451,43 @@ def test_retraining_cooldown_is_rechecked_when_approving_previously_eligible_req
     )
     assert blocked.status_code == 409
     assert "cooldown" in blocked.json()["detail"]
+
+def test_api_candidate_and_canary_gates_reject_invalid_numeric_types(tmp_path):
+    client = client_for(tmp_path / "strict-gates.db")
+    headers = setup_model(client)
+
+    invalid_direction = client.post(
+        "/api/v1/lifecycle/candidates/validate",
+        headers=headers,
+        json={
+            "candidate_id": "bad-direction", "model_id": "risk",
+            "incumbent_metrics": {"f1": 0.9}, "candidate_metrics": {"f1": 0.95},
+            "constraints": {"f1": {"higher_is_better": "false"}},
+            "candidate_sample_size": 100, "minimum_sample_size": 10,
+        },
+    )
+    assert invalid_direction.status_code == 422
+
+    boolean_sample = client.post(
+        "/api/v1/lifecycle/candidates/validate",
+        headers=headers,
+        json={
+            "candidate_id": "boolean-sample", "model_id": "risk",
+            "incumbent_metrics": {"f1": 0.9}, "candidate_metrics": {"f1": 0.95},
+            "constraints": {"f1": {}},
+            "candidate_sample_size": True, "minimum_sample_size": 10,
+        },
+    )
+    assert boolean_sample.status_code == 422
+
+    infinite_latency = client.post(
+        "/api/v1/lifecycle/canary/check",
+        headers=headers,
+        json={
+            "deployment_id": "infinite-latency-policy", "model_id": "risk",
+            "minimum_requests": 10, "maximum_error_rate": 0.02,
+            "maximum_p95_latency_ms": float("inf"), "maximum_regression": 0.05,
+            "requests": 10, "errors": 0, "p95_latency_ms": 10, "regression": 0,
+        },
+    )
+    assert infinite_latency.status_code == 422
