@@ -1485,6 +1485,11 @@ class SQLiteEventStore:
                 if temporary_path is not None:
                     temporary_path.unlink(missing_ok=True)
 
+    def health_check(self) -> None:
+        """Raise a SQLite error if the event store cannot execute a read query."""
+        with self._lock:
+            self._connection.execute("SELECT 1").fetchone()
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
