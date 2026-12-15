@@ -27,3 +27,51 @@ def test_lifecycle_ledger_serializes_concurrent_audit_appends_and_backup(tmp_pat
     assert restored.db.execute("SELECT COUNT(*) FROM canary_checks").fetchone()[0] == 32
     assert restored.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     restored.close()
+
+def test_lifecycle_schema_adds_policy_and_decision_context_columns(tmp_path):
+    import sqlite3
+
+    database = tmp_path / "legacy-lifecycle.db"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE retraining_requests (
+            request_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            investigation_id TEXT NOT NULL,
+            policy_id TEXT NOT NULL,
+            policy_version TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reasons_json TEXT NOT NULL,
+            requested_by TEXT NOT NULL,
+            approved_by TEXT,
+            created_at TEXT NOT NULL,
+            approved_at TEXT,
+            PRIMARY KEY(workspace_id, request_id)
+        );
+        CREATE TABLE candidate_validations (
+            candidate_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reasons_json TEXT NOT NULL,
+            comparisons_json TEXT NOT NULL,
+            validated_by TEXT NOT NULL,
+            validated_at TEXT NOT NULL,
+            PRIMARY KEY(workspace_id, candidate_id)
+        );
+        """
+    )
+    connection.close()
+
+    ledger = LifecycleLedger(database)
+    retraining_columns = {
+        row["name"] for row in ledger.db.execute("PRAGMA table_info(retraining_requests)")
+    }
+    candidate_columns = {
+        row["name"] for row in ledger.db.execute("PRAGMA table_info(candidate_validations)")
+    }
+    assert "policy_json" in retraining_columns
+    assert "decision_context_json" in candidate_columns
+    ledger.close()
