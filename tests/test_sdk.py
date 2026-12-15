@@ -1,3 +1,4 @@
+import time
 import urllib.error
 from email.message import Message
 
@@ -676,9 +677,11 @@ def test_async_worker_delivers_queued_event_without_inference_thread_network_cal
         worker_poll_interval=0.01,
     )
     calls = []
+    calling_threads = []
 
     def fake_post(path, payload):
         calls.append((path, dict(payload)))
+        calling_threads.append(__import__("threading").current_thread().name)
         called.set()
         return {"accepted": True}
 
@@ -693,6 +696,7 @@ def test_async_worker_delivers_queued_event_without_inference_thread_network_cal
     assert result["timed_out"] == 0
     assert client.buffer_status()["delivered"] == 1
     assert len(calls) == 1
+    assert calling_threads == ["modelguard-telemetry-delivery"]
     status = client.close(timeout=2)
     assert status["delivered"] == 1
     assert client._worker is not None and not client._worker.is_alive()

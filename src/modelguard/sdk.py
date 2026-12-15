@@ -466,7 +466,6 @@ class ModelGuardClient:
                 time.sleep(min(self.worker_poll_interval, remaining))
                 # A new pass gets a fresh claim token: a delayed retry may now be due.
                 flush_id = uuid.uuid4().hex
-                processed = 0
                 continue
             processed += 1
             queue_id = item["queue_id"]
