@@ -18,6 +18,23 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+  notification-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["modelguard-notify-worker"]
+    environment:
+      MODELGUARD_DATABASE: /data/modelguard.db
+      MODELGUARD_NOTIFICATION_ENCRYPTION_KEY: ${MODELGUARD_NOTIFICATION_ENCRYPTION_KEY:?Set URL-safe base64 32-byte key}
+      MODELGUARD_WEBHOOK_ALLOWED_HOSTS: ${MODELGUARD_WEBHOOK_ALLOWED_HOSTS:?Set exact webhook host allowlist}
+    volumes:
+      - modelguard-data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    profiles: ["notifications"]
+
   console:
     build:
       context: ./console
