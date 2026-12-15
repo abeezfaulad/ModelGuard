@@ -13,3 +13,13 @@
 .result-panel{padding:20px;margin:14px 0}
 .result-panel pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1015;border:1px solid var(--line);border-radius:7px;padding:14px;color:#c5d5cc;font:11px/1.6 ui-monospace,monospace;max-height:360px;overflow:auto}
 @media(max-width:620px){.operation-panel{padding:17px}.action-row>*{flex:1 1 100%}}
+
+
+.monitor-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:18px 0}
+.monitor-grid label{min-width:0}
+.monitor-grid input{width:100%;font:11px ui-monospace,monospace}
+.action-row{display:flex;flex-wrap:wrap;gap:9px;margin:14px 0}
+.evidence-output{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
+.evidence-output h3{font-size:13px;margin:0 0 10px}
+.evidence-output pre,.result-panel pre{max-height:440px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1015;border:1px solid var(--line);border-radius:7px;padding:13px;color:#c7d3dc;font:11px/1.6 ui-monospace,monospace}
+@media(max-width:620px){.monitor-grid{grid-template-columns:1fr}.action-row button{width:100%}}

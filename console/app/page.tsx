@@ -39,6 +39,23 @@ export default function Home() {
   const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({deployment_id:"deployment-001",model_id:"risk",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
   const [operationBusy, setOperationBusy] = useState("");
   const [operationResult, setOperationResult] = useState<{title:string;data:unknown}|null>(null);
+  const [monitorModelId, setMonitorModelId] = useState("risk");
+  const [monitorVersion, setMonitorVersion] = useState("1");
+  const [monitorStart, setMonitorStart] = useState(() => new Date(Date.now() - 7 * 86400000).toISOString());
+  const [monitorEnd, setMonitorEnd] = useState(() => new Date().toISOString());
+  const [labelsAsOf, setLabelsAsOf] = useState(() => new Date().toISOString());
+  const [minimumSamples, setMinimumSamples] = useState("30");
+  const [monitorBusy, setMonitorBusy] = useState(false);
+  const [monitorResults, setMonitorResults] = useState<Record<string, unknown> | null>(null);
+  const [investigationResults, setInvestigationResults] = useState<unknown>(null);
+  const [auditEvents, setAuditEvents] = useState<unknown>(null);
+  const [investigationPayload, setInvestigationPayload] = useState(JSON.stringify({
+    investigation_id: "investigation-001", model_id: "risk", model_version: "1",
+    policy_id: "production", policy_version: "1", profile_id: "production-reference",
+    performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
+    window_end: "2026-12-08T00:00:00Z", labels_as_of: "2026-12-15T00:00:00Z",
+    current_features: {}
+  }, null, 2));
 
   const refresh = useCallback(async () => {
     if (!key) return;
@@ -110,6 +127,54 @@ export default function Home() {
 
   const countLabel = useMemo(() => new Intl.NumberFormat().format(models.length), [models.length]);
 
+  const monitoringBase = () => `/api/v1/models/${encodeURIComponent(monitorModelId)}/versions/${encodeURIComponent(monitorVersion)}`;
+  const runMonitoring = async () => {
+    if (!connected || !monitorModelId.trim() || !monitorVersion.trim()) return;
+    setMonitorBusy(true);
+    setMonitorResults(null);
+    const query = new URLSearchParams({
+      start: monitorStart, end: monitorEnd, labels_as_of: labelsAsOf,
+      min_samples: minimumSamples,
+    }).toString();
+    const base = monitoringBase();
+    const requests: Record<string, Promise<ApiResult>> = {
+      classification: api(`${base}/monitoring/performance?${query}`, key, workspace),
+      regression: api(`${base}/monitoring/regression?${query}`, key, workspace),
+      confidence: api(`${base}/monitoring/confidence?${query}`, key, workspace),
+      operations: api(`${base}/monitoring/operations?${new URLSearchParams({
+        start: monitorStart, end: monitorEnd, min_events: minimumSamples,
+      }).toString()}`, key, workspace),
+    };
+    const settled = await Promise.all(Object.entries(requests).map(async ([name, request]) => {
+      try { return [name, await request] as const; }
+      catch (error) { return [name, { error: error instanceof Error ? error.message : "Request failed" }] as const; }
+    }));
+    setMonitorResults(Object.fromEntries(settled));
+    setMonitorBusy(false);
+  };
+
+  const loadInvestigationHistory = async () => {
+    if (!connected || !monitorModelId.trim() || !monitorVersion.trim()) return;
+    setMonitorBusy(true);
+    try {
+      const data = await api(`${monitoringBase()}/investigations`, key, workspace);
+      setInvestigationResults(data);
+    } catch (error) {
+      setInvestigationResults({ error: error instanceof Error ? error.message : "Request failed" });
+    } finally { setMonitorBusy(false); }
+  };
+
+  const loadModelAudit = async () => {
+    if (!connected || !monitorModelId.trim() || !monitorVersion.trim()) return;
+    setMonitorBusy(true);
+    try {
+      const data = await api(`${monitoringBase()}/audit?limit=100`, key, workspace);
+      setAuditEvents(data);
+    } catch (error) {
+      setAuditEvents({ error: error instanceof Error ? error.message : "Request failed" });
+    } finally { setMonitorBusy(false); }
+  };
+
   return (
     <main className="shell">
       <aside className="sidebar">
@@ -119,6 +184,8 @@ export default function Home() {
         <nav className="nav">
           <a className="active" href="#overview">Overview</a>
           <a href="#registry">Model registry</a>
+          <a href="#monitoring">Monitoring</a>
+          <a href="#investigations">Investigations</a>
           <a href="#retention">Data retention</a>
           <a href="#lifecycle">Lifecycle gates</a>
           <a href="#governance">Governance</a>
@@ -176,6 +243,35 @@ export default function Home() {
           </article>
         </section>
 
+
+        <section id="monitoring" className="panel operation-panel">
+          <div className="eyebrow">OBSERVABILITY / HISTORICAL EVIDENCE</div><h2>Model monitoring</h2>
+          <p className="section-copy">Query persisted prediction, delayed-label and operational windows. Evaluation uses an explicit closed time window and labels-as-of cutoff; insufficient evidence is shown as such, never as a healthy result.</p>
+          <div className="monitor-grid">
+            <label>Model ID<input value={monitorModelId} onChange={e=>setMonitorModelId(e.target.value)} placeholder="risk-classifier" /></label>
+            <label>Model version<input value={monitorVersion} onChange={e=>setMonitorVersion(e.target.value)} placeholder="1" /></label>
+            <label>Window start (ISO 8601)<input value={monitorStart} onChange={e=>setMonitorStart(e.target.value)} /></label>
+            <label>Window end, exclusive (ISO 8601)<input value={monitorEnd} onChange={e=>setMonitorEnd(e.target.value)} /></label>
+            <label>Labels known as of (ISO 8601)<input value={labelsAsOf} onChange={e=>setLabelsAsOf(e.target.value)} /></label>
+            <label>Minimum samples / events<input type="number" min="1" max="10000" value={minimumSamples} onChange={e=>setMinimumSamples(e.target.value)} /></label>
+          </div>
+          <div className="action-row">
+            <button disabled={!connected || monitorBusy || !monitorModelId.trim() || !monitorVersion.trim()} onClick={()=>void runMonitoring()}>{monitorBusy ? "Loading…" : "Run monitoring queries"}</button>
+            <button className="quiet" disabled={!connected || monitorBusy} onClick={()=>void loadInvestigationHistory()}>Load investigations</button>
+            <button className="quiet" disabled={!connected || monitorBusy} onClick={()=>void loadModelAudit()}>Load model audit</button>
+          </div>
+          {monitorResults && <div className="evidence-output"><div className="subsection-heading"><h3>Monitoring evidence</h3><span className="privacy-note">Each endpoint reports its own evidence status.</span></div><pre>{JSON.stringify(monitorResults,null,2)}</pre></div>}
+          {investigationResults !== null && <div className="evidence-output"><h3>Investigation history</h3><pre>{JSON.stringify(investigationResults,null,2)}</pre></div>}
+          {auditEvents !== null && <div className="evidence-output"><h3>Model audit history</h3><pre>{JSON.stringify(auditEvents,null,2)}</pre></div>}
+        </section>
+
+        <section id="investigations" className="panel operation-panel">
+          <div className="eyebrow">INVESTIGATION / SERVER-RECOMPUTED EVIDENCE</div><h2>Evaluate an investigation</h2>
+          <p className="section-copy">The API recomputes performance, aggregate drift and operational health from one consistent persisted-data snapshot under an immutable policy. Supply the exact policy/profile identifiers and aggregate current-feature counts; caller-supplied status claims are not accepted.</p>
+          <label>Evidence evaluation request (JSON)<textarea rows={13} value={investigationPayload} onChange={e=>setInvestigationPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate evidence-based investigation","/api/v1/investigations/evaluate",investigationPayload)}>Evaluate and persist investigation</button>
+          <p className="privacy-note">A successful evaluation records evidence and a conservative decision. It does not authorize retraining, candidate promotion or deployment.</p>
+        </section>
 
         <section id="retention" className="panel operation-panel">
           <div className="eyebrow">PRIVACY / DATA GOVERNANCE</div><h2>Retention controls</h2>
