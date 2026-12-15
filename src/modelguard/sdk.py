@@ -17,7 +17,7 @@ from threading import Event, Thread
 from urllib.parse import quote, urlsplit
 from typing import Any
 
-from modelguard.buffer import SQLiteTelemetryBuffer
+from modelguard.buffer import BufferFullError, SQLiteTelemetryBuffer
 
 
 class ModelGuardAPIError(RuntimeError):
@@ -136,6 +136,8 @@ class ModelGuardClient:
         async_ingestion: bool = False,
         worker_batch_size: int = 25,
         worker_poll_interval: float = 0.25,
+        backpressure_policy: str = "reject",
+        enqueue_timeout: float = 1.0,
     ) -> None:
         self.api_url = _validated_base_url(api_url)
         if not isinstance(model_name, str) or not model_name.strip():
@@ -184,11 +186,21 @@ class ModelGuardClient:
         worker_poll_value = _finite_number(
             worker_poll_interval, "worker_poll_interval", positive=True,
         )
+        enqueue_timeout_value = _finite_number(enqueue_timeout, "enqueue_timeout")
+        if enqueue_timeout_value < 0:
+            raise ValueError("enqueue_timeout must be non-negative")
+        if (
+            not isinstance(backpressure_policy, str)
+            or backpressure_policy not in {"reject", "block"}
+        ):
+            raise ValueError("backpressure_policy must be 'reject' or 'block'")
         if async_ingestion and buffer_path is None:
             raise ValueError("async_ingestion requires buffer_path for durable delivery")
         self.async_ingestion = async_ingestion
         self.worker_batch_size = worker_batch_size
         self.worker_poll_interval = worker_poll_value
+        self.backpressure_policy = backpressure_policy
+        self.enqueue_timeout = enqueue_timeout_value
         self._worker_stop = Event()
         self._worker_wakeup = Event()
         self._worker: Thread | None = None
@@ -247,6 +259,40 @@ class ModelGuardClient:
     def _notify_worker(self) -> None:
         if self._worker is not None:
             self._worker_wakeup.set()
+
+    def _enqueue_telemetry(
+        self,
+        *,
+        queue_id: str,
+        endpoint: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        """Enqueue under the configured explicit overflow policy; never silently drop."""
+        buffer = self._require_buffer()
+        if self.backpressure_policy == "reject":
+            inserted = buffer.enqueue(queue_id=queue_id, endpoint=endpoint, payload=payload)
+            self._notify_worker()
+            return inserted
+
+        payload_size = buffer.serialized_payload_size(payload)
+        if payload_size > buffer.max_bytes:
+            raise BufferFullError(
+                "event payload exceeds the configured maximum buffer byte capacity"
+            )
+        deadline = time.monotonic() + self.enqueue_timeout
+        while True:
+            try:
+                inserted = buffer.enqueue(queue_id=queue_id, endpoint=endpoint, payload=payload)
+                self._notify_worker()
+                return inserted
+            except BufferFullError:
+                self._notify_worker()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BufferFullError(
+                        "telemetry buffer remained full until enqueue_timeout; no event was discarded"
+                    ) from None
+                time.sleep(min(self.worker_poll_interval, remaining))
 
     def _worker_loop(self) -> None:
         while not self._worker_stop.is_set():
@@ -375,12 +421,11 @@ class ModelGuardClient:
         }
         if self._buffer is not None:
             queue_id = "prediction:" + hashlib.sha256(event_id.encode("utf-8")).hexdigest()
-            self._buffer.enqueue(
+            self._enqueue_telemetry(
                 queue_id=queue_id,
                 endpoint="/api/v1/predictions",
                 payload=payload,
             )
-            self._notify_worker()
         else:
             self._post("/api/v1/predictions", payload)
         return prediction_id
@@ -411,12 +456,11 @@ class ModelGuardClient:
         if self._buffer is not None:
             queue_material = f"{self.model_name}\0{prediction_id}\0{idempotency_key}"
             queue_id = "label:" + hashlib.sha256(queue_material.encode("utf-8")).hexdigest()
-            self._buffer.enqueue(
+            self._enqueue_telemetry(
                 queue_id=queue_id,
                 endpoint="/api/v1/labels",
                 payload=payload,
             )
-            self._notify_worker()
         else:
             self._post("/api/v1/labels", payload)
         return idempotency_key
@@ -518,6 +562,13 @@ class ModelGuardClient:
             "dead_letter": status["dead_letter"],
             "records": status["records"],
             "payload_bytes": status["payload_bytes"],
+            "max_events": status["max_events"],
+            "max_bytes": status["max_bytes"],
+            "available_event_slots": status["available_event_slots"],
+            "available_payload_bytes": status["available_payload_bytes"],
+            "queue_depth": status["queue_depth"],
+            "oldest_unfinished_age_seconds": status["oldest_unfinished_age_seconds"],
+            "utilization_percent": status["utilization_percent"],
             "timed_out": timed_out,
         }
 
