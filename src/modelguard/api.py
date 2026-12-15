@@ -50,7 +50,7 @@ class ModelVersionIn(BaseModel):
 
 class FeatureSchemaIn(BaseModel):
     schema_version: str = Field(min_length=1, max_length=100)
-    schema: dict[str, Any]
+    schema_definition: dict[str, Any] = Field(alias="schema")
 
 
 class PredictionIn(BaseModel):
@@ -424,10 +424,10 @@ def create_app(
     ):
         authorize(authorization, workspace_id=workspace, permission="model:write", model_id=model_id)
         try:
-            validate_feature_schema(payload.schema)
+            validate_feature_schema(payload.schema_definition)
             inserted = store.register_feature_schema(
                 model_id=model_id, model_version=model_version,
-                schema_version=payload.schema_version, schema=payload.schema, created_at=_now(),
+                schema_version=payload.schema_version, schema=payload.schema_definition, created_at=_now(),
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
