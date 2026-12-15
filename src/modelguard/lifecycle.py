@@ -441,9 +441,22 @@ class LifecycleLedger:
                 reasons.append("canary_regression_exceeded")
             result = CanaryResult("failed" if reasons else "passed", tuple(reasons),
                                   requests, error_rate, p95_latency_ms, regression)
-        metrics = {"requests": requests, "errors": errors,
-                   "error_rate": result.error_rate, "p95_latency_ms": p95_latency_ms,
-                   "regression": regression}
+        metrics = {
+            "evidence_source": "caller_supplied_metrics",
+            "observed": {
+                "requests": requests,
+                "errors": errors,
+                "error_rate": result.error_rate,
+                "p95_latency_ms": p95_latency_ms,
+                "regression": regression,
+            },
+            "policy": {
+                "minimum_requests": policy.minimum_requests,
+                "maximum_error_rate": policy.maximum_error_rate,
+                "maximum_p95_latency_ms": policy.maximum_p95_latency_ms,
+                "maximum_regression": policy.maximum_regression,
+            },
+        }
         self.db.execute("BEGIN IMMEDIATE")
         try:
             reasons_json = json.dumps(result.reasons)
