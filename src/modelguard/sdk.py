@@ -189,7 +189,10 @@ class ModelGuardClient:
         enqueue_timeout_value = _finite_number(enqueue_timeout, "enqueue_timeout")
         if enqueue_timeout_value < 0:
             raise ValueError("enqueue_timeout must be non-negative")
-        if backpressure_policy not in {"reject", "block"}:
+        if (
+            not isinstance(backpressure_policy, str)
+            or backpressure_policy not in {"reject", "block"}
+        ):
             raise ValueError("backpressure_policy must be 'reject' or 'block'")
         if async_ingestion and buffer_path is None:
             raise ValueError("async_ingestion requires buffer_path for durable delivery")

@@ -924,7 +924,7 @@ def test_backpressure_rejects_event_that_can_never_fit_even_in_block_mode(tmp_pa
     client.close()
 
 
-@pytest.mark.parametrize("policy", ["drop", "invalid", "", None])
+@pytest.mark.parametrize("policy", ["drop", "invalid", "", None, [], {}])
 def test_backpressure_rejects_unsupported_overflow_policy(tmp_path, policy):
     with pytest.raises(ValueError, match="backpressure_policy"):
         ModelGuardClient(
