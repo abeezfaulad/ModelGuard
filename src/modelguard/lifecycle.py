@@ -231,27 +231,60 @@ class LifecycleLedger:
 
     @_serialized
     def approve_retraining(self, request_id: str, *, workspace_id: str,
-                           approved_by: str, reason: str) -> None:
+                           approved_by: str, reason: str,
+                           policy: RetrainingPolicy) -> None:
+        """Approve only under the current policy, with separation of duties and cooldown.
+
+        The write transaction rechecks the most recent approved request. This closes
+        the race where multiple requests become eligible before the first approval.
+        """
         if not approved_by.strip() or not reason.strip():
             raise LifecyclePolicyError("approver and approval reason are required")
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute(
-                "SELECT status FROM retraining_requests WHERE request_id=? AND workspace_id=?",
+                "SELECT status, requested_by, model_id, policy_id, policy_version "
+                "FROM retraining_requests WHERE request_id=? AND workspace_id=?",
                 (request_id, workspace_id),
             ).fetchone()
             if row is None:
                 raise LifecyclePolicyError("request not found")
             if row["status"] != "eligible_for_approval":
                 raise LifecyclePolicyError("request is not eligible for approval")
-            approved_at = datetime.now(timezone.utc).isoformat()
+            if row["requested_by"] == approved_by:
+                raise LifecyclePolicyError("requester cannot approve their own retraining request")
+            if not policy.enabled:
+                raise LifecyclePolicyError("retraining is disabled by the active deployment policy")
+            if (row["policy_id"], row["policy_version"]) != (policy.policy_id, policy.version):
+                raise LifecyclePolicyError("request was evaluated under a different deployment policy")
+            approved_time = datetime.now(timezone.utc)
+            if policy.cooldown_seconds:
+                previous = self.db.execute(
+                    "SELECT MAX(approved_at) AS approved_at FROM retraining_requests "
+                    "WHERE workspace_id=? AND model_id=? AND status='approved'",
+                    (workspace_id, row["model_id"]),
+                ).fetchone()
+                if previous and previous["approved_at"]:
+                    try:
+                        previous_time = datetime.fromisoformat(
+                            previous["approved_at"].replace("Z", "+00:00"),
+                        )
+                    except ValueError as exc:
+                        raise LifecyclePolicyError("invalid previous approval timestamp") from exc
+                    if previous_time.tzinfo is None:
+                        raise LifecyclePolicyError("previous approval timestamp must include timezone")
+                    if approved_time - previous_time < timedelta(seconds=policy.cooldown_seconds):
+                        raise LifecyclePolicyError("retraining cooldown is active at approval time")
+            approved_at = approved_time.isoformat()
             self.db.execute(
                 "UPDATE retraining_requests SET status='approved',approved_by=?,approved_at=? WHERE request_id=? AND workspace_id=?",
                 (approved_by, approved_at, request_id, workspace_id),
             )
             self._append(actor=approved_by, action="retraining.approved",
                          subject_id=request_id,
-                         details={"workspace_id": workspace_id, "reason": reason})
+                         details={"workspace_id": workspace_id, "reason": reason,
+                                  "policy_id": policy.policy_id,
+                                  "policy_version": policy.version})
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
