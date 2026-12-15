@@ -286,6 +286,16 @@ class SQLiteTelemetryBuffer:
             )
             return cursor.rowcount
 
+    def discard_dead_letter(self, queue_id: str) -> None:
+        """Explicitly discard one quarantined item after operator inspection."""
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "DELETE FROM telemetry_outbox WHERE queue_id=? AND state='dead_letter'",
+                (queue_id,),
+            )
+            if cursor.rowcount != 1:
+                raise LookupError("dead-letter item was not found")
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()

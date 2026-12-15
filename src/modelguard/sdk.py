@@ -9,13 +9,13 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlsplit
 from typing import Any
 
-from modelguard.buffer import BufferFullError, SQLiteTelemetryBuffer
+from modelguard.buffer import SQLiteTelemetryBuffer
 
 
 class ModelGuardAPIError(RuntimeError):
@@ -360,6 +360,10 @@ class ModelGuardClient:
 
     def purge_delivered(self) -> int:
         return self._require_buffer().purge_delivered()
+
+    def discard_dead_letter(self, queue_id: str) -> None:
+        """Explicitly discard a dead-letter event after operator review."""
+        self._require_buffer().discard_dead_letter(queue_id)
 
     def close(self) -> None:
         """Close the local outbox; pending and in-flight records remain durable."""

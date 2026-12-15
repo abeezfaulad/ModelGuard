@@ -159,3 +159,55 @@ def test_outbox_rejects_invalid_limits(tmp_path):
         SQLiteTelemetryBuffer(tmp_path / "outbox.db", max_events=True)
     with pytest.raises(ValueError):
         SQLiteTelemetryBuffer(tmp_path / "outbox.db", max_bytes=0)
+
+
+
+def test_outbox_can_discard_only_an_explicit_dead_letter(tmp_path):
+    buffer = SQLiteTelemetryBuffer(tmp_path / "outbox.db")
+    buffer.enqueue(
+        queue_id="label:discard",
+        endpoint="/api/v1/labels",
+        payload={"idempotency_key": "discard"},
+    )
+    item = buffer.claim_due(now=100)
+    buffer.mark_dead_letter(item["queue_id"], reason_code="http_400", now=101)
+    buffer.discard_dead_letter(item["queue_id"])
+    assert buffer.status()["records"] == 0
+    buffer.close()
+
+
+def test_outbox_claim_is_atomic_across_independent_connections(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "shared-outbox.db"
+    first = SQLiteTelemetryBuffer(path)
+    second = SQLiteTelemetryBuffer(path)
+    first.enqueue(
+        queue_id="prediction:shared",
+        endpoint="/api/v1/predictions",
+        payload={"event_id": "shared"},
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda buffer: buffer.claim_due(now=100), (first, second)))
+    assert sum(claim is not None for claim in claims) == 1
+    first.close()
+    second.close()
+
+
+
+def test_buffered_sdk_can_discard_explicit_dead_letter(tmp_path):
+    from modelguard.sdk import ModelGuardAPIError
+
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "outbox.db",
+    )
+    client._post = lambda path, payload: (_ for _ in ()).throw(
+        ModelGuardAPIError(400, retryable=False)
+    )
+    client.log_prediction(1, prediction_id="pred-discard", occurred_at="2026-12-15T00:00:00Z")
+    client.flush()
+    queue_id = client.dead_letters()[0]["queue_id"]
+    client.discard_dead_letter(queue_id)
+    assert client.buffer_status()["records"] == 0
+    client.close()
