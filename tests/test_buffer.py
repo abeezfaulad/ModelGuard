@@ -231,3 +231,75 @@ def test_outbox_attempts_item_only_once_per_flush_token(tmp_path):
     second = buffer.claim_due(now=10, flush_id="flush-two")
     assert second["attempts"] == 2
     buffer.close()
+
+
+
+def test_outbox_status_exposes_capacity_and_oldest_unfinished_age(tmp_path):
+    buffer = SQLiteTelemetryBuffer(
+        tmp_path / "metrics.db", max_events=10, max_bytes=1000,
+    )
+    buffer.enqueue(
+        queue_id="prediction:metrics",
+        endpoint="/api/v1/predictions",
+        payload={"event_id": "metrics"},
+    )
+    buffer._connection.execute(
+        "UPDATE telemetry_outbox SET created_at=? WHERE queue_id=?",
+        (100.0, "prediction:metrics"),
+    )
+    import time
+    status = buffer.status()
+    assert status["pending"] == 1
+    assert status["queue_depth"] == 1
+    assert status["max_events"] == 10
+    assert status["max_bytes"] == 1000
+    assert status["available_event_slots"] == 9
+    assert status["available_payload_bytes"] < 1000
+    assert status["oldest_unfinished_age_seconds"] >= int(time.time() - 100)
+    assert 0 <= status["utilization_percent"] <= 100
+    buffer.close()
+
+
+def test_outbox_prunes_delivered_history_under_capacity_pressure(tmp_path):
+    buffer = SQLiteTelemetryBuffer(
+        tmp_path / "pressure.db", max_events=1, max_bytes=1000, history_limit=256,
+    )
+    buffer.enqueue(
+        queue_id="prediction:first",
+        endpoint="/api/v1/predictions",
+        payload={"event_id": "first"},
+    )
+    item = buffer.claim_due()
+    buffer.mark_delivered(item["queue_id"])
+    # Capacity pressure removes old confirmed history to make room, not pending work.
+    assert buffer.enqueue(
+        queue_id="prediction:second",
+        endpoint="/api/v1/predictions",
+        payload={"event_id": "second"},
+    ) is True
+    assert buffer.status()["pending"] == 1
+    assert buffer.status()["delivered"] == 0
+    buffer.close()
+
+
+
+def test_outbox_serialized_payload_size_matches_stored_byte_count(tmp_path):
+    buffer = SQLiteTelemetryBuffer(tmp_path / "serialized-size.db")
+    payload = {"name": "café", "prediction": 1}
+    expected = len(
+        __import__("json").dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+    )
+    assert buffer.serialized_payload_size(payload) == expected
+    buffer.enqueue(
+        queue_id="prediction:serialized",
+        endpoint="/api/v1/predictions",
+        payload=payload,
+    )
+    row = buffer._connection.execute(
+        "SELECT payload_bytes FROM telemetry_outbox WHERE queue_id=?",
+        ("prediction:serialized",),
+    ).fetchone()
+    assert row["payload_bytes"] == expected
+    buffer.close()

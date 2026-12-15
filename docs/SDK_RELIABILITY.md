@@ -127,3 +127,15 @@ client.close()
 `async_ingestion=True` requires `buffer_path`. A single daemon worker drains bounded batches and is woken when an event is enqueued. The synchronous SDK remains the default. The worker does not run in the model inference call; the producer returns after the durable local transaction commits. Queue saturation still raises `BufferFullError` to the producer, so asynchronous mode does not silently drop events.
 
 `flush(timeout=...)` waits for due pending and in-flight records to reach a terminal state (delivered or dead letter) or for the wait deadline to expire. It returns counts, including `timed_out`, and does not hide pending work. HTTP requests still have their own configured `timeout`; the flush wait timeout cannot cancel an in-progress network request. `close(timeout=...)` stops the worker and closes SQLite, but does not discard unacknowledged records or implicitly promise that they were delivered. Call `flush` first when shutdown should wait for remote acknowledgement. If the worker cannot stop within the close timeout, `close` raises `TimeoutError` and leaves the outbox connection open; call `close` again after the in-flight request has completed. The last worker exception type is available through `client.worker_error`, without exposing error text or credentials.
+
+
+## Explicit ingestion backpressure
+
+The durable outbox supports two explicit producer overflow policies:
+
+- `backpressure_policy="reject"` (default): raise `BufferFullError` immediately when record or byte capacity is exhausted.
+- `backpressure_policy="block"`: wait for capacity to become available for at most `enqueue_timeout` seconds, then raise `BufferFullError` without discarding the event.
+
+Oversized events that cannot fit even in an empty buffer are rejected immediately, rather than waiting pointlessly. There is deliberately no silent-drop policy for prediction or label telemetry. In async mode, a blocked producer wakes the local delivery worker to make room sooner. In synchronous buffer mode, another application-owned flusher must free capacity or the enqueue wait expires.
+
+`buffer_status()` reports pending/in-flight/dead-letter counts, queue depth, record and byte limits, available capacity, utilization percentage and the age of the oldest unfinished event. The latter is a local queue-lag signal, not a claim about server processing latency. Worker batch size remains bounded by `worker_batch_size`; the outbox has independent record and byte caps.
