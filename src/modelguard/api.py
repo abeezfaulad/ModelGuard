@@ -1172,6 +1172,45 @@ def create_app(
             model_id=model_id, model_version=model_version,
         )}
 
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/alerts")
+    def list_model_alerts(
+        model_id: str, model_version: str, limit: int = 100,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
+        if not 1 <= limit <= 1000:
+            raise HTTPException(status_code=422, detail="limit must be between 1 and 1000")
+        if not store.has_model_version(model_id=model_id, version=model_version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        return {"alerts": store.list_alerts(
+            model_id=model_id, model_version=model_version, limit=limit,
+        )}
+
+    @app.post("/api/v1/models/{model_id}/versions/{model_version}/alerts/{alert_id}/acknowledge")
+    def acknowledge_model_alert(
+        model_id: str, model_version: str, alert_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace,
+            permission="investigation:write", model_id=model_id,
+        )
+        try:
+            changed = store.acknowledge_alert(
+                alert_id=alert_id, model_id=model_id, model_version=model_version,
+                acknowledged_at=_now(), acknowledged_by=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "alert_id": alert_id, "acknowledged": True, "changed": changed,
+            "audit_recorded": changed,
+        }
+
     @app.post("/api/v1/security/api-keys", status_code=201)
     def create_api_key(
         payload: APIKeyCreateIn,
