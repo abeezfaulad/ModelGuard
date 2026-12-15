@@ -15,11 +15,12 @@ ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     "owner": frozenset({
         "workspace:read", "workspace:admin", "model:read", "model:write",
         "ingest:write", "monitor:read", "investigation:write", "audit:read",
-        "credential:admin",
+        "credential:admin", "identity:admin",
     }),
     "admin": frozenset({
         "workspace:read", "model:read", "model:write", "ingest:write",
         "monitor:read", "investigation:write", "audit:read", "credential:admin",
+        "identity:admin",
     }),
     "operator": frozenset({
         "workspace:read", "model:read", "model:write", "ingest:write",

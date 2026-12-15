@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -24,6 +26,7 @@ class SQLiteEventStore:
     """Persist model identities, predictions and delayed labels in local SQLite."""
 
     def __init__(self, database: str | Path = ":memory:") -> None:
+        self._database_path = str(database)
         self._connection = sqlite3.connect(str(database), timeout=5.0, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._lock = RLock()
@@ -36,6 +39,18 @@ class SQLiteEventStore:
                 name TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS workspace_memberships (
+                issuer TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                revoked_at TEXT,
+                PRIMARY KEY(issuer, subject, workspace_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_workspace_memberships_workspace
+                ON workspace_memberships(workspace_id, revoked_at, subject);
             CREATE TABLE IF NOT EXISTS api_credentials (
                 credential_id TEXT PRIMARY KEY,
                 key_hash TEXT NOT NULL UNIQUE,
@@ -581,6 +596,111 @@ class SQLiteEventStore:
                 (workspace_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_workspace_membership(
+        self, *, issuer: str, subject: str, workspace_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT issuer, subject, workspace_id, role, created_at, updated_at "
+                "FROM workspace_memberships WHERE issuer = ? AND subject = ? "
+                "AND workspace_id = ? AND revoked_at IS NULL",
+                (issuer, subject, workspace_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_workspace_memberships(self, *, workspace_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT issuer, subject, workspace_id, role, created_at, updated_at, revoked_at "
+                "FROM workspace_memberships WHERE workspace_id = ? "
+                "ORDER BY subject, issuer",
+                (workspace_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_workspace_membership(
+        self, *, issuer: str, subject: str, workspace_id: str, role: str,
+        occurred_at: str, actor_credential_id: str,
+    ) -> bool:
+        if not isinstance(issuer, str) or not issuer.startswith("https://") or len(issuer) > 500:
+            raise ValueError("membership issuer must be a valid HTTPS issuer")
+        if not isinstance(subject, str) or not subject or len(subject) > 255:
+            raise ValueError("membership subject must be non-empty and at most 255 characters")
+        if role not in {"owner", "admin", "operator", "analyst", "ingestor", "reader"}:
+            raise ValueError("unsupported membership role")
+        self._parse_timestamp(occurred_at)
+        if not isinstance(actor_credential_id, str) or not actor_credential_id.strip():
+            raise ValueError("membership actor must be non-empty")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            existing = self._connection.execute(
+                "SELECT role, revoked_at FROM workspace_memberships "
+                "WHERE issuer = ? AND subject = ? AND workspace_id = ?",
+                (issuer, subject, workspace_id),
+            ).fetchone()
+            if existing is not None and existing["revoked_at"] is None and existing["role"] == role:
+                return False
+            if existing is not None and existing["revoked_at"] is None and existing["role"] == "owner" and role != "owner":
+                owners = self._connection.execute(
+                    "SELECT COUNT(*) FROM workspace_memberships "
+                    "WHERE workspace_id = ? AND role = 'owner' AND revoked_at IS NULL",
+                    (workspace_id,),
+                ).fetchone()[0]
+                if owners <= 1:
+                    raise ValueError("cannot remove the last active workspace owner")
+            self._connection.execute(
+                "INSERT INTO workspace_memberships "
+                "(issuer, subject, workspace_id, role, created_at, updated_at, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL) "
+                "ON CONFLICT(issuer, subject, workspace_id) DO UPDATE SET "
+                "role = excluded.role, updated_at = excluded.updated_at, revoked_at = NULL",
+                (issuer, subject, workspace_id, role, occurred_at, occurred_at),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=occurred_at,
+                actor_credential_id=actor_credential_id,
+                action="workspace.membership.granted" if existing is None or existing["revoked_at"] else "workspace.membership.changed",
+                target_id=hashlib.sha256((issuer + "\\0" + subject).encode("utf-8")).hexdigest(),
+                details={"role": role},
+            )
+            return True
+
+    def revoke_workspace_membership(
+        self, *, issuer: str, subject: str, workspace_id: str,
+        occurred_at: str, actor_credential_id: str,
+    ) -> bool:
+        self._parse_timestamp(occurred_at)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            existing = self._connection.execute(
+                "SELECT role, revoked_at FROM workspace_memberships "
+                "WHERE issuer = ? AND subject = ? AND workspace_id = ?",
+                (issuer, subject, workspace_id),
+            ).fetchone()
+            if existing is None or existing["revoked_at"] is not None:
+                return False
+            if existing["role"] == "owner":
+                owners = self._connection.execute(
+                    "SELECT COUNT(*) FROM workspace_memberships "
+                    "WHERE workspace_id = ? AND role = 'owner' AND revoked_at IS NULL",
+                    (workspace_id,),
+                ).fetchone()[0]
+                if owners <= 1:
+                    raise ValueError("cannot revoke the last active workspace owner")
+            self._connection.execute(
+                "UPDATE workspace_memberships SET revoked_at = ?, updated_at = ? "
+                "WHERE issuer = ? AND subject = ? AND workspace_id = ? AND revoked_at IS NULL",
+                (occurred_at, occurred_at, issuer, subject, workspace_id),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=occurred_at,
+                actor_credential_id=actor_credential_id,
+                action="workspace.membership.revoked",
+                target_id=hashlib.sha256((issuer + "\\0" + subject).encode("utf-8")).hexdigest(),
+                details={"role": existing["role"]},
+            )
+            return True
 
     def register_model(
         self, *, model_id: str, display_name: str, created_at: str,
@@ -1167,6 +1287,41 @@ class SQLiteEventStore:
                 return {"valid": False, "event_count": len(rows), "broken_at": row["audit_id"]}
             previous_hash = row["entry_hash"]
         return {"valid": True, "event_count": len(rows), "broken_at": None}
+
+    def backup_to(self, destination: str | Path) -> Path:
+        """Create an integrity-checked, transactionally consistent SQLite backup.
+
+        The backup is written to a temporary file in the destination directory
+        and atomically replaces the destination only after SQLite's backup API
+        completes and PRAGMA integrity_check succeeds. This is a local backup
+        primitive, not an off-host backup or restore orchestration service.
+        """
+        target_path = Path(destination).expanduser().resolve()
+        if self._database_path != ":memory:" and target_path == Path(self._database_path).expanduser().resolve():
+            raise ValueError("backup destination must differ from the live database")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        with self._lock:
+            try:
+                with tempfile.NamedTemporaryFile(
+                    prefix=f".{target_path.name}.", suffix=".backup",
+                    dir=target_path.parent, delete=False,
+                ) as temporary:
+                    temporary_path = Path(temporary.name)
+                backup_connection = sqlite3.connect(str(temporary_path), timeout=5.0)
+                try:
+                    self._connection.backup(backup_connection)
+                    result = backup_connection.execute("PRAGMA integrity_check").fetchone()
+                    if result is None or result[0] != "ok":
+                        raise sqlite3.DatabaseError("SQLite backup integrity check failed")
+                finally:
+                    backup_connection.close()
+                os.replace(temporary_path, target_path)
+                temporary_path = None
+                return target_path
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
 
     def close(self) -> None:
         with self._lock:

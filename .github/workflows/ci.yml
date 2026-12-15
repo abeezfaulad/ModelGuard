@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - run: python -m pip install -e ".[dev,api]"
+      - run: python -m pip install -e ".[dev,api,identity]"
       - run: python -m pytest
       - run: python -m compileall -q src tests
       - run: python -m ruff check --select E4,E9,F src tests

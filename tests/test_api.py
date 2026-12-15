@@ -471,3 +471,109 @@ def test_api_rejects_short_bootstrap_secret(tmp_path):
 
     with pytest.raises(ValueError, match="at least 32 characters"):
         create_app(str(tmp_path / "weak-bootstrap.db"), api_key="short-secret")
+
+
+def test_oidc_identity_requires_workspace_membership_and_respects_role(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    import modelguard.api as api
+
+    class FakeVerifier:
+        def __init__(self, **kwargs):
+            self.issuer = kwargs["issuer"]
+
+        def verify(self, token):
+            if token != "signed-test-access-token":
+                from modelguard.oidc import OIDCAuthenticationError
+                raise OIDCAuthenticationError("invalid")
+            return {"iss": self.issuer, "sub": "user-123"}
+
+    monkeypatch.setattr(api, "OIDCVerifier", FakeVerifier)
+    client = TestClient(api.create_app(
+        str(tmp_path / "oidc.db"),
+        api_key=TEST_API_KEY,
+        oidc_issuer="https://identity.example.test/",
+        oidc_audience="modelguard-api",
+        oidc_jwks_url="https://identity.example.test/.well-known/jwks.json",
+    ))
+    owner = {
+        "Authorization": f"Bearer {TEST_API_KEY}",
+        "X-ModelGuard-Workspace": "default",
+    }
+    granted = client.post(
+        "/api/v1/identity/memberships",
+        json={"subject": "user-123", "role": "reader"},
+        headers=owner,
+    )
+    assert granted.status_code == 201
+    user_headers = {
+        "Authorization": "Bearer signed-test-access-token",
+        "X-ModelGuard-Workspace": "default",
+    }
+    assert client.get("/api/v1/models", headers=user_headers).status_code == 200
+    assert client.post(
+        "/api/v1/models",
+        json={"model_id": "denied", "display_name": "Denied"},
+        headers=user_headers,
+    ).status_code == 403
+    assert client.get(
+        "/api/v1/models",
+        headers={"Authorization": "Bearer signed-test-access-token"},
+    ).status_code == 401
+    assert client.get(
+        "/api/v1/models",
+        headers={**user_headers, "X-ModelGuard-Workspace": "other"},
+    ).status_code == 401
+    revoked = client.delete(
+        "/api/v1/identity/memberships?subject=user-123",
+        headers=owner,
+    )
+    assert revoked.status_code == 200
+    assert client.get("/api/v1/models", headers=user_headers).status_code == 401
+
+
+def test_oidc_membership_role_grants_are_limited_by_actor_permissions(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    import modelguard.api as api
+
+    class FakeVerifier:
+        def __init__(self, **kwargs):
+            self.issuer = kwargs["issuer"]
+
+        def verify(self, token):
+            return {"iss": self.issuer, "sub": "admin-user"}
+
+    monkeypatch.setattr(api, "OIDCVerifier", FakeVerifier)
+    client = TestClient(api.create_app(
+        str(tmp_path / "oidc-role.db"),
+        api_key=TEST_API_KEY,
+        oidc_issuer="https://identity.example.test/",
+        oidc_audience="modelguard-api",
+        oidc_jwks_url="https://identity.example.test/jwks",
+    ))
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}", "X-ModelGuard-Workspace": "default"}
+    assert client.post(
+        "/api/v1/identity/memberships",
+        json={"subject": "admin-user", "role": "analyst"},
+        headers=owner,
+    ).status_code == 201
+    analyst = {"Authorization": "Bearer any-token", "X-ModelGuard-Workspace": "default"}
+    assert client.post(
+        "/api/v1/identity/memberships",
+        json={"subject": "other-user", "role": "owner"},
+        headers=analyst,
+    ).status_code == 403
+
+
+def test_oidc_membership_admin_requires_oidc_configuration(tmp_path):
+    client = _test_client(tmp_path / "no-oidc.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    result = client.post(
+        "/api/v1/identity/memberships",
+        json={"subject": "user-1", "role": "reader"},
+        headers=headers,
+    )
+    assert result.status_code == 503
