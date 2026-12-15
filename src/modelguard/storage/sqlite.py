@@ -232,6 +232,19 @@ class SQLiteEventStore:
                 created_by TEXT NOT NULL,
                 PRIMARY KEY(workspace_id, data_class, policy_version)
             );
+            CREATE TABLE IF NOT EXISTS feature_payload_retention_policies (
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                policy_version TEXT NOT NULL,
+                retention_days INTEGER NOT NULL CHECK(retention_days > 0),
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                PRIMARY KEY(workspace_id, policy_version)
+            );
+            CREATE TABLE IF NOT EXISTS feature_payload_retention_policies_no_update_dummy (
+                unused INTEGER
+            );
+            DROP TABLE feature_payload_retention_policies_no_update_dummy;
             CREATE TABLE IF NOT EXISTS retention_holds (
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
                 event_id TEXT NOT NULL,
@@ -1485,7 +1498,7 @@ class SQLiteEventStore:
         self, *, workspace_id: str, data_class: str, policy_version: str,
         retention_days: int, enabled: bool, created_at: str, created_by: str,
     ) -> bool:
-        if data_class not in {"prediction_events", "operational_events"}:
+        if data_class not in {"prediction_events", "operational_events", "feature_payloads"}:
             raise ValueError("unsupported retention data class")
         if type(retention_days) is not int or retention_days < 1:
             raise ValueError("retention_days must be a positive integer")
@@ -1498,20 +1511,35 @@ class SQLiteEventStore:
             self._connection.execute("BEGIN IMMEDIATE")
             if not self.workspace_exists(workspace_id):
                 raise LookupError("workspace not found")
-            existing = self._connection.execute(
-                "SELECT retention_days, enabled FROM retention_policies "
-                "WHERE workspace_id=? AND data_class=? AND policy_version=?",
-                (workspace_id, data_class, policy_version),
-            ).fetchone()
-            if existing:
-                if tuple(existing) == (retention_days, int(enabled)):
-                    return False
-                raise RegistryConflictError("retention policy versions are immutable")
-            self._connection.execute(
-                "INSERT INTO retention_policies VALUES(?,?,?,?,?,?,?)",
-                (workspace_id, data_class, policy_version, retention_days,
-                 int(enabled), created_at, created_by),
-            )
+            if data_class == "feature_payloads":
+                existing = self._connection.execute(
+                    "SELECT retention_days, enabled FROM feature_payload_retention_policies "
+                    "WHERE workspace_id=? AND policy_version=?",
+                    (workspace_id, policy_version),
+                ).fetchone()
+                if existing:
+                    if tuple(existing) == (retention_days, int(enabled)):
+                        return False
+                    raise RegistryConflictError("retention policy versions are immutable")
+                self._connection.execute(
+                    "INSERT INTO feature_payload_retention_policies VALUES(?,?,?,?,?,?)",
+                    (workspace_id, policy_version, retention_days, int(enabled), created_at, created_by),
+                )
+            else:
+                existing = self._connection.execute(
+                    "SELECT retention_days, enabled FROM retention_policies "
+                    "WHERE workspace_id=? AND data_class=? AND policy_version=?",
+                    (workspace_id, data_class, policy_version),
+                ).fetchone()
+                if existing:
+                    if tuple(existing) == (retention_days, int(enabled)):
+                        return False
+                    raise RegistryConflictError("retention policy versions are immutable")
+                self._connection.execute(
+                    "INSERT INTO retention_policies VALUES(?,?,?,?,?,?,?)",
+                    (workspace_id, data_class, policy_version, retention_days,
+                     int(enabled), created_at, created_by),
+                )
             self._append_security_audit_event_locked(
                 workspace_id=workspace_id, occurred_at=created_at,
                 actor_credential_id=created_by, action="retention.policy_created",
@@ -1581,22 +1609,44 @@ class SQLiteEventStore:
     ) -> dict[str, Any]:
         from datetime import datetime, timedelta, timezone
         self._parse_timestamp(now)
-        if data_class not in {"prediction_events", "operational_events"}:
+        if data_class not in {"prediction_events", "operational_events", "feature_payloads"}:
             raise ValueError("unsupported retention data class")
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            policy = self._connection.execute(
-                "SELECT retention_days,enabled FROM retention_policies "
-                "WHERE workspace_id=? AND data_class=? AND policy_version=?",
-                (workspace_id, data_class, policy_version),
-            ).fetchone()
+            if data_class == "feature_payloads":
+                policy = self._connection.execute(
+                    "SELECT retention_days,enabled FROM feature_payload_retention_policies "
+                    "WHERE workspace_id=? AND policy_version=?",
+                    (workspace_id, policy_version),
+                ).fetchone()
+            else:
+                policy = self._connection.execute(
+                    "SELECT retention_days,enabled FROM retention_policies "
+                    "WHERE workspace_id=? AND data_class=? AND policy_version=?",
+                    (workspace_id, data_class, policy_version),
+                ).fetchone()
             if policy is None:
                 raise LookupError("retention policy not found")
             if not policy["enabled"]:
                 raise ValueError("retention policy is disabled")
             instant = datetime.fromisoformat(now.replace("Z", "+00:00"))
             cutoff = (instant - timedelta(days=policy["retention_days"])).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            if data_class == "prediction_events":
+            if data_class == "feature_payloads":
+                rows = self._connection.execute(
+                    "SELECT p.event_id FROM prediction_events p JOIN models m ON m.model_id=p.model_id "
+                    "WHERE m.workspace_id=? AND p.occurred_at < ? AND p.features_json IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM retention_holds h WHERE h.workspace_id=? "
+                    "AND h.event_id=p.event_id AND h.released_at IS NULL) ORDER BY p.event_id",
+                    (workspace_id, cutoff, workspace_id),
+                ).fetchall()
+                identifiers = [row["event_id"] for row in rows]
+                if identifiers:
+                    marks = ",".join("?" for _ in identifiers)
+                    self._connection.execute(
+                        f"UPDATE prediction_events SET features_json=NULL WHERE event_id IN ({marks})",
+                        identifiers,
+                    )
+            elif data_class == "prediction_events":
                 rows = self._connection.execute(
                     "SELECT p.event_id FROM prediction_events p JOIN models m ON m.model_id=p.model_id "
                     "WHERE m.workspace_id=? AND p.occurred_at < ? "
