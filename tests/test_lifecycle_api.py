@@ -4,7 +4,7 @@ from modelguard.api import create_app
 API_KEY = "integration-test-modelguard-key-with-32-bytes"
 
 
-def client_for(path, *, retraining_policy_enabled=True):
+def client_for(path, *, retraining_policy_enabled=True, retraining_cooldown_seconds=0):
     from fastapi.testclient import TestClient
     return TestClient(create_app(
         str(path), api_key=API_KEY,
@@ -12,7 +12,7 @@ def client_for(path, *, retraining_policy_enabled=True):
         retraining_policy_version="test-1",
         retraining_policy_enabled=retraining_policy_enabled,
         retraining_min_labeled_samples=4,
-        retraining_cooldown_seconds=0,
+        retraining_cooldown_seconds=retraining_cooldown_seconds,
     ))
 
 
@@ -79,8 +79,24 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
     # the returned identity is the deployment-owned policy frozen at startup.
     assert authorized.json()["policy_id"] == "integration-managed"
     assert authorized.json()["policy_version"] == "test-1"
-    assert client.post("/api/v1/lifecycle/retraining/train-1/approve",
-                       headers=headers, json={"reason": "reviewed evidence"}).status_code == 200
+    self_approval = client.post(
+        "/api/v1/lifecycle/retraining/train-1/approve",
+        headers=headers, json={"reason": "requester cannot approve"},
+    )
+    assert self_approval.status_code == 409
+
+    issued = client.post(
+        "/api/v1/security/api-keys", headers=headers, json={"role": "admin"},
+    )
+    assert issued.status_code == 201
+    approver_headers = {
+        "Authorization": f"Bearer {issued.json()['api_key']}",
+    }
+    approval = client.post(
+        "/api/v1/lifecycle/retraining/train-1/approve",
+        headers=approver_headers, json={"reason": "independent review completed"},
+    )
+    assert approval.status_code == 200
 
     client.app.state.event_store.record_investigation(
         investigation_id="inv-drift", model_id="risk", model_version="1",
@@ -380,3 +396,53 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
 
     assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
+
+def test_retraining_cooldown_is_rechecked_when_approving_previously_eligible_requests(tmp_path):
+    client = client_for(
+        tmp_path / "approval-cooldown.db", retraining_cooldown_seconds=3600,
+    )
+    headers = setup_model(client)
+    for investigation_id in ("inv-first", "inv-second"):
+        client.app.state.event_store.record_investigation(
+            investigation_id=investigation_id, model_id="risk", model_version="1",
+            created_at="2026-12-14T12:00:00Z",
+            window_start="2026-12-13T00:00:00Z",
+            window_end="2026-12-14T00:00:00Z", status="degraded",
+            rationale="server-evaluated performance degradation",
+            evidence={
+                "provenance": "server_recomputed_from_persisted_event_store_snapshot",
+                "performance": {"decision_state": "degraded", "labeled_count": 200},
+            },
+        )
+
+    def authorize(request_id, investigation_id):
+        return client.post(
+            "/api/v1/lifecycle/retraining/authorize",
+            headers=headers,
+            json={
+                "request_id": request_id, "model_id": "risk", "model_version": "1",
+                "investigation_id": investigation_id,
+            },
+        )
+
+    first = authorize("train-first", "inv-first")
+    second = authorize("train-second", "inv-second")
+    assert first.json()["status"] == "eligible_for_approval"
+    assert second.json()["status"] == "eligible_for_approval"
+
+    issued = client.post(
+        "/api/v1/security/api-keys", headers=headers, json={"role": "admin"},
+    )
+    approver_headers = {"Authorization": f"Bearer {issued.json()['api_key']}"}
+    approved = client.post(
+        "/api/v1/lifecycle/retraining/train-first/approve",
+        headers=approver_headers, json={"reason": "first independent approval"},
+    )
+    assert approved.status_code == 200
+
+    blocked = client.post(
+        "/api/v1/lifecycle/retraining/train-second/approve",
+        headers=approver_headers, json={"reason": "must be blocked by cooldown"},
+    )
+    assert blocked.status_code == 409
+    assert "cooldown" in blocked.json()["detail"]
