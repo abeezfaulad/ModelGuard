@@ -38,6 +38,14 @@ jobs:
       - run: python -m pytest
       - run: python -m compileall -q src tests
       - run: python -m ruff check --select E4,E9,F src tests
+      - name: Build and validate release distributions
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+          python -m twine check dist/*
+          python -m pip install --no-deps --target /tmp/modelguard-wheel dist/*.whl
+          PYTHONPATH=/tmp/modelguard-wheel python -c "import modelguard; print('wheel import OK')"
 
   self-hosted-compose:
     runs-on: ubuntu-latest
