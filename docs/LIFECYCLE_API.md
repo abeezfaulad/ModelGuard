@@ -75,6 +75,18 @@ verification, and initial operator controls for:
 
 The console displays API responses and keeps the API key in component memory rather than
 browser local storage. It is an initial operator surface, not a complete management UI.
+
+The console also provides model/version-scoped monitoring queries for classification and
+regression performance, predicted-class confidence reliability, and operational health over
+explicit ISO-8601 windows. Delayed-label endpoints use a separate labels-as-of cutoff. Operators
+can load persisted investigation history and model audit history, and submit evidence-based
+investigation evaluations using immutable policy/profile identifiers and aggregate current-feature
+counts. The server recomputes evidence from a consistent persisted-data snapshot; the console
+renders the returned evidence and status without treating missing samples as healthy.
+
+The monitoring form requires the operator to enter a model ID and version. The current API does
+not expose a model-version listing endpoint, so the console does not infer or fabricate versions.
+
 It does not execute training, construct reproducible datasets, collect live serving
 telemetry, register/promote deployment artifacts, or perform deployment promotion and
 rollback. The local `DeploymentController` remains a separate Python interface.
