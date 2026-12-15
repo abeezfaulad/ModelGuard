@@ -31,6 +31,14 @@ export default function Home() {
   const [busy, setBusy] = useState(false);
   const [modelId, setModelId] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const [retentionPayload, setRetentionPayload] = useState(JSON.stringify({data_class:"prediction_events",policy_version:"v1",retention_days:90,enabled:true},null,2));
+  const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id",policy_id:"production",policy_version:"1",enabled:true,min_labeled_samples:100,cooldown_seconds:86400},null,2));
+  const [approvalRequestId, setApprovalRequestId] = useState("request-001");
+  const [approvalReason, setApprovalReason] = useState("");
+  const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({candidate_id:"risk-v2",model_id:"risk",incumbent_metrics:{accuracy:0.9},candidate_metrics:{accuracy:0.92},constraints:{accuracy:{minimum:0.85,max_regression:0.01}},candidate_sample_size:500,minimum_sample_size:100},null,2));
+  const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({deployment_id:"deployment-001",model_id:"risk",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
+  const [operationBusy, setOperationBusy] = useState("");
+  const [operationResult, setOperationResult] = useState<{title:string;data:unknown}|null>(null);
 
   const refresh = useCallback(async () => {
     if (!key) return;
@@ -55,6 +63,31 @@ export default function Home() {
   useEffect(() => {
     if (key.length >= 32) void refresh();
   }, [key, workspace, refresh]);
+
+  const runJsonOperation = async (title: string, path: string, raw: string) => {
+    setOperationBusy(title);
+    setOperationResult(null);
+    try {
+      const body: unknown = JSON.parse(raw);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Request body must be a JSON object.");
+      const response = await api(path, key, workspace, { method: "POST", body: JSON.stringify(body) });
+      setOperationResult({title,data:response});
+      setStatus(`${title} completed. Review the API evidence below.`);
+    } catch (error) {
+      setOperationResult({title: `${title} failed`, data:{error:error instanceof Error ? error.message : "Request failed"}});
+    } finally { setOperationBusy(""); }
+  };
+
+  const applyRetention = async () => {
+    try {
+      const policy = JSON.parse(retentionPayload) as {data_class?:string;policy_version?:string};
+      await runJsonOperation("Apply retention policy","/api/v1/retention/apply",JSON.stringify({
+        data_class: policy.data_class, policy_version: policy.policy_version,
+      }));
+    } catch (error) {
+      setOperationResult({title:"Apply retention policy failed",data:{error:error instanceof Error ? error.message : "Invalid policy JSON"}});
+    }
+  };
 
   const createModel = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -86,7 +119,8 @@ export default function Home() {
         <nav className="nav">
           <a className="active" href="#overview">Overview</a>
           <a href="#registry">Model registry</a>
-          <a href="#operations">Operations</a>
+          <a href="#retention">Data retention</a>
+          <a href="#lifecycle">Lifecycle gates</a>
           <a href="#governance">Governance</a>
         </nav>
         <div className="sidebar-bottom">
@@ -142,9 +176,48 @@ export default function Home() {
           </article>
         </section>
 
+
+        <section id="retention" className="panel operation-panel">
+          <div className="eyebrow">PRIVACY / DATA GOVERNANCE</div><h2>Retention controls</h2>
+          <p className="section-copy">Create an immutable workspace policy, then apply it deliberately. Applying expiry is destructive and removes eligible records and linked labels.</p>
+          <label>Policy request (JSON)<textarea rows={6} value={retentionPayload} onChange={e=>setRetentionPayload(e.target.value)} /></label>
+          <div className="action-row">
+            <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Create retention policy","/api/v1/retention/policies",retentionPayload)}>Create policy</button>
+            <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void applyRetention()}>Apply expiry</button>
+          </div>
+          <p className="privacy-note">Check workspace, data class, policy version and legal holds before applying. This is a manual operation; no scheduler is configured.</p>
+        </section>
+
+        <section id="lifecycle" className="panel operation-panel">
+          <div className="eyebrow">LIFECYCLE / EXPLICIT AUTHORIZATION</div><h2>Retraining authorization</h2>
+          <p className="section-copy">The API resolves persisted server-recomputed evidence. Drift-only or insufficient performance evidence is denied. Approval records permission only; it does not start training.</p>
+          <label>Authorization request (JSON)<textarea rows={8} value={retrainingPayload} onChange={e=>setRetrainingPayload(e.target.value)} /></label>
+          <div className="action-row">
+            <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate retraining authorization","/api/v1/lifecycle/retraining/authorize",retrainingPayload)}>Evaluate authorization</button>
+          </div>
+          <label>Request ID to approve<input value={approvalRequestId} onChange={e=>setApprovalRequestId(e.target.value)} /></label>
+          <label>Approval reason<input value={approvalReason} onChange={e=>setApprovalReason(e.target.value)} placeholder="Explain why this retraining request is approved" /></label>
+          <button disabled={!connected || Boolean(operationBusy) || !approvalRequestId.trim() || !approvalReason.trim()} onClick={()=>void runJsonOperation("Approve retraining request",`/api/v1/lifecycle/retraining/${encodeURIComponent(approvalRequestId)}/approve`,JSON.stringify({reason:approvalReason}))}>Approve request</button>
+
+          <div className="subsection-heading"><div className="eyebrow">CANDIDATE EVALUATION</div><h3>Validate candidate against incumbent</h3></div>
+          <p className="section-copy">Use measured metrics, explicit constraints and adequate sample sizes. A passing result is not deployment authorization.</p>
+          <label>Candidate validation request (JSON)<textarea rows={10} value={candidatePayload} onChange={e=>setCandidatePayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Validate candidate","/api/v1/lifecycle/candidates/validate",candidatePayload)}>Run candidate validation</button>
+
+          <div className="subsection-heading"><div className="eyebrow">ROLLOUT EVIDENCE</div><h3>Evaluate canary health</h3></div>
+          <p className="section-copy">The current endpoint evaluates operator-submitted metrics; it does not collect live serving telemetry or promote deployments.</p>
+          <label>Canary check request (JSON)<textarea rows={10} value={canaryPayload} onChange={e=>setCanaryPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate canary","/api/v1/lifecycle/canary/check",canaryPayload)}>Evaluate canary</button>
+        </section>
+
+        {operationResult && <section className="panel result-panel" aria-live="polite">
+          <div className="panel-heading"><div><div className="eyebrow">API RESPONSE</div><h2>{operationResult.title}</h2></div><button className="quiet" onClick={()=>setOperationResult(null)}>Dismiss</button></div>
+          <pre>{JSON.stringify(operationResult.data,null,2)}</pre>
+        </section>}
+
         <section id="operations" className="bottom-note">
           <div><span className="dot" /> API contract mode</div>
-          <p>This console currently uses the existing registry and security-audit API routes. Retraining authorization, canary results and retention controls are not yet exposed as production API endpoints.</p>
+          <p>This console exposes the implemented manual retention, retraining authorization/approval, candidate validation and canary-check endpoints. It does not execute training, collect live canary telemetry, or perform deployment promotion and rollback.</p>
         </section>
         <footer>MODELGUARD <span>LOCAL-FIRST · MODEL-AGNOSTIC · AUDITABLE</span></footer>
       </section>

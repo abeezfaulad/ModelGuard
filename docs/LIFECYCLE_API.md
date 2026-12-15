@@ -59,18 +59,32 @@ traffic or automatically observe real serving metrics.
 - `POST /api/v1/retention/holds` places a prediction event on legal/incident hold.
 - `DELETE /api/v1/retention/holds/{event_id}` releases an active hold.
 
-The implemented classes are prediction events (with linked labels) and operational
-events. Security audit records, investigations, profiles, derived artifacts and backups
-are not removed by these policies. The apply operation is transactional with its
-hash-linked security audit append. It is manually invoked; no scheduler is included.
+The implemented classes are prediction events (with linked labels), raw feature payloads
+and operational events. Feature-payload expiry clears only the raw feature values from
+eligible prediction records; it preserves prediction metadata and linked labels. Active
+legal holds prevent both event deletion and feature clearing. Security audit records,
+investigations, profiles, derived artifacts and backups are not removed by these policies.
+The apply operation is transactional with its hash-linked security audit append. It is
+manually invoked; no scheduler is included.
 
 ## Console and current API coverage
 
-The Next.js console reads the existing model registry and verifies the security audit
-chain. It is a starter control surface, not yet a complete investigation/retraining/
-deployment UI. API endpoints above are available for clients, but artifact registration,
-training execution, deployment promotion and rollback are not exposed through the
-browser console.
+The Next.js console provides workspace API connection, model registration, security-audit
+verification, and initial operator controls for:
+- Creating immutable retention policies and manually applying expiry.
+- Evaluating retraining authorization and separately recording an explicit approval.
+- Submitting candidate-vs-incumbent metric validation requests.
+- Evaluating canary health from operator-submitted metrics.
+
+The console displays API responses and keeps the API key in component memory rather than
+browser local storage. It is an initial operator surface, not a complete management UI.
+It does not execute training, construct reproducible datasets, collect live serving
+telemetry, register/promote deployment artifacts, or perform deployment promotion and
+rollback. The local `DeploymentController` remains a separate Python interface.
+
+The console's JSON request editors expose the versioned API payloads directly; operators
+must use measured evidence and verify workspace, policy, model, and request identifiers
+before submitting destructive or privileged actions.
 
 See [self-hosted Docker instructions](SELF_HOSTED_DOCKER.md) and
 [retention policy scope](DATA_RETENTION_POLICY.md).
