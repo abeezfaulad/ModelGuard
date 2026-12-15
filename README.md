@@ -127,7 +127,8 @@ The local deployment controller is single-host infrastructure. It is not a distr
 
 ## API endpoints
 
-- `GET /health`
+- `GET /health` — process liveness
+- `GET /ready` — event-store and lifecycle-ledger readiness
 - `POST /api/v1/models` — register an external model identity
 - `POST /api/v1/models/{model_id}/versions` — register an immutable version
 - `GET /api/v1/models` — list registered models and versions
