@@ -27,6 +27,7 @@ from modelguard.security import (
     Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
 )
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
+from modelguard.notifications import NotificationService, NotificationConfigurationError
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence, distribution_drift,
 )
@@ -34,6 +35,24 @@ from modelguard.monitoring.evidence import (
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class NotificationDestinationIn(BaseModel):
+    destination_id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=120)
+    endpoint_url: str = Field(min_length=1, max_length=2048)
+    secret: str = Field(min_length=16, max_length=4096)
+    enabled: bool = True
+    minimum_severity: str = "warning"
+    max_attempts: int = Field(default=5, ge=1, le=20)
+    backoff_seconds: int = Field(default=30, ge=1, le=3600)
+
+
+class NotificationUpdateIn(BaseModel):
+    enabled: bool
+    minimum_severity: str = "warning"
+    max_attempts: int = Field(default=5, ge=1, le=20)
+    backoff_seconds: int = Field(default=30, ge=1, le=3600)
 
 
 class ModelIn(BaseModel):
@@ -265,6 +284,7 @@ def create_app(
     default_workspace_id = workspace_id
     database = os.environ.get("MODELGUARD_DATABASE", database)
     store = SQLiteEventStore(database)
+    notification_service = NotificationService(database)
     lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
     lifecycle_ledger = LifecycleLedger(lifecycle_database)
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
@@ -286,11 +306,13 @@ def create_app(
     async def lifespan(app: FastAPI):
         yield
         lifecycle_ledger.close()
+        notification_service.close()
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
+    app.state.notification_service = notification_service
 
     def authenticate_bearer(
         supplied: str, selected_workspace: str | None,
@@ -397,6 +419,96 @@ def create_app(
             # Do not reveal whether a model exists in another workspace.
             raise HTTPException(status_code=404, detail="model not found")
         return principal
+
+
+    @app.post("/api/v1/notifications/destinations", status_code=201)
+    def create_notification_destination(payload: NotificationDestinationIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
+        principal = authorize(authorization, workspace_id=workspace, permission="identity:admin")
+        try:
+            notification_service.create_destination(
+                principal.workspace_id, payload.destination_id, payload.name,
+                payload.endpoint_url, payload.secret, payload.enabled,
+                payload.minimum_severity, payload.max_attempts, payload.backoff_seconds,
+                principal.credential_id)
+        except NotificationConfigurationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        store.record_security_audit_event(workspace_id=principal.workspace_id, occurred_at=_now(),
+            actor_credential_id=principal.credential_id, action="notification.destination_created",
+            target_id=payload.destination_id, details={"enabled":payload.enabled})
+        return {"created":True,"destination_id":payload.destination_id,"secret_stored_encrypted":True}
+
+    @app.get("/api/v1/notifications/destinations")
+    def list_notification_destinations(authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
+        principal = authorize(authorization, workspace_id=workspace, permission="monitor:read")
+        return {"destinations":notification_service.list_destinations(principal.workspace_id)}
+
+    @app.patch("/api/v1/notifications/destinations/{destination_id}")
+    def update_notification_destination(destination_id: str, payload: NotificationUpdateIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
+        principal = authorize(authorization, workspace_id=workspace, permission="identity:admin")
+        try:
+            changed=notification_service.update_destination(principal.workspace_id,destination_id,
+                payload.enabled,payload.minimum_severity,payload.max_attempts,payload.backoff_seconds)
+        except NotificationConfigurationError as exc:
+            raise HTTPException(status_code=422,detail=str(exc)) from exc
+        if not changed: raise HTTPException(status_code=404,detail="destination not found")
+        store.record_security_audit_event(workspace_id=principal.workspace_id,occurred_at=_now(),
+            actor_credential_id=principal.credential_id,action="notification.destination_updated",
+            target_id=destination_id,details={"enabled":payload.enabled})
+        return {"updated":True}
+
+    @app.delete("/api/v1/notifications/destinations/{destination_id}")
+    def delete_notification_destination(destination_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
+        principal = authorize(authorization,workspace_id=workspace,permission="identity:admin")
+        deleted=notification_service.delete_destination(principal.workspace_id,destination_id)
+        if not deleted: raise HTTPException(status_code=404,detail="destination not found")
+        store.record_security_audit_event(workspace_id=principal.workspace_id,occurred_at=_now(),
+            actor_credential_id=principal.credential_id,action="notification.destination_deleted",
+            target_id=destination_id,details={})
+        return {"deleted":True}
+
+    @app.get("/api/v1/notifications/deliveries")
+    def list_notification_deliveries(limit: int=100, authorization: str | None=Header(default=None),
+        workspace: str | None=Header(default=None,alias="X-ModelGuard-Workspace")):
+        principal=authorize(authorization,workspace_id=workspace,permission="monitor:read")
+        try: return {"deliveries":notification_service.list_deliveries(principal.workspace_id,limit)}
+        except ValueError as exc: raise HTTPException(status_code=422,detail=str(exc)) from exc
+
+    @app.post("/api/v1/notifications/deliveries/{delivery_id}/retry")
+    def retry_notification_delivery(delivery_id: str,authorization: str | None=Header(default=None),
+        workspace: str | None=Header(default=None,alias="X-ModelGuard-Workspace")):
+        principal=authorize(authorization,workspace_id=workspace,permission="identity:admin")
+        if not notification_service.retry_delivery(principal.workspace_id,delivery_id):
+            raise HTTPException(status_code=404,detail="failed delivery not found")
+        store.record_security_audit_event(workspace_id=principal.workspace_id,occurred_at=_now(),
+            actor_credential_id=principal.credential_id,action="notification.delivery_retried",
+            target_id=delivery_id,details={})
+        return {"retried":True}
+
+    @app.post("/api/v1/models/{model_id}/versions/{model_version}/alerts/{alert_id}/notify")
+    def enqueue_alert_notification(model_id: str,model_version: str,alert_id: str,
+        authorization: str | None=Header(default=None),
+        workspace: str | None=Header(default=None,alias="X-ModelGuard-Workspace")):
+        principal=authorize(authorization,workspace_id=workspace,permission="investigation:write",model_id=model_id)
+        alert=next((x for x in store.list_alerts(model_id=model_id,model_version=model_version,limit=1000)
+                    if x["alert_id"]==alert_id),None)
+        if alert is None: raise HTTPException(status_code=404,detail="alert not found")
+        count=notification_service.enqueue_alert(principal.workspace_id,{
+            "alert_id":alert_id,"model_id":model_id,"model_version":model_version,
+            "severity":alert["severity"],"created_at":alert["created_at"],
+            "rationale":alert["rationale"],"status":alert["status"]})
+        store.record_security_audit_event(workspace_id=principal.workspace_id,occurred_at=_now(),
+            actor_credential_id=principal.credential_id,action="notification.alert_enqueued",
+            target_id=alert_id,details={"deliveries_created":count})
+        return {"deliveries_created":count}
 
     @app.get("/health")
     def health() -> dict[str, str]:
