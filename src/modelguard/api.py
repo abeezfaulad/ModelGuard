@@ -19,6 +19,10 @@ except ImportError as exc:  # pragma: no cover - exercised in minimal installs
 
 from modelguard.oidc import OIDCAuthenticationError, OIDCVerifier
 from modelguard.storage import SQLiteEventStore
+from modelguard.lifecycle import (
+    CanaryPolicy, LifecycleLedger, LifecyclePolicyError, RetrainingPolicy,
+)
+from modelguard.validation import MetricConstraint, validate_candidate
 from modelguard.security import (
     Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
 )
@@ -139,6 +143,62 @@ class WorkspaceMembershipIn(BaseModel):
     role: str = Field(min_length=1, max_length=32)
 
 
+class RetentionPolicyIn(BaseModel):
+    data_class: str
+    policy_version: str = Field(min_length=1, max_length=100)
+    retention_days: int = Field(ge=1, le=36500)
+    enabled: bool = True
+
+
+class RetentionApplyIn(BaseModel):
+    data_class: str
+    policy_version: str = Field(min_length=1, max_length=100)
+
+
+class RetentionHoldIn(BaseModel):
+    event_id: str = Field(min_length=1, max_length=200)
+    reason_code: str = Field(min_length=1, max_length=100)
+
+
+class RetrainingAuthorizationIn(BaseModel):
+    request_id: str = Field(min_length=1, max_length=200)
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    investigation_id: str = Field(min_length=1, max_length=200)
+    policy_id: str = Field(min_length=1, max_length=100)
+    policy_version: str = Field(min_length=1, max_length=100)
+    enabled: bool = False
+    min_labeled_samples: int = Field(ge=1, le=1000000)
+    cooldown_seconds: int = Field(default=86400, ge=0, le=31536000)
+
+
+class LifecycleApprovalIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class CandidateValidationIn(BaseModel):
+    candidate_id: str = Field(min_length=1, max_length=200)
+    model_id: str = Field(min_length=1, max_length=200)
+    incumbent_metrics: dict[str, float]
+    candidate_metrics: dict[str, float]
+    constraints: dict[str, dict[str, Any]]
+    candidate_sample_size: int = Field(ge=0)
+    minimum_sample_size: int = Field(ge=1)
+
+
+class CanaryCheckIn(BaseModel):
+    deployment_id: str = Field(min_length=1, max_length=200)
+    model_id: str = Field(min_length=1, max_length=200)
+    minimum_requests: int = Field(ge=1)
+    maximum_error_rate: float = Field(ge=0, le=1)
+    maximum_p95_latency_ms: float = Field(ge=0)
+    maximum_regression: float = Field(default=0, ge=0, le=1)
+    requests: int = Field(ge=0)
+    errors: int = Field(ge=0)
+    p95_latency_ms: float = Field(ge=0)
+    regression: float = Field(ge=0, le=1)
+
+
 def create_app(
     database: str = "modelguard.db",
     *,
@@ -180,7 +240,10 @@ def create_app(
             "allow_unauthenticated=True."
         )
     default_workspace_id = workspace_id
+    database = os.environ.get("MODELGUARD_DATABASE", database)
     store = SQLiteEventStore(database)
+    lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
+    lifecycle_ledger = LifecycleLedger(lifecycle_database)
     store.create_workspace(workspace_id=workspace_id, name=workspace_name, created_at=_now())
     if expected_key is not None:
         store.upsert_bootstrap_credential(
@@ -190,10 +253,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
+        lifecycle_ledger.close()
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
+    app.state.lifecycle_ledger = lifecycle_ledger
 
     def authenticate_bearer(
         supplied: str, selected_workspace: str | None,
@@ -1258,5 +1323,227 @@ def create_app(
     ) -> dict[str, Any]:
         principal = authorize(authorization, workspace_id=workspace, permission="audit:read")
         return store.verify_security_audit_chain(workspace_id=principal.workspace_id)
+
+
+    @app.post("/api/v1/retention/policies", status_code=201)
+    def create_retention_policy(
+        payload: RetentionPolicyIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        try:
+            inserted = store.create_retention_policy(
+                workspace_id=principal.workspace_id, data_class=payload.data_class,
+                policy_version=payload.policy_version, retention_days=payload.retention_days,
+                enabled=payload.enabled, created_at=_now(),
+                created_by=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RegistryConflictError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"created": True, "inserted": inserted,
+                "workspace_id": principal.workspace_id,
+                "data_class": payload.data_class, "policy_version": payload.policy_version}
+
+    @app.post("/api/v1/retention/apply")
+    def apply_retention_policy(
+        payload: RetentionApplyIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        try:
+            return store.apply_retention_policy(
+                workspace_id=principal.workspace_id, data_class=payload.data_class,
+                policy_version=payload.policy_version, now=_now(),
+                actor_credential_id=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/retention/holds", status_code=201)
+    def create_retention_hold(
+        payload: RetentionHoldIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        try:
+            inserted = store.add_retention_hold(
+                workspace_id=principal.workspace_id, event_id=payload.event_id,
+                reason_code=payload.reason_code, created_at=_now(),
+                created_by=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"created": inserted, "event_id": payload.event_id}
+
+    @app.delete("/api/v1/retention/holds/{event_id}")
+    def release_retention_hold(
+        event_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="retention:admin",
+        )
+        released = store.release_retention_hold(
+            workspace_id=principal.workspace_id, event_id=event_id,
+            occurred_at=_now(), released_by=principal.credential_id,
+        )
+        if not released:
+            raise HTTPException(status_code=404, detail="active retention hold not found")
+        return {"released": True, "event_id": event_id}
+
+
+    @app.post("/api/v1/lifecycle/retraining/authorize", status_code=201)
+    def authorize_retraining(
+        payload: RetrainingAuthorizationIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+            model_id=payload.model_id,
+        )
+        try:
+            persisted = store.list_investigations(
+                model_id=payload.model_id, model_version=payload.model_version,
+            )
+            investigation = next(
+                (item for item in persisted
+                 if item["investigation_id"] == payload.investigation_id), None,
+            )
+            if investigation is None:
+                raise LifecyclePolicyError("persisted investigation not found")
+            evidence = investigation.get("evidence", {})
+            if evidence.get("provenance") != "server_recomputed_from_persisted_event_store_snapshot":
+                raise LifecyclePolicyError("investigation evidence is not server-recomputed")
+            performance = evidence.get("performance", {})
+            performance_state = performance.get("decision_state", "unknown")
+            labeled_samples = performance.get("labeled_count", 0)
+            policy = RetrainingPolicy(
+                policy_id=payload.policy_id, version=payload.policy_version,
+                enabled=payload.enabled, min_labeled_samples=payload.min_labeled_samples,
+                cooldown_seconds=payload.cooldown_seconds,
+            )
+            last_approved = lifecycle_ledger.last_approved_retraining_at(
+                workspace_id=principal.workspace_id, model_id=payload.model_id,
+            )
+            result = lifecycle_ledger.authorize_retraining(
+                request_id=payload.request_id, workspace_id=principal.workspace_id,
+                model_id=payload.model_id, investigation_id=payload.investigation_id,
+                requested_by=principal.credential_id, policy=policy,
+                investigation_status=investigation["status"],
+                performance_status=performance_state,
+                labeled_samples=labeled_samples,
+                last_retraining_at=last_approved,
+            )
+        except (ValueError, LifecyclePolicyError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"request_id": payload.request_id, "status": result.status,
+                "reasons": result.reasons, "policy_id": result.policy_id,
+                "policy_version": result.policy_version}
+
+    @app.post("/api/v1/lifecycle/retraining/{request_id}/approve")
+    def approve_retraining(
+        request_id: str, payload: LifecycleApprovalIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+        )
+        try:
+            lifecycle_ledger.approve_retraining(
+                request_id, workspace_id=principal.workspace_id,
+                approved_by=principal.credential_id, reason=payload.reason,
+            )
+        except LifecyclePolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"approved": True, "request_id": request_id}
+
+    @app.post("/api/v1/lifecycle/candidates/validate", status_code=201)
+    def validate_candidate_model(
+        payload: CandidateValidationIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+            model_id=payload.model_id,
+        )
+        try:
+            constraints = {
+                name: MetricConstraint(**rule)
+                for name, rule in payload.constraints.items()
+            }
+            result = validate_candidate(
+                payload.incumbent_metrics, payload.candidate_metrics, constraints,
+                candidate_sample_size=payload.candidate_sample_size,
+                minimum_sample_size=payload.minimum_sample_size,
+            )
+            lifecycle_ledger.record_candidate_validation(
+                candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
+                model_id=payload.model_id, status=result.status,
+                reasons=result.reasons, comparisons=result.comparisons,
+                validated_by=principal.credential_id,
+            )
+        except (ValueError, TypeError, LifecyclePolicyError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"candidate_id": payload.candidate_id, "status": result.status,
+                "reasons": result.reasons, "comparisons": result.comparisons,
+                "deployment_authorized": False}
+
+    @app.post("/api/v1/lifecycle/canary/check", status_code=201)
+    def check_deployment_canary(
+        payload: CanaryCheckIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=payload.model_id,
+        )
+        try:
+            result = lifecycle_ledger.record_canary(
+                deployment_id=payload.deployment_id, workspace_id=principal.workspace_id,
+                model_id=payload.model_id, checked_by=principal.credential_id,
+                policy=CanaryPolicy(
+                    minimum_requests=payload.minimum_requests,
+                    maximum_error_rate=payload.maximum_error_rate,
+                    maximum_p95_latency_ms=payload.maximum_p95_latency_ms,
+                    maximum_regression=payload.maximum_regression,
+                ),
+                requests=payload.requests, errors=payload.errors,
+                p95_latency_ms=payload.p95_latency_ms, regression=payload.regression,
+            )
+        except (ValueError, LifecyclePolicyError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"deployment_id": payload.deployment_id, "status": result.status,
+                "reasons": result.reasons, "requests": result.requests,
+                "error_rate": result.error_rate, "p95_latency_ms": result.p95_latency_ms,
+                "regression": result.regression,
+                "promotion_authorized": False}
+
+    @app.get("/api/v1/lifecycle/audit/verify")
+    def verify_lifecycle_audit(
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(authorization, workspace_id=workspace, permission="audit:read")
+        return {"valid": lifecycle_ledger.verify_audit_chain()}
 
     return app
