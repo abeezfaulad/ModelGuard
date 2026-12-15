@@ -480,6 +480,18 @@ def test_api_candidate_and_canary_gates_reject_invalid_numeric_types(tmp_path):
     )
     assert boolean_sample.status_code == 422
 
+    boolean_metric = client.post(
+        "/api/v1/lifecycle/candidates/validate",
+        headers=headers,
+        json={
+            "candidate_id": "boolean-metric", "model_id": "risk",
+            "incumbent_metrics": {"f1": True}, "candidate_metrics": {"f1": 0.95},
+            "constraints": {"f1": {}},
+            "candidate_sample_size": 100, "minimum_sample_size": 10,
+        },
+    )
+    assert boolean_metric.status_code == 422
+
     infinite_latency = client.post(
         "/api/v1/lifecycle/canary/check",
         headers={**headers, "Content-Type": "application/json"},
