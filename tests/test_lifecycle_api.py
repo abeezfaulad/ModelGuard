@@ -341,9 +341,14 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     eligible = authorize("inv-degraded", "train-degraded")
     assert eligible.status_code == 201
     assert eligible.json()["status"] == "eligible_for_approval"
+    issued = client.post(
+        "/api/v1/security/api-keys", headers=headers, json={"role": "admin"},
+    )
+    assert issued.status_code == 201
+    approver_headers = {"Authorization": f"Bearer {issued.json()['api_key']}"}
     approved = client.post(
         "/api/v1/lifecycle/retraining/train-degraded/approve",
-        headers=headers, json={"reason": "reviewed persisted degraded evidence"},
+        headers=approver_headers, json={"reason": "independent review of persisted degraded evidence"},
     )
     assert approved.status_code == 200
 
