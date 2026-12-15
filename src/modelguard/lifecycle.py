@@ -81,8 +81,19 @@ class CanaryPolicy:
     maximum_regression: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.minimum_requests < 1:
-            raise LifecyclePolicyError("minimum_requests must be positive")
+        if (
+            not isinstance(self.minimum_requests, int)
+            or isinstance(self.minimum_requests, bool)
+            or self.minimum_requests < 1
+        ):
+            raise LifecyclePolicyError("minimum_requests must be a positive integer")
+        for name, value in (
+            ("maximum_error_rate", self.maximum_error_rate),
+            ("maximum_regression", self.maximum_regression),
+            ("maximum_p95_latency_ms", self.maximum_p95_latency_ms),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+                raise LifecyclePolicyError(f"{name} must be a finite number")
         for value in (self.maximum_error_rate, self.maximum_regression):
             if not 0 <= value <= 1:
                 raise LifecyclePolicyError("rate thresholds must be in [0, 1]")
