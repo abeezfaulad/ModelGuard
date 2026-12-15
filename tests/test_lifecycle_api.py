@@ -131,6 +131,34 @@ def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
     assert response.json()["policy_version"] == "test-1"
 
 
+def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
+    client = client_for(
+        tmp_path / "lifecycle-disabled.db", retraining_policy_enabled=False,
+    )
+    headers = setup_model(client)
+    client.app.state.event_store.record_investigation(
+        investigation_id="inv-disabled", model_id="risk", model_version="1",
+        created_at="2026-12-14T12:00:00Z",
+        window_start="2026-12-13T00:00:00Z",
+        window_end="2026-12-14T00:00:00Z", status="degraded",
+        rationale="persisted server evaluation",
+        evidence={
+            "provenance": "server_recomputed_from_persisted_event_store_snapshot",
+            "performance": {"decision_state": "degraded", "labeled_count": 500},
+        },
+    )
+    response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
+        "request_id": "caller-enable-attempt", "model_id": "risk",
+        "model_version": "1", "investigation_id": "inv-disabled",
+        "policy_id": "attacker-policy", "policy_version": "999",
+        "enabled": True, "min_labeled_samples": 1, "cooldown_seconds": 0,
+    })
+    assert response.status_code == 201
+    assert response.json()["status"] == "denied"
+    assert "retraining_disabled" in response.json()["reasons"]
+    assert response.json()["policy_id"] == "integration-managed"
+    assert response.json()["policy_version"] == "test-1"
+
 def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     client = client_for(tmp_path / "candidate-api.db")
     headers = setup_model(client)
@@ -154,6 +182,67 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert canary.json()["status"] == "inconclusive"
     assert canary.json()["promotion_authorized"] is False
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
+
+
+def test_feature_payload_retention_is_independent_and_respects_legal_holds(tmp_path):
+    client = client_for(tmp_path / "feature-retention.db")
+    headers = setup_model(client)
+    schema = {
+        "type": "object",
+        "required": ["age"],
+        "properties": {"age": {"type": "integer", "minimum": 0}},
+        "additionalProperties": False,
+    }
+    registered = client.post(
+        "/api/v1/models/risk/versions/1/feature-schemas",
+        headers=headers,
+        json={"schema_version": "features-v1", "schema": schema},
+    )
+    assert registered.status_code == 201
+
+    for event_id, prediction_id in (
+        ("feature-expire", "prediction-expire"),
+        ("feature-held", "prediction-held"),
+    ):
+        response = client.post("/api/v1/predictions", headers=headers, json={
+            "event_id": event_id, "model_id": "risk", "model_version": "1",
+            "prediction_id": prediction_id, "occurred_at": "2020-01-01T00:00:00Z",
+            "prediction": 1, "features": {"age": 42}, "schema_version": "features-v1",
+        })
+        assert response.status_code == 200
+
+    hold = client.post("/api/v1/retention/holds", headers=headers, json={
+        "event_id": "feature-held", "reason_code": "incident_hold",
+    })
+    assert hold.status_code == 201
+
+    policy = client.post("/api/v1/retention/policies", headers=headers, json={
+        "data_class": "feature_payloads", "policy_version": "features-v1",
+        "retention_days": 30, "enabled": True,
+    })
+    assert policy.status_code == 201
+    applied = client.post("/api/v1/retention/apply", headers=headers, json={
+        "data_class": "feature_payloads", "policy_version": "features-v1",
+    })
+    assert applied.status_code == 200
+    assert applied.json()["deleted_count"] == 1
+
+    store = client.app.state.event_store
+    expired = store._connection.execute(
+        "SELECT features_json FROM prediction_events WHERE event_id='feature-expire'"
+    ).fetchone()
+    held = store._connection.execute(
+        "SELECT features_json FROM prediction_events WHERE event_id='feature-held'"
+    ).fetchone()
+    assert expired["features_json"] is None
+    assert held["features_json"] == '{"age":42}'
+    # Feature expiry must not delete prediction events or their linked labels.
+    total = store._connection.execute(
+        "SELECT COUNT(*) FROM prediction_events WHERE event_id IN ('feature-expire','feature-held')"
+    ).fetchone()[0]
+    assert total == 2
+    assert client.get("/api/v1/security/audit/verify", headers=headers).json()["valid"] is True
+
 
 def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path):
     """Exercise the real ingestion -> evaluation -> authorization API path."""

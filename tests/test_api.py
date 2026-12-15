@@ -710,3 +710,50 @@ def test_label_idempotency_key_deduplicates_late_replay_and_conflicts(tmp_path):
     assert latest.status_code == 200
     assert latest.json()["label"] == 1
     assert latest.json()["revision"] == 2
+
+
+def test_versioned_feature_schema_validates_prediction_features(tmp_path):
+    client = _test_client(tmp_path / "schema.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    schema = {
+        "type": "object",
+        "required": ["amount", "merchant_category"],
+        "additionalProperties": False,
+        "properties": {
+            "amount": {"type": "number", "minimum": 0},
+            "merchant_category": {"type": "string", "maxLength": 40},
+        },
+    }
+    registered = client.post(
+        "/api/v1/models/fraud/versions/1/feature-schemas",
+        json={"schema_version": "3", "schema": schema}, headers=headers,
+    )
+    assert registered.status_code == 201
+    event = {
+        "event_id": "schema-event", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "schema-pred", "occurred_at": "2026-12-15T10:00:00Z",
+        "prediction": 1, "features": {"amount": 20.5, "merchant_category": "retail"},
+        "schema_version": "3",
+    }
+    assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
+    invalid = {**event, "event_id": "schema-event-2", "prediction_id": "schema-pred-2",
+               "features": {"amount": -1, "merchant_category": "retail"}}
+    assert client.post("/api/v1/predictions", json=invalid, headers=headers).status_code == 422
+    missing = {**event, "event_id": "schema-event-3", "prediction_id": "schema-pred-3",
+               "features": {"amount": 2}}
+    assert client.post("/api/v1/predictions", json=missing, headers=headers).status_code == 422
+
+
+def test_feature_schema_is_immutable_and_model_version_scoped(tmp_path):
+    client = _test_client(tmp_path / "schema.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    path = "/api/v1/models/fraud/versions/1/feature-schemas"
+    body = {"schema_version": "1", "schema": {
+        "type": "object", "properties": {"x": {"type": "integer"}},
+    }}
+    assert client.post(path, json=body, headers=headers).status_code == 201
+    assert client.post(path, json=body, headers=headers).json()["inserted"] is False
+    changed = {**body, "schema": {"type": "object", "properties": {"x": {"type": "string"}}}}
+    assert client.post(path, json=changed, headers=headers).status_code == 409
