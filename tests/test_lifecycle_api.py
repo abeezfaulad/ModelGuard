@@ -4,9 +4,16 @@ from modelguard.api import create_app
 API_KEY = "integration-test-modelguard-key-with-32-bytes"
 
 
-def client_for(path):
+def client_for(path, *, retraining_policy_enabled=True):
     from fastapi.testclient import TestClient
-    return TestClient(create_app(str(path), api_key=API_KEY))
+    return TestClient(create_app(
+        str(path), api_key=API_KEY,
+        retraining_policy_id="integration-managed",
+        retraining_policy_version="test-1",
+        retraining_policy_enabled=retraining_policy_enabled,
+        retraining_min_labeled_samples=4,
+        retraining_cooldown_seconds=0,
+    ))
 
 
 def setup_model(client):
@@ -68,6 +75,10 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
                              headers=headers, json=request)
     assert authorized.status_code == 201
     assert authorized.json()["status"] == "eligible_for_approval"
+    # Caller-supplied policy identity/thresholds in the request are ignored;
+    # the returned identity is the deployment-owned policy frozen at startup.
+    assert authorized.json()["policy_id"] == "integration-managed"
+    assert authorized.json()["policy_version"] == "test-1"
     assert client.post("/api/v1/lifecycle/retraining/train-1/approve",
                        headers=headers, json={"reason": "reviewed evidence"}).status_code == 200
 
@@ -90,6 +101,34 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
     assert "performance_degradation_required" in denied.json()["reasons"]
 
 
+
+def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
+    client = client_for(
+        tmp_path / "lifecycle-disabled.db", retraining_policy_enabled=False,
+    )
+    headers = setup_model(client)
+    client.app.state.event_store.record_investigation(
+        investigation_id="inv-disabled", model_id="risk", model_version="1",
+        created_at="2026-12-14T12:00:00Z",
+        window_start="2026-12-13T00:00:00Z",
+        window_end="2026-12-14T00:00:00Z", status="degraded",
+        rationale="persisted server evaluation",
+        evidence={
+            "provenance": "server_recomputed_from_persisted_event_store_snapshot",
+            "performance": {"decision_state": "degraded", "labeled_count": 500},
+        },
+    )
+    response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
+        "request_id": "caller-enable-attempt", "model_id": "risk",
+        "model_version": "1", "investigation_id": "inv-disabled",
+        "policy_id": "attacker-policy", "policy_version": "999",
+        "enabled": True, "min_labeled_samples": 1, "cooldown_seconds": 0,
+    })
+    assert response.status_code == 201
+    assert response.json()["status"] == "denied"
+    assert "retraining_disabled_by_policy" in response.json()["reasons"]
+    assert response.json()["policy_id"] == "integration-managed"
+    assert response.json()["policy_version"] == "test-1"
 
 
 def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
