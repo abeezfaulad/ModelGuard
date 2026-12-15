@@ -241,10 +241,6 @@ class SQLiteEventStore:
                 created_by TEXT NOT NULL,
                 PRIMARY KEY(workspace_id, policy_version)
             );
-            CREATE TABLE IF NOT EXISTS feature_payload_retention_policies_no_update_dummy (
-                unused INTEGER
-            );
-            DROP TABLE feature_payload_retention_policies_no_update_dummy;
             CREATE TABLE IF NOT EXISTS retention_holds (
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
                 event_id TEXT NOT NULL,
