@@ -33,7 +33,7 @@ Each request body is serialized once and reused unchanged across attempts. This 
 - Treat a final exception as an observable delivery failure; do not silently discard it.
 - Never put raw sensitive feature payloads into telemetry merely to improve retry behavior.
 
-This feature is not offline buffering, durable delivery, asynchronous batching, or backpressure. Those require a separately designed bounded queue and explicit shutdown/replay semantics.
+Bounded retries alone do not provide offline durability or asynchronous delivery. Those are separate opt-in modes described below; they use a persistent bounded outbox and explicit worker/flush lifecycle. No mode guarantees remote acceptance until the API confirms success.
 
 
 ## Transport and authentication hardening
