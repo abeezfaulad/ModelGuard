@@ -35,3 +35,18 @@ def test_request_body_limit_configuration_fails_closed(tmp_path):
             api_key=API_KEY,
             max_request_body_bytes=0,
         )
+
+def test_empty_optional_oidc_environment_is_treated_as_unconfigured(tmp_path, monkeypatch):
+    for name in (
+        "MODELGUARD_OIDC_ISSUER",
+        "MODELGUARD_OIDC_AUDIENCE",
+        "MODELGUARD_OIDC_JWKS_URL",
+    ):
+        monkeypatch.setenv(name, "")
+
+    app = create_app(
+        str(tmp_path / "empty-oidc.db"),
+        api_key=API_KEY,
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"status": "ok"}
