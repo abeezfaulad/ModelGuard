@@ -18,24 +18,36 @@ class Decision:
     unknown_signals: tuple[str, ...]
 
 
-def evaluate_signals(
-    signals: Sequence[Signal], *, retraining_enabled: bool = False
-) -> Decision:
-    """Drift warnings never authorize retraining; unknown states stay explicit."""
+def evaluate_signals(signals: Sequence[Signal]) -> Decision:
+    """Classify supplied signals and recommend investigation, never lifecycle execution.
+
+    Retraining authorization belongs to a separate policy-controlled orchestrator
+    that can verify persisted evidence, sample sufficiency, approval and audit state.
+    """
     if not signals:
         return Decision("insufficient_evidence", (), ("no_signals",))
+
     allowed = {"healthy", "warning", "degraded", "unknown"}
-    invalid = tuple(s.name for s in signals if s.status not in allowed)
+    invalid = tuple(signal.name for signal in signals if signal.status not in allowed)
     if invalid:
         raise ValueError(f"unsupported signal status for: {', '.join(invalid)}")
-    unknown = tuple(s.name for s in signals if s.status == "unknown")
-    degraded = tuple(s.name for s in signals if s.status == "degraded")
-    warnings = tuple(s.name for s in signals if s.status == "warning")
+
+    unknown = tuple(signal.name for signal in signals if signal.status == "unknown")
+    degraded = tuple(signal.name for signal in signals if signal.status == "degraded")
+    warnings = tuple(signal.name for signal in signals if signal.status == "warning")
+
     if degraded:
-        action = "create_retraining_job" if retraining_enabled else "open_investigation"
-        return Decision(action, tuple(f"degraded:{n}" for n in degraded), unknown)
+        return Decision(
+            "open_investigation",
+            tuple(f"degraded:{name}" for name in degraded),
+            unknown,
+        )
     if warnings:
-        return Decision("open_investigation", tuple(f"warning:{n}" for n in warnings), unknown)
+        return Decision(
+            "open_investigation",
+            tuple(f"warning:{name}" for name in warnings),
+            unknown,
+        )
     if unknown:
         return Decision("insufficient_evidence", (), unknown)
     return Decision("continue_monitoring", (), ())
