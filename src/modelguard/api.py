@@ -63,6 +63,7 @@ class LabelIn(BaseModel):
     label: Any
     observed_at: str = Field(min_length=1, max_length=64)
     source: str = Field(default="ground-truth", min_length=1, max_length=200)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class ReferenceProfileIn(BaseModel):
