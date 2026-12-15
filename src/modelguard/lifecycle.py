@@ -430,5 +430,10 @@ class LifecycleLedger:
             raise
 
     @_serialized
+    def health_check(self) -> None:
+        """Raise a SQLite error if the lifecycle ledger cannot execute a read query."""
+        with self._lock:
+            self.db.execute("SELECT 1").fetchone()
+
     def close(self) -> None:
         self.db.close()
