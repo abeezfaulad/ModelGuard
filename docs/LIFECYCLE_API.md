@@ -121,10 +121,7 @@ with capped exponential backoff. The worker must share the database, encryption 
 host allowlist with the API. The API never sends requests while configuring destinations.
 Use network egress controls as a second SSRF boundary; the deployment-level hostname
 allowlist must not be writable by workspace administrators.
- This increment
-does not deliver email, call external webhooks, retry failed deliveries, or configure notification
-destinations. Outbound delivery and notification routing remain unimplemented; no external
-network calls are made by the alert subsystem.
+
 
 It does not execute training, construct reproducible datasets, collect live serving
 telemetry, register/promote deployment artifacts, or perform deployment promotion and
