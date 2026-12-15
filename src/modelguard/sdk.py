@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import re
 import time
 import urllib.error
 import urllib.request
@@ -43,6 +44,21 @@ def _validated_base_url(api_url: str) -> str:
         or parsed.fragment
     ):
         raise ValueError("api_url must be a valid HTTP(S) base URL without credentials, query or fragment")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            ascii_host = hostname.encode("idna").decode("ascii").rstrip(".")
+        except UnicodeError as exc:
+            raise ValueError("api_url must contain a valid hostname") from exc
+        labels = ascii_host.split(".")
+        label_pattern = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        if (
+            not ascii_host
+            or len(ascii_host) > 253
+            or any(not re.fullmatch(label_pattern, label) for label in labels)
+        ):
+            raise ValueError("api_url must contain a valid hostname")
     if parsed.scheme == "http" and not _is_loopback_host(hostname):
         raise ValueError("remote ModelGuard endpoints require HTTPS; HTTP is allowed only for loopback development")
     return api_url.rstrip("/")
@@ -98,12 +114,17 @@ class ModelGuardClient:
             raise ValueError("model_name is required")
         if not isinstance(model_version, str) or not model_version.strip():
             raise ValueError("model_version is required")
-        if api_key is not None and (not isinstance(api_key, str) or not api_key.strip()):
-            raise ValueError("api_key must be a non-empty string when provided")
-        if workspace_id is not None and (
-            not isinstance(workspace_id, str) or not workspace_id.strip()
+        if api_key is not None and (
+            not isinstance(api_key, str)
+            or not api_key
+            or any(ch.isspace() or ord(ch) < 32 for ch in api_key)
         ):
-            raise ValueError("workspace_id must be a non-empty string when provided")
+            raise ValueError("api_key must be a non-empty token without whitespace")
+        if workspace_id is not None and (
+            not isinstance(workspace_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", workspace_id)
+        ):
+            raise ValueError("workspace_id must be a valid workspace identifier")
         timeout_value = _finite_number(timeout, "timeout", positive=True)
         retry_backoff_value = _finite_number(retry_backoff, "retry_backoff")
         max_retry_backoff_value = _finite_number(max_retry_backoff, "max_retry_backoff")
@@ -188,8 +209,10 @@ class ModelGuardClient:
         occurred_at: str | None = None,
     ) -> str:
         """Send prediction metadata; persist IDs to replay the same event across calls."""
-        prediction_id = prediction_id or str(uuid.uuid4())
-        event_id = event_id or prediction_id
+        if prediction_id is None:
+            prediction_id = str(uuid.uuid4())
+        if event_id is None:
+            event_id = prediction_id
         if not isinstance(prediction_id, str) or not prediction_id.strip():
             raise ValueError("prediction_id must be a non-empty string")
         if not isinstance(event_id, str) or not event_id.strip():
@@ -215,7 +238,8 @@ class ModelGuardClient:
         idempotency_key: str | None = None,
     ) -> str:
         """Append a delayed label; return its key so callers can persist and replay it."""
-        idempotency_key = idempotency_key or str(uuid.uuid4())
+        if idempotency_key is None:
+            idempotency_key = str(uuid.uuid4())
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be a non-empty string")
         self._post("/api/v1/labels", {

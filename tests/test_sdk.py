@@ -396,3 +396,94 @@ def test_sdk_label_returns_and_reuses_idempotency_key(monkeypatch):
     )
     assert key == replay_key == "label-evt-1"
     assert payloads[0] == payloads[1]
+
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 504])
+def test_sdk_stops_after_bounded_retry_budget(monkeypatch, status):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=2, retry_backoff=0, max_retry_backoff=0,
+    )
+    calls = []
+
+    def fake_open(request, timeout):
+        calls.append(request)
+        raise _http_error(status)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        client._post("/events", {"event_id": "stable"})
+    assert len(calls) == 3
+
+
+def test_sdk_retries_connection_reset_while_reading_response(monkeypatch):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        retry_attempts=1, retry_backoff=0, max_retry_backoff=0,
+    )
+    attempts = []
+
+    class Response:
+        def __init__(self, fail):
+            self.fail = fail
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            if self.fail:
+                raise ConnectionResetError("read reset")
+            return b'{"accepted": true}'
+
+    def fake_open(request, timeout):
+        attempts.append(request.data)
+        return Response(fail=len(attempts) == 1)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    assert client._post("/events", {"event_id": "stable"}) == {"accepted": True}
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"api_key": "contains whitespace"},
+    {"api_key": "line\nbreak"},
+    {"workspace_id": "bad workspace"},
+    {"workspace_id": "bad\nvalue"},
+    {"workspace_id": ""},
+])
+def test_sdk_rejects_invalid_header_configuration(kwargs):
+    with pytest.raises(ValueError):
+        ModelGuardClient("https://example.test", "fraud", "v1", **kwargs)
+
+
+def test_sdk_does_not_replace_explicit_empty_idempotency_values(monkeypatch):
+    client = ModelGuardClient("https://example.test", "fraud", "v1")
+    client._post = lambda path, payload: {}
+    with pytest.raises(ValueError, match="prediction_id"):
+        client.log_prediction(1, prediction_id="")
+    with pytest.raises(ValueError, match="event_id"):
+        client.log_prediction(1, prediction_id="pred-1", event_id="")
+    with pytest.raises(ValueError, match="idempotency_key"):
+        client.log_label("pred-1", 0, idempotency_key="")
+
+
+
+def test_label_idempotency_key_serializes_concurrent_replays_once():
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = make_store()
+    record(store)
+    arguments = {
+        "model_id": "fraud", "prediction_id": "pred-1", "label": 0,
+        "observed_at": "2026-12-12T10:00:00Z",
+        "source": "ground-truth", "idempotency_key": "concurrent-label-1",
+    }
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: store.attach_label(**arguments), range(24)))
+    assert results.count(True) == 1
+    assert results.count(False) == 23

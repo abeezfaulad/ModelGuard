@@ -49,3 +49,6 @@ Within one request retry loop, the SDK serializes the payload once and reuses th
 For delayed labels, `log_label` returns an `idempotency_key`. Persist that key and pass it again when replaying the same label delivery. The API stores that key with the label revision and treats an exact replay as a no-op even if a later correction has since arrived. Reusing a key with different label content returns HTTP 409. A new correction must use a new key. Legacy API callers may omit the key and retain the previous exact-latest-duplicate behavior.
 
 The idempotency key is not a delivery receipt. A caller may consider telemetry durably accepted only after the API returns success. This SDK remains synchronous and does not buffer events across process termination.
+
+
+For a replay after an ambiguous network failure, generate and persist the event identifier/idempotency key **before** the first send, then pass the same identifier and exactly the same payload (including timestamps and source) on every later attempt. An automatically generated key is returned only after a successful API response, so it cannot be recovered from a call that ends in a transport exception.
