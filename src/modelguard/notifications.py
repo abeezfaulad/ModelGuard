@@ -24,13 +24,13 @@ class NotificationService:
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS notification_destinations(
-          destination_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, name TEXT NOT NULL,
+          destination_id TEXT NOT NULL, workspace_id TEXT NOT NULL, name TEXT NOT NULL,
           endpoint_url TEXT NOT NULL, secret_ciphertext TEXT NOT NULL,
           enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
           minimum_severity TEXT NOT NULL CHECK(minimum_severity IN ('warning','degraded')),
           max_attempts INTEGER NOT NULL, backoff_seconds INTEGER NOT NULL,
           created_at TEXT NOT NULL, created_by TEXT NOT NULL, updated_at TEXT NOT NULL,
-          UNIQUE(workspace_id,destination_id));
+          PRIMARY KEY(workspace_id,destination_id));
         CREATE INDEX IF NOT EXISTS idx_notify_dest_workspace ON notification_destinations(workspace_id,enabled);
         CREATE TABLE IF NOT EXISTS notification_outbox(
           delivery_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, destination_id TEXT NOT NULL,
