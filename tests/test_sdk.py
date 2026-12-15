@@ -1,3 +1,4 @@
+import time
 import urllib.error
 from email.message import Message
 
@@ -642,4 +643,192 @@ def test_buffered_sdk_hashes_non_ascii_or_path_like_event_ids(tmp_path):
         occurred_at="2026-12-15T00:00:00Z",
     ) == "预测/one"
     assert client.buffer_status()["pending"] == 1
+    client.close()
+
+
+
+def test_async_ingestion_requires_durable_buffer_and_validates_worker_settings(tmp_path):
+    with pytest.raises(ValueError, match="requires buffer_path"):
+        ModelGuardClient(
+            "https://example.test", "fraud", "v1", async_ingestion=True,
+        )
+    with pytest.raises(ValueError, match="worker_batch_size"):
+        ModelGuardClient(
+            "https://example.test", "fraud", "v1",
+            buffer_path=tmp_path / "invalid-batch.db",
+            worker_batch_size=0,
+        )
+    with pytest.raises(ValueError, match="worker_poll_interval"):
+        ModelGuardClient(
+            "https://example.test", "fraud", "v1",
+            buffer_path=tmp_path / "invalid-poll.db",
+            worker_poll_interval=float("nan"),
+        )
+
+
+def test_async_worker_delivers_queued_event_without_inference_thread_network_call(tmp_path):
+    from threading import Event
+
+    called = Event()
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "async-outbox.db",
+        async_ingestion=True,
+        worker_poll_interval=0.01,
+    )
+    calls = []
+    calling_threads = []
+
+    def fake_post(path, payload):
+        calls.append((path, dict(payload)))
+        calling_threads.append(__import__("threading").current_thread().name)
+        called.set()
+        return {"accepted": True}
+
+    client._post = fake_post
+    client.log_prediction(
+        1, prediction_id="async-pred-1",
+        occurred_at="2026-12-15T10:00:00Z",
+    )
+    # The producer returns after local persistence; delivery happens on the worker.
+    assert called.wait(2)
+    result = client.flush(timeout=2)
+    assert result["timed_out"] == 0
+    assert client.buffer_status()["delivered"] == 1
+    assert len(calls) == 1
+    assert calling_threads == ["modelguard-telemetry-delivery"]
+    status = client.close(timeout=2)
+    assert status["delivered"] == 1
+    assert client._worker is not None and not client._worker.is_alive()
+
+
+def test_async_worker_close_preserves_unacknowledged_queued_events(tmp_path):
+    from threading import Event
+
+    attempted = Event()
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "async-recovery.db",
+        async_ingestion=True,
+        retry_backoff=30,
+        max_retry_backoff=30,
+        worker_poll_interval=0.01,
+    )
+
+    def fail_transiently(path, payload):
+        attempted.set()
+        from modelguard.sdk import ModelGuardAPIError
+        raise ModelGuardAPIError(503, retryable=True)
+
+    client._post = fail_transiently
+    client.log_prediction(
+        1, prediction_id="async-pending-1",
+        occurred_at="2026-12-15T10:00:00Z",
+    )
+    assert attempted.wait(2)
+    closed_status = client.close(timeout=2)
+    assert closed_status["pending"] == 1
+    assert closed_status["delivered"] == 0
+    reopened = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "async-recovery.db",
+    )
+    assert reopened.buffer_status()["pending"] == 1
+    reopened.close()
+
+
+def test_async_worker_close_timeout_leaves_database_open_until_worker_stops(tmp_path):
+    from threading import Event
+
+    entered = Event()
+    release = Event()
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "async-close-timeout.db",
+        async_ingestion=True,
+        worker_poll_interval=0.01,
+    )
+
+    def blocked_post(path, payload):
+        entered.set()
+        if not release.wait(2):
+            raise TimeoutError("test worker release timed out")
+        return {"accepted": True}
+
+    client._post = blocked_post
+    client.log_prediction(
+        1, prediction_id="async-close-1",
+        occurred_at="2026-12-15T10:00:00Z",
+    )
+    assert entered.wait(2)
+    with pytest.raises(TimeoutError, match="worker did not stop"):
+        client.close(timeout=0.01)
+    assert client._buffer is not None
+    release.set()
+    assert client._worker is not None
+    client._worker.join(2)
+    assert not client._worker.is_alive()
+    result = client.close(timeout=2)
+    assert result["delivered"] == 1
+
+
+def test_async_worker_reports_only_exception_type(tmp_path):
+    from threading import Event
+
+    failed = Event()
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "async-error.db",
+        async_ingestion=True,
+        worker_poll_interval=0.01,
+    )
+
+    def fail_with_sensitive_detail(path, payload):
+        failed.set()
+        raise RuntimeError("credential=do-not-expose")
+
+    client._post = fail_with_sensitive_detail
+    client.log_prediction(
+        1, prediction_id="async-error-1",
+        occurred_at="2026-12-15T10:00:00Z",
+    )
+    assert failed.wait(2)
+    # The worker catches the exception after the fake sets the event.
+    for _ in range(100):
+        if client.worker_error is not None:
+            break
+        time.sleep(0.005)
+    assert client.worker_error == "RuntimeError"
+    assert "credential" not in client.worker_error
+    client.close(timeout=2)
+
+
+def test_flush_timeout_retries_due_event_in_a_new_pass(tmp_path):
+    client = ModelGuardClient(
+        "https://example.test", "fraud", "v1",
+        buffer_path=tmp_path / "flush-retry.db",
+        retry_backoff=0.01,
+        max_retry_backoff=0.01,
+        worker_poll_interval=0.01,
+    )
+    calls = []
+
+    def send(path, payload):
+        calls.append(dict(payload))
+        if len(calls) == 1:
+            from modelguard.sdk import ModelGuardAPIError
+            raise ModelGuardAPIError(503, retryable=True)
+        return {"accepted": True}
+
+    client._post = send
+    client.log_prediction(
+        1, prediction_id="flush-retry-1",
+        occurred_at="2026-12-15T10:00:00Z",
+    )
+    result = client.flush(timeout=1)
+    assert result["sent"] == 1
+    assert result["pending"] == 0
+    assert result["timed_out"] == 0
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
     client.close()
