@@ -14,7 +14,7 @@ from typing import Final
 ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     "owner": frozenset({
         "workspace:read", "workspace:admin", "model:read", "model:write",
-        "ingest:write", "monitor:read", "investigation:write", "audit:read", "notification:read", "notification:send",
+        "ingest:write", "monitor:read", "investigation:write", "audit:read",
         "credential:admin", "identity:admin", "retention:admin", "lifecycle:admin", "deployment:approve",
         "notification:admin", "notification:read", "notification:send",
     }),
@@ -22,14 +22,15 @@ ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
         "workspace:read", "model:read", "model:write", "ingest:write",
         "monitor:read", "investigation:write", "audit:read", "credential:admin",
         "identity:admin", "retention:admin", "lifecycle:admin", "deployment:approve",
+        "notification:admin", "notification:read", "notification:send",
     }),
     "operator": frozenset({
         "workspace:read", "model:read", "model:write", "ingest:write",
-        "monitor:read", "investigation:write", "audit:read",
+        "monitor:read", "investigation:write", "audit:read", "notification:read", "notification:send",
     }),
     "analyst": frozenset({
         "workspace:read", "model:read", "monitor:read", "investigation:write",
-        "audit:read",
+        "audit:read", "notification:read", "notification:send",
     }),
     "ingestor": frozenset({"workspace:read", "model:read", "ingest:write"}),
     "reader": frozenset({"workspace:read", "model:read", "monitor:read", "notification:read"}),
