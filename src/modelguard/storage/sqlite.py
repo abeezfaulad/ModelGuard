@@ -104,6 +104,17 @@ class SQLiteEventStore:
                 metadata_json TEXT NOT NULL,
                 PRIMARY KEY(model_id, version)
             );
+            CREATE TABLE IF NOT EXISTS feature_schemas (
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                schema_version TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                schema_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(model_id, model_version, schema_version),
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
             CREATE TABLE IF NOT EXISTS prediction_events (
                 event_id TEXT PRIMARY KEY,
                 model_id TEXT NOT NULL,
@@ -112,6 +123,8 @@ class SQLiteEventStore:
                 occurred_at TEXT NOT NULL,
                 prediction_json TEXT NOT NULL,
                 confidence REAL,
+                features_json TEXT,
+                schema_version TEXT,
                 UNIQUE(model_id, prediction_id),
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
@@ -257,6 +270,13 @@ class SQLiteEventStore:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
             )
+            prediction_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(prediction_events)")
+            }
+            if "features_json" not in prediction_columns:
+                self._connection.execute("ALTER TABLE prediction_events ADD COLUMN features_json TEXT")
+            if "schema_version" not in prediction_columns:
+                self._connection.execute("ALTER TABLE prediction_events ADD COLUMN schema_version TEXT")
             label_columns = {
                 row["name"] for row in self._connection.execute("PRAGMA table_info(label_revisions)")
             }
@@ -807,6 +827,56 @@ class SQLiteEventStore:
             )
         return True
 
+    def register_feature_schema(
+        self, *, model_id: str, model_version: str, schema_version: str,
+        schema: dict[str, Any], created_at: str,
+    ) -> bool:
+        """Register an immutable feature contract for one model version."""
+        from modelguard.schemas import validate_feature_schema
+        validate_feature_schema(schema)
+        if any(not isinstance(v, str) or not v.strip() for v in (
+            model_id, model_version, schema_version, created_at
+        )):
+            raise ValueError("model, version, schema version and timestamp are required")
+        schema_json = self._json(schema)
+        schema_hash = hashlib.sha256(schema_json.encode("utf-8")).hexdigest()
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version is not registered")
+            row = self._connection.execute(
+                "SELECT schema_json FROM feature_schemas WHERE model_id=? AND model_version=? AND schema_version=?",
+                (model_id, model_version, schema_version),
+            ).fetchone()
+            if row is not None:
+                if row["schema_json"] == schema_json:
+                    return False
+                raise RegistryConflictError("feature schema version already exists with different content")
+            self._connection.execute(
+                "INSERT INTO feature_schemas VALUES (?, ?, ?, ?, ?, ?)",
+                (model_id, model_version, schema_version, schema_json, schema_hash, created_at),
+            )
+        return True
+
+    def get_feature_schema(
+        self, *, model_id: str, model_version: str, schema_version: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT schema_json, schema_hash FROM feature_schemas "
+                "WHERE model_id=? AND model_version=? AND schema_version=?",
+                (model_id, model_version, schema_version),
+            ).fetchone()
+        if row is None:
+            return None
+        actual_hash = hashlib.sha256(row["schema_json"].encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_hash, row["schema_hash"]):
+            raise RuntimeError("stored feature schema integrity check failed")
+        return {
+            "schema": json.loads(row["schema_json"]),
+            "schema_hash": row["schema_hash"],
+        }
+
     def has_model_version(self, *, model_id: str, version: str) -> bool:
         """Return whether a model/version identity is registered."""
         with self._lock:
@@ -849,7 +919,8 @@ class SQLiteEventStore:
     def record_prediction(
         self, *, event_id: str, model_id: str, model_version: str,
         prediction_id: str, occurred_at: str, prediction: Any,
-        confidence: float | None = None,
+        confidence: float | None = None, features: dict[str, Any] | None = None,
+        schema_version: str | None = None,
     ) -> bool:
         """Insert a registered model event; return False for an exact replay."""
         required = (event_id, model_id, model_version, prediction_id, occurred_at)
@@ -857,8 +928,23 @@ class SQLiteEventStore:
             raise ValueError("event and model identifiers and timestamp must be non-empty strings")
         if confidence is not None and not 0.0 <= confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
+        if (features is None) != (schema_version is None):
+            raise ValueError("features and schema_version must be supplied together")
+        if features is not None and not isinstance(features, dict):
+            raise ValueError("features must be an object")
+        if schema_version is not None:
+            if not isinstance(schema_version, str) or not schema_version.strip():
+                raise ValueError("schema_version must be a non-empty string")
+            if self.get_feature_schema(
+                model_id=model_id, model_version=model_version, schema_version=schema_version
+            ) is None:
+                raise LookupError("feature schema is not registered")
         payload = self._json(prediction)
-        values = (model_id, model_version, prediction_id, occurred_at, payload, confidence)
+        features_json = self._json(features) if features is not None else None
+        values = (
+            model_id, model_version, prediction_id, occurred_at, payload,
+            confidence, features_json, schema_version,
+        )
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             existing = self._connection.execute(
@@ -867,7 +953,7 @@ class SQLiteEventStore:
             if existing is not None:
                 old = tuple(existing[key] for key in (
                     "model_id", "model_version", "prediction_id", "occurred_at",
-                    "prediction_json", "confidence"
+                    "prediction_json", "confidence", "features_json", "schema_version"
                 ))
                 if old == values:
                     return False
@@ -884,7 +970,10 @@ class SQLiteEventStore:
             ).fetchone() is None:
                 raise LookupError("model version is not registered")
             self._connection.execute(
-                "INSERT INTO prediction_events VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO prediction_events "
+                "(event_id, model_id, model_version, prediction_id, occurred_at, "
+                "prediction_json, confidence, features_json, schema_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, *values),
             )
         return True

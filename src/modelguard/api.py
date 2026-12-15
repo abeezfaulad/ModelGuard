@@ -23,6 +23,7 @@ from modelguard.lifecycle import (
     CanaryPolicy, LifecycleLedger, LifecyclePolicyError, RetrainingPolicy,
 )
 from modelguard.validation import MetricConstraint, validate_candidate
+from modelguard.schemas import FeatureSchemaValidationError, validate_feature_schema, validate_features
 from modelguard.security import (
     Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
 )
@@ -47,6 +48,11 @@ class ModelVersionIn(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class FeatureSchemaIn(BaseModel):
+    schema_version: str = Field(min_length=1, max_length=100)
+    schema_definition: dict[str, Any] = Field(alias="schema")
+
+
 class PredictionIn(BaseModel):
     event_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
@@ -55,6 +61,8 @@ class PredictionIn(BaseModel):
     occurred_at: str = Field(min_length=1, max_length=64)
     prediction: Any
     confidence: float | None = Field(default=None, ge=0, le=1)
+    features: dict[str, Any] | None = None
+    schema_version: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class LabelIn(BaseModel):
@@ -408,6 +416,47 @@ def create_app(
             "model_id": model_id, "version": payload.version,
         }
 
+    @app.post("/api/v1/models/{model_id}/versions/{model_version}/feature-schemas", status_code=201)
+    def register_feature_schema(
+        model_id: str, model_version: str, payload: FeatureSchemaIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ):
+        authorize(authorization, workspace_id=workspace, permission="model:write", model_id=model_id)
+        try:
+            validate_feature_schema(payload.schema_definition)
+            inserted = store.register_feature_schema(
+                model_id=model_id, model_version=model_version,
+                schema_version=payload.schema_version, schema=payload.schema_definition, created_at=_now(),
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "registered": True, "inserted": inserted, "model_id": model_id,
+            "model_version": model_version, "schema_version": payload.schema_version,
+        }
+
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/feature-schemas/{schema_version}")
+    def get_feature_schema(
+        model_id: str, model_version: str, schema_version: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ):
+        authorize(authorization, workspace_id=workspace, permission="model:read", model_id=model_id)
+        result = store.get_feature_schema(
+            model_id=model_id, model_version=model_version, schema_version=schema_version,
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="feature schema not found")
+        return {
+            "model_id": model_id, "model_version": model_version,
+            "schema_version": schema_version, **result,
+        }
+
     @app.get("/api/v1/models")
     def list_models(authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
         principal = authorize(authorization, workspace_id=workspace, permission="model:read")
@@ -417,6 +466,17 @@ def create_app(
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
         authorize(authorization, workspace_id=workspace, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+        if payload.schema_version is not None:
+            registered = store.get_feature_schema(
+                model_id=payload.model_id, model_version=payload.model_version,
+                schema_version=payload.schema_version,
+            )
+            if registered is None:
+                raise HTTPException(status_code=422, detail="feature schema is not registered")
+            try:
+                validate_features(payload.features, registered["schema"])
+            except FeatureSchemaValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:
             inserted = store.record_prediction(**data)
         except EventConflictError as exc:
