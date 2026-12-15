@@ -359,35 +359,49 @@ class LifecycleLedger:
     def record_candidate_validation(
         self, *, candidate_id: str, workspace_id: str, model_id: str,
         status: str, reasons: tuple[str, ...],
-        comparisons: Mapping[str, Mapping[str, float]], validated_by: str,
+        comparisons: Mapping[str, Mapping[str, float]],
+        decision_context: Mapping[str, object], validated_by: str,
     ) -> None:
         if status not in {"approved", "rejected", "inconclusive"}:
             raise LifecyclePolicyError("unsupported candidate validation status")
+        if not isinstance(decision_context, Mapping):
+            raise LifecyclePolicyError("candidate decision context must be an object")
         validated_at = datetime.now(timezone.utc).isoformat()
         reasons_json = json.dumps(reasons)
         comparisons_json = json.dumps(comparisons, sort_keys=True, allow_nan=False)
+        decision_context_json = json.dumps(
+            decision_context, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
         self.db.execute("BEGIN IMMEDIATE")
         try:
             existing = self.db.execute(
-                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
+                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json,decision_context_json "
+                "FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
                 (candidate_id, workspace_id),
             ).fetchone()
-            values = (workspace_id, model_id, status, reasons_json, comparisons_json)
+            values = (
+                workspace_id, model_id, status, reasons_json,
+                comparisons_json, decision_context_json,
+            )
             if existing is not None:
                 if tuple(existing) != values:
                     raise LifecyclePolicyError("candidate validation record is immutable")
                 self.db.execute("COMMIT")
                 return
             self.db.execute(
-                "INSERT INTO candidate_validations VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO candidate_validations("
+                "candidate_id,workspace_id,model_id,status,reasons_json,comparisons_json,"
+                "validated_by,validated_at,decision_context_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?)",
                 (candidate_id, workspace_id, model_id, status, reasons_json,
-                 comparisons_json, validated_by, validated_at),
+                 comparisons_json, validated_by, validated_at, decision_context_json),
             )
             self._append(actor=validated_by, action="candidate.validation_completed",
                          subject_id=candidate_id,
                          details={"workspace_id": workspace_id, "model_id": model_id,
                                   "status": status, "reasons": reasons,
-                                  "comparisons": comparisons})
+                                  "comparisons": comparisons,
+                                  "decision_context": decision_context})
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
