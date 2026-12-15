@@ -7,7 +7,9 @@ This is a target plan, not a claim that every capability exists.
 - [x] Add initial dependency-free drift-statistics slice.
 - [x] Add deterministic statistical tests and CI workflow.
 - [ ] Recover and reconcile the historical local prototype.
-- [ ] Record architecture decisions and threat model.
+- [x] Record target architecture, trust boundaries, lifecycle state machines and architecture acceptance criteria.
+- [x] Add an initial threat model with concrete attack scenarios and required security tests.
+- [ ] Convert architecture contracts into tested enforcement in the API, storage, workers and deployment adapters.
 
 ## Stage 1 — Monitoring
 - [x] Versioned aggregate reference profiles with numeric edges and categorical category counts.
