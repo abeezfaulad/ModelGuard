@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import hashlib
 import time
 from math import ceil, isfinite
@@ -434,6 +435,11 @@ def create_app(
                 principal.credential_id)
         except NotificationConfigurationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="destination_id already exists in this workspace; use a new ID",
+            ) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         store.record_security_audit_event(workspace_id=principal.workspace_id, occurred_at=_now(),
