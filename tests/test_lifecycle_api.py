@@ -159,6 +159,8 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert validation.status_code == 201
     assert validation.json()["status"] == "approved"
     assert validation.json()["deployment_authorized"] is False
+    assert validation.json()["decision_context"]["evidence_source"] == "caller_supplied_metrics"
+    assert validation.json()["decision_context"]["minimum_sample_size"] == 100
 
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
         "deployment_id": "deploy-1", "model_id": "risk",
