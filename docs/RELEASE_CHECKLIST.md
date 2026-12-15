@@ -19,7 +19,8 @@ necessary but is not, by itself, a production-readiness claim.
 - [ ] All stacked PRs are rebased onto their current dependency and have green CI on the
       final head commit, including Python 3.10, 3.11 and 3.12.
 - [ ] Request-body limits apply to both declared-length and chunked API requests; storage readiness checks cover both SQLite databases.
-- [ ] Retraining approval requires a distinct principal, the active policy version and an approval-time cooldown check inside the write transaction.
+- [ ] Retraining approval requires a distinct principal, the complete persisted policy snapshot and an approval-time cooldown check inside the write transaction.
+- [ ] Candidate and canary records bind supplied observations to the exact thresholds, sample gates and provenance; caller-submitted metrics must never be described as independently measured.
 - [ ] The public API end-to-end test passes from ingestion and delayed labels through
       server-recomputed investigation, retraining authorization, explicit approval,
       candidate validation, canary evidence and audit verification.
