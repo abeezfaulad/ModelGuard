@@ -115,3 +115,168 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert canary.json()["status"] == "inconclusive"
     assert canary.json()["promotion_authorized"] is False
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
+
+def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path):
+    """Exercise the real ingestion -> evaluation -> authorization API path."""
+    client = client_for(tmp_path / "evidence-to-lifecycle.db")
+    headers = setup_model(client)
+
+    policy = {
+        "policy_id": "production",
+        "policy_version": "v1",
+        "min_labeled_samples": 4,
+        "min_operational_events": 1,
+        "min_drift_samples": 1,
+        "drift_warning_psi": 0.1,
+        "drift_critical_psi": 0.25,
+        "failure_rate_warning": 0.05,
+        "failure_rate_critical": 0.2,
+        "max_p95_latency_ms": 1000,
+        "classification_min_accuracy": 0.9,
+    }
+    created_policy = client.post(
+        "/api/v1/models/risk/versions/1/investigation-policies",
+        headers=headers, json=policy,
+    )
+    assert created_policy.status_code == 201
+
+    baseline = {
+        "amount": {
+            "kind": "numeric", "edges": [0, 10, 20], "counts": [50, 50],
+        },
+    }
+    profile = client.post(
+        "/api/v1/models/risk/versions/1/reference-profiles",
+        headers=headers, json={"profile_id": "baseline-v1", "features": baseline},
+    )
+    assert profile.status_code == 201
+
+    def add_window(window_id, start_date, end_date, labels, predictions):
+        start = f"{start_date}T00:00:00Z"
+        end = f"{end_date}T00:00:00Z"
+        for index, (prediction, label) in enumerate(zip(predictions, labels)):
+            occurred = f"{start_date}T10:{index:02d}:00Z"
+            observed = f"{end_date}T10:{index:02d}:00Z"
+            event = {
+                "event_id": f"{window_id}-event-{index}",
+                "model_id": "risk", "model_version": "1",
+                "prediction_id": f"{window_id}-prediction-{index}",
+                "occurred_at": occurred, "prediction": prediction,
+                "confidence": 0.8,
+            }
+            accepted = client.post("/api/v1/predictions", headers=headers, json=event)
+            assert accepted.status_code == 200
+            attached = client.post("/api/v1/labels", headers=headers, json={
+                "model_id": "risk",
+                "prediction_id": event["prediction_id"],
+                "label": label, "observed_at": observed,
+            })
+            assert attached.status_code == 200
+
+        operational = client.post("/api/v1/operational-events", headers=headers, json={
+            "event_id": f"{window_id}-operation",
+            "model_id": "risk", "model_version": "1",
+            "component": "inference", "status": "ok",
+            "occurred_at": f"{start_date}T11:00:00Z",
+            "latency_ms": 30,
+        })
+        assert operational.status_code == 201
+        return start, end, f"{end_date}T23:59:59Z"
+
+    def evaluate(investigation_id, window, current_features):
+        start, end, labels_as_of = window
+        response = client.post("/api/v1/investigations/evaluate", headers=headers, json={
+            "investigation_id": investigation_id,
+            "model_id": "risk", "model_version": "1",
+            "policy_id": "production", "policy_version": "v1",
+            "profile_id": "baseline-v1",
+            "performance_kind": "classification",
+            "window_start": start, "window_end": end,
+            "labels_as_of": labels_as_of,
+            "current_features": current_features,
+        })
+        assert response.status_code == 201
+        assert response.json()["evidence"]["provenance"] == (
+            "server_recomputed_from_persisted_event_store_snapshot"
+        )
+        return response.json()
+
+    def authorize(investigation_id, request_id):
+        return client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
+            "request_id": request_id,
+            "model_id": "risk", "model_version": "1",
+            "investigation_id": investigation_id,
+            "policy_id": "retraining", "policy_version": "v1",
+            "enabled": True, "min_labeled_samples": 4,
+            "cooldown_seconds": 0,
+        })
+
+    # Confirmed performance degradation from public ingestion and label APIs.
+    degraded_window = add_window(
+        "degraded", "2026-12-10", "2026-12-11",
+        labels=[0, 1, 0, 1], predictions=[1, 0, 1, 0],
+    )
+    degraded = evaluate("inv-degraded", degraded_window, baseline)
+    assert degraded["status"] == "degraded"
+    assert degraded["evidence"]["performance"]["decision_state"] == "degraded"
+    assert degraded["evidence"]["drift"]["status"] == "within_threshold"
+    assert degraded["evidence"]["operations"]["status"] == "healthy"
+
+    eligible = authorize("inv-degraded", "train-degraded")
+    assert eligible.status_code == 201
+    assert eligible.json()["status"] == "eligible_for_approval"
+    approved = client.post(
+        "/api/v1/lifecycle/retraining/train-degraded/approve",
+        headers=headers, json={"reason": "reviewed persisted degraded evidence"},
+    )
+    assert approved.status_code == 200
+
+    # A candidate can pass validation and a canary check, but neither promotes it.
+    validation = client.post("/api/v1/lifecycle/candidates/validate", headers=headers, json={
+        "candidate_id": "risk-candidate-e2e", "model_id": "risk",
+        "incumbent_metrics": {"f1": 0.90},
+        "candidate_metrics": {"f1": 0.94},
+        "constraints": {"f1": {"minimum": 0.85, "max_regression": 0.02}},
+        "candidate_sample_size": 500, "minimum_sample_size": 100,
+    })
+    assert validation.status_code == 201
+    assert validation.json()["status"] == "approved"
+    assert validation.json()["deployment_authorized"] is False
+    canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
+        "deployment_id": "risk-canary-e2e", "model_id": "risk",
+        "minimum_requests": 100, "maximum_error_rate": 0.02,
+        "maximum_p95_latency_ms": 200, "maximum_regression": 0.05,
+        "requests": 100, "errors": 0, "p95_latency_ms": 50, "regression": 0,
+    })
+    assert canary.status_code == 201
+    assert canary.json()["promotion_authorized"] is False
+
+    # Drift without task-performance degradation must not authorize retraining.
+    drift_window = add_window(
+        "drift-only", "2026-12-12", "2026-12-13",
+        labels=[0, 1, 0, 1], predictions=[0, 1, 0, 1],
+    )
+    shifted = {"amount": {
+        "kind": "numeric", "edges": [0, 10, 20], "counts": [0, 100],
+    }}
+    drift_only = evaluate("inv-drift-only", drift_window, shifted)
+    assert drift_only["evidence"]["performance"]["decision_state"] == "healthy"
+    assert drift_only["evidence"]["drift"]["status"] in {"drift_detected", "mixed_evidence"}
+    assert drift_only["status"] == "warning"
+    denied_drift = authorize("inv-drift-only", "train-drift-only")
+    assert denied_drift.status_code == 201
+    assert denied_drift.json()["status"] == "denied"
+
+    # Insufficient delayed-label evidence also fails closed.
+    insufficient_window = add_window(
+        "insufficient", "2026-12-14", "2026-12-15",
+        labels=[1], predictions=[1],
+    )
+    insufficient = evaluate("inv-insufficient", insufficient_window, baseline)
+    assert insufficient["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
+    denied_insufficient = authorize("inv-insufficient", "train-insufficient")
+    assert denied_insufficient.status_code == 201
+    assert denied_insufficient.json()["status"] == "denied"
+
+    assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
+    assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
