@@ -819,3 +819,46 @@ def test_notification_destination_rejects_non_allowlisted_host(tmp_path, monkeyp
         },
     )
     assert response.status_code == 422
+
+
+def test_notification_worker_records_receipt_and_terminal_failure(tmp_path, monkeypatch):
+    import base64
+    import os
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    from modelguard.notifications import NotificationService
+
+    service = NotificationService(str(tmp_path / "worker.db"), allowed_hosts="hooks.example.com")
+    try:
+        monkeypatch.setattr(service, "validate_url", lambda url: "hooks.example.com")
+        service.create_destination(
+            "ws", "success", "Success", "https://hooks.example.com/hook",
+            "test-secret-material-that-is-long-enough", True, "warning", 2, 1, "admin",
+        )
+        service.enqueue_alert("ws", {"alert_id":"alert-ok","severity":"warning"})
+        monkeypatch.setattr(service, "_send", lambda *args: (202, "receipt-42"))
+        assert service.deliver_pending(1)["delivered"] == 1
+        receipt = service.list_deliveries("ws")[0]
+        assert receipt["status"] == "delivered"
+        assert receipt["receipt_id"] == "receipt-42"
+        assert receipt["response_status"] == 202
+
+        service.create_destination(
+            "ws", "failure", "Failure", "https://hooks.example.com/fail",
+            "test-secret-material-that-is-long-enough", True, "warning", 1, 1, "admin",
+        )
+        service.enqueue_alert("ws", {"alert_id":"alert-fail","severity":"warning"})
+        monkeypatch.setattr(service, "_send", lambda *args: (_ for _ in ()).throw(RuntimeError("connection refused")))
+        assert service.deliver_pending(1)["failed"] == 1
+        failed = next(x for x in service.list_deliveries("ws") if x["alert_id"] == "alert-fail")
+        assert failed["status"] == "failed"
+        assert failed["attempt_count"] == 1
+        assert service.retry_delivery("ws", failed["delivery_id"]) is True
+        reset = next(x for x in service.list_deliveries("ws") if x["alert_id"] == "alert-fail")
+        assert reset["status"] == "pending"
+        assert reset["attempt_count"] == 0
+    finally:
+        service.close()
