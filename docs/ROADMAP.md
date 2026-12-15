@@ -16,16 +16,16 @@ This is a target plan, not a claim that every capability exists.
 - [ ] Feature schema registry and automated feature extraction from external adapters.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
-- [ ] Historical windows and uncertainty reporting.
-- [ ] Delayed-label association and correction semantics.
+- [x] Historical prediction windows and delayed-label cutoffs; broader uncertainty calibration and multiple-window controls remain open.
+- [x] Delayed-label association, revision/correction history, and as-of evaluation semantics.
 - [x] Binary classification and regression window metrics with delayed-label cutoffs.
 - [x] Predicted-class confidence reliability (ECE/Brier); positive-class probability-vector calibration remains open.
-- [ ] Durable event store and idempotent ingestion.
+- [x] SQLite event store, model/version registry, idempotent prediction ingestion, and delayed-label persistence.
 
 ## Stage 2 — Integration
-- [ ] Python SDK with prediction IDs, batch/async logging, and offline buffering.
-- [ ] REST ingestion contract and OpenAPI schema.
-- [ ] Redaction, exclusion, retention, and model adapters.
+- [x] Synchronous Python SDK with prediction IDs and registry operations; batch/async logging, retries, offline buffering, and backpressure remain open.
+- [x] Versioned REST registry, prediction/label ingestion, monitoring, investigation, and lifecycle contracts; generated OpenAPI compatibility qualification remains open.
+- [ ] Field-level redaction/exclusion and framework adapter examples; manual workspace-scoped retention policies and legal holds are implemented, while scheduled retention and broader data-class deletion remain open.
 
 ## Stage 3 — Investigation
 - [x] Conservative correlation of supplied performance, drift and operations signal states; drift alone cannot produce degraded status.
@@ -43,16 +43,21 @@ This is a target plan, not a claim that every capability exists.
 - [ ] Trusted per-user actor identity, external immutable log export, alert delivery and notification routing.
 
 ## Stage 4 — Lifecycle safety
-- [ ] Isolated reproducible retraining.
-- [ ] Candidate-vs-incumbent evaluation with uncertainty.
-- [ ] Hard validation gates and manual approvals.
-- [ ] Artifact provenance and integrity checks.
-- [ ] Transactional promotion, staged rollout, and exact rollback.
+- [ ] Isolated reproducible retraining and dataset construction.
+- [ ] Candidate-vs-incumbent evaluation with statistical uncertainty.
+- [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
+- [x] Candidate validation with metric constraints and minimum-sample sufficiency; passing validation does not authorize deployment.
+- [x] Local artifact registration and SHA-256 integrity verification.
+- [x] Persisted local validation/canary evidence, explicit one-use deployment approval, and checksum-verified rollback in the local controller.
+- [ ] Live-traffic canary orchestration, automated serving telemetry, transactional distributed promotion, and exact rollback across serving infrastructure.
+- [ ] Training workers, reproducible dataset snapshots, MLflow integration, and resource-aware execution.
 
 ## Stage 5 — Product surface
-- [ ] Local API and dashboard.
-- [ ] Registry, monitoring, investigation, and audit views.
-- [ ] Self-hosted Compose deployment.
+- [x] Local API and single-host SQLite Docker Compose deployment with clean-stack CI smoke verification.
+- [x] Starter Next.js console for workspace API connection, model registry, and security-audit verification.
+- [x] Initial console controls for manual retention, retraining authorization/approval, candidate validation, and canary evaluation.
+- [ ] Complete operator console for monitoring, historical performance, investigations, alerts, artifact management, deployment promotion, and rollback.
+- [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
 - [x] Workspace-scoped append-only security audit events for workspace and credential lifecycle actions.
@@ -63,10 +68,11 @@ This is a target plan, not a claim that every capability exists.
 
 ## Stage 6 — Release qualification
 - [ ] End-to-end reliability experiment.
-- [ ] Failure injection, concurrency, and resource-limit tests.
-- [ ] Security and dependency review.
-- [ ] Installation, upgrade, backup, and restore verification.
-- [ ] Independent release-readiness report.
+- [x] Initial adversarial workspace, concurrency, audit-chain, and backup/restore regression tests (limited coverage; not a full failure-injection campaign).
+- [ ] Broader failure injection, resource-limit tests, and coordinated recovery qualification with measured RPO/RTO.
+- [ ] Independent security and dependency review.
+- [x] Clean Docker Compose installation and API/console health smoke test in CI.
+- [ ] Upgrade-path, off-host backup, coordinated restore automation, and independent release-readiness report.
 
 ## Stage 7 — Advanced
 - [ ] Text/embedding and multimodal monitoring.
