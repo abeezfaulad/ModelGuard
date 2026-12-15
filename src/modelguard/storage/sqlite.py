@@ -869,6 +869,9 @@ class SQLiteEventStore:
             ).fetchone()
         if row is None:
             return None
+        actual_hash = hashlib.sha256(row["schema_json"].encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_hash, row["schema_hash"]):
+            raise RuntimeError("stored feature schema integrity check failed")
         return {
             "schema": json.loads(row["schema_json"]),
             "schema_hash": row["schema_hash"],

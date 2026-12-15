@@ -32,13 +32,14 @@ def validate_feature_schema(schema: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("schema required must be a list of feature names")
     if len(required) != len(set(required)) or not set(required).issubset(properties):
         raise ValueError("schema required entries must be unique declared properties")
-    if schema.get("additionalProperties", False) not in (True, False):
+    if type(schema.get("additionalProperties", False)) is not bool:
         raise ValueError("additionalProperties must be boolean")
     allowed = {"type", "required", "nullable", "enum", "minimum", "maximum", "minLength", "maxLength"}
     for name, rule in properties.items():
         if not isinstance(name, str) or not name or not isinstance(rule, dict):
             raise ValueError("each feature must have a name and object rule")
-        if set(rule) - allowed or rule.get("type") not in _TYPES:
+        feature_type = rule.get("type")
+        if set(rule) - allowed or not isinstance(feature_type, str) or feature_type not in _TYPES:
             raise ValueError(f"unsupported schema rule for feature {name!r}")
         if "required" in rule and not isinstance(rule["required"], bool):
             raise ValueError(f"required for feature {name!r} must be boolean")
@@ -46,9 +47,18 @@ def validate_feature_schema(schema: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"nullable for feature {name!r} must be boolean")
         if "enum" in rule and (not isinstance(rule["enum"], list) or not rule["enum"]):
             raise ValueError(f"enum for feature {name!r} must be a non-empty list")
-        for key in ("minimum", "maximum", "minLength", "maxLength"):
-            if key in rule and (isinstance(rule[key], bool) or not isinstance(rule[key], (int, float))):
-                raise ValueError(f"{key} for feature {name!r} must be numeric")
+        for key in ("minimum", "maximum"):
+            if key in rule and (
+                isinstance(rule[key], bool)
+                or not isinstance(rule[key], (int, float))
+                or not math.isfinite(rule[key])
+            ):
+                raise ValueError(f"{key} for feature {name!r} must be finite and numeric")
+        for key in ("minLength", "maxLength"):
+            if key in rule and (
+                isinstance(rule[key], bool) or not isinstance(rule[key], int) or rule[key] < 0
+            ):
+                raise ValueError(f"{key} for feature {name!r} must be a non-negative integer")
         if "minimum" in rule and "maximum" in rule and rule["minimum"] > rule["maximum"]:
             raise ValueError(f"minimum exceeds maximum for feature {name!r}")
         if "minLength" in rule and "maxLength" in rule and rule["minLength"] > rule["maxLength"]:

@@ -40,3 +40,14 @@ def test_non_finite_feature_numbers_are_rejected():
     for value in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(FeatureSchemaValidationError):
             validate_features({"x": value}, schema)
+
+
+@pytest.mark.parametrize("schema", [
+    {"type": "object", "properties": {"x": {"type": []}}},
+    {"type": "object", "additionalProperties": 1, "properties": {"x": {"type": "string"}}},
+    {"type": "object", "properties": {"x": {"type": "number", "minimum": float("nan")}}},
+    {"type": "object", "properties": {"x": {"type": "string", "minLength": 1.5}}},
+])
+def test_rejects_malformed_schema_types_and_non_finite_bounds(schema):
+    with pytest.raises(ValueError):
+        validate_feature_schema(schema)
