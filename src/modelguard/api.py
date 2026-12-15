@@ -1207,11 +1207,23 @@ def create_app(
                     "provenance": evidence["provenance"],
                 },
             )
+        queued = 0
+        if inserted and correlated["status"] in {"warning", "degraded"}:
+            alert = next((item for item in store.list_alerts(
+                model_id=payload.model_id, model_version=payload.model_version, limit=1000
+            ) if item["investigation_id"] == payload.investigation_id), None)
+            if alert is not None:
+                queued = notification_service.enqueue_alert(principal.workspace_id, {
+                    "alert_id": alert["alert_id"], "model_id": payload.model_id,
+                    "model_version": payload.model_version, "severity": alert["severity"],
+                    "created_at": alert["created_at"], "rationale": alert["rationale"],
+                    "status": alert["status"],
+                })
         return {
             "created": True, "inserted": inserted,
             "investigation_id": payload.investigation_id,
             "status": correlated["status"], "rationale": correlated["rationale"],
-            "evidence": evidence,
+            "evidence": evidence, "notification_deliveries_queued": queued,
         }
 
     @app.get("/api/v1/models/{model_id}/versions/{model_version}/audit")
