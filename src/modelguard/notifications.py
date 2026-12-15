@@ -120,9 +120,11 @@ class NotificationService:
                  minimum_severity,max_attempts,backoff_seconds,stamp,actor,stamp))
 
     def list_destinations(self, workspace_id):
+        # A destination whose secret has been erased is permanently retired.
         rows=self.db.execute("""SELECT destination_id,name,endpoint_url,enabled,minimum_severity,
             max_attempts,backoff_seconds,created_at,updated_at FROM notification_destinations
-            WHERE workspace_id=? ORDER BY created_at""",(workspace_id,)).fetchall()
+            WHERE workspace_id=? AND secret_ciphertext<>'' ORDER BY created_at""",
+            (workspace_id,)).fetchall()
         return [dict(x) for x in rows]
 
     def update_destination(self, workspace_id, destination_id, enabled, minimum_severity, max_attempts, backoff_seconds):
@@ -131,8 +133,10 @@ class NotificationService:
         if type(max_attempts) is not int or not 1<=max_attempts<=20 or type(backoff_seconds) is not int or not 1<=backoff_seconds<=3600:
             raise NotificationConfigurationError("retry settings are outside allowed bounds")
         with self.db:
+            # Secret erasure is terminal; reactivation requires a newly provisioned ID.
             cur=self.db.execute("""UPDATE notification_destinations SET enabled=?,minimum_severity=?,
-                max_attempts=?,backoff_seconds=?,updated_at=? WHERE workspace_id=? AND destination_id=?""",
+                max_attempts=?,backoff_seconds=?,updated_at=?
+                WHERE workspace_id=? AND destination_id=? AND secret_ciphertext<>''""",
                 (int(enabled),minimum_severity,max_attempts,backoff_seconds,now(),workspace_id,destination_id))
         return cur.rowcount==1
 
@@ -146,8 +150,9 @@ class NotificationService:
         if alert.get("severity") not in ("warning","degraded"):
             raise NotificationConfigurationError("unsupported alert severity")
         payload=json.dumps(alert,sort_keys=True,separators=(",",":"),allow_nan=False)
-        rows=self.db.execute("SELECT * FROM notification_destinations WHERE workspace_id=? AND enabled=1",
-                             (workspace_id,)).fetchall()
+        rows=self.db.execute("""SELECT * FROM notification_destinations
+            WHERE workspace_id=? AND enabled=1 AND secret_ciphertext<>''""",
+            (workspace_id,)).fetchall()
         stamp=now(); created=0
         with self.db:
             for row in rows:
