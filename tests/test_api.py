@@ -673,3 +673,76 @@ def test_concurrent_distinct_prediction_posts_are_all_persisted(tmp_path):
         assert count == 60
     finally:
         store.close()
+
+
+def test_investigation_warning_creates_alert_and_alert_can_be_acknowledged(tmp_path):
+    client = _test_client(tmp_path / "alerts.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    investigation = {
+        "investigation_id": "investigation-alert-1",
+        "model_id": "fraud",
+        "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "signals": {
+            "performance": "healthy",
+            "drift": "drift_detected",
+            "operations": "healthy",
+        },
+        "evidence_refs": ["profile:baseline-1"],
+    }
+    created = client.post("/api/v1/investigations", json=investigation, headers=headers)
+    assert created.status_code == 201
+    assert created.json()["status"] == "warning"
+
+    url = "/api/v1/models/fraud/versions/1/alerts"
+    listed = client.get(url, headers=headers)
+    assert listed.status_code == 200
+    alerts = listed.json()["alerts"]
+    assert len(alerts) == 1
+    assert alerts[0]["investigation_id"] == "investigation-alert-1"
+    assert alerts[0]["severity"] == "warning"
+    assert alerts[0]["status"] == "open"
+
+    alert_id = alerts[0]["alert_id"]
+    ack_url = f"{url}/{alert_id}/acknowledge"
+    acknowledged = client.post(ack_url, headers=headers)
+    assert acknowledged.status_code == 200
+    assert acknowledged.json()["acknowledged"] is True
+    assert acknowledged.json()["changed"] is True
+    assert acknowledged.json()["audit_recorded"] is True
+    replay = client.post(ack_url, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["changed"] is False
+
+    final_alert = client.get(url, headers=headers).json()["alerts"][0]
+    assert final_alert["status"] == "acknowledged"
+    assert final_alert["acknowledged_at"]
+    assert final_alert["acknowledged_by"] == "bootstrap"
+    audit = client.get("/api/v1/models/fraud/versions/1/audit", headers=headers)
+    assert audit.status_code == 200
+    assert any(event["action"] == "alert.acknowledged" for event in audit.json()["events"])
+
+
+def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
+    client = _test_client(tmp_path / "alerts.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    for investigation_id, signals in [
+        ("healthy-1", {"performance": "healthy", "drift": "within_threshold", "operations": "healthy"}),
+        ("insufficient-1", {"performance": "insufficient_evidence", "drift": "insufficient_evidence", "operations": "insufficient_evidence"}),
+    ]:
+        payload = {
+            "investigation_id": investigation_id,
+            "model_id": "fraud",
+            "model_version": "1",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "signals": signals,
+            "evidence_refs": [],
+        }
+        assert client.post("/api/v1/investigations", json=payload, headers=headers).status_code == 201
+    alerts = client.get("/api/v1/models/fraud/versions/1/alerts", headers=headers)
+    assert alerts.status_code == 200
+    assert alerts.json()["alerts"] == []
