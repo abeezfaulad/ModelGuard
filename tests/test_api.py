@@ -798,6 +798,23 @@ def test_notification_destinations_are_encrypted_workspace_scoped_and_auto_enque
     assert len(deliveries.json()["deliveries"]) == 1
     assert deliveries.json()["deliveries"][0]["status"] == "pending"
 
+    # Erasing a destination's credential retires it permanently. It must not
+    # remain visible or be re-enabled through the operator API.
+    deleted = client.delete("/api/v1/notifications/destinations/ops", headers=headers)
+    assert deleted.status_code == 200
+    retired = client.get("/api/v1/notifications/destinations", headers=headers)
+    assert retired.status_code == 200
+    assert retired.json()["destinations"] == []
+    reenabled = client.patch(
+        "/api/v1/notifications/destinations/ops",
+        headers=headers,
+        json={
+            "enabled": True, "minimum_severity": "warning",
+            "max_attempts": 4, "backoff_seconds": 15,
+        },
+    )
+    assert reenabled.status_code == 404
+
 
 def test_notification_destination_rejects_non_allowlisted_host(tmp_path, monkeypatch):
     import base64
