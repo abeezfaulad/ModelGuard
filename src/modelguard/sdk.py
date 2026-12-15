@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from email.utils import parsedate_to_datetime
+from threading import Event, Thread
 from urllib.parse import quote, urlsplit
 from typing import Any
 
@@ -132,6 +133,9 @@ class ModelGuardClient:
         max_buffer_events: int = 10_000,
         max_buffer_bytes: int = 64 * 1024 * 1024,
         buffer_scope_id: str | None = None,
+        async_ingestion: bool = False,
+        worker_batch_size: int = 25,
+        worker_poll_interval: float = 0.25,
     ) -> None:
         self.api_url = _validated_base_url(api_url)
         if not isinstance(model_name, str) or not model_name.strip():
@@ -169,6 +173,28 @@ class ModelGuardClient:
         self.retry_attempts = retry_attempts
         self.retry_backoff = retry_backoff_value
         self.max_retry_backoff = max_retry_backoff_value
+        if not isinstance(async_ingestion, bool):
+            raise ValueError("async_ingestion must be a boolean")
+        if (
+            not isinstance(worker_batch_size, int)
+            or isinstance(worker_batch_size, bool)
+            or not 1 <= worker_batch_size <= 10_000
+        ):
+            raise ValueError("worker_batch_size must be an integer between 1 and 10000")
+        worker_poll_value = _finite_number(
+            worker_poll_interval, "worker_poll_interval", positive=True,
+        )
+        if async_ingestion and buffer_path is None:
+            raise ValueError("async_ingestion requires buffer_path for durable delivery")
+        self.async_ingestion = async_ingestion
+        self.worker_batch_size = worker_batch_size
+        self.worker_poll_interval = worker_poll_value
+        self._worker_stop = Event()
+        self._worker_wakeup = Event()
+        self._worker: Thread | None = None
+        self._worker_last_error: str | None = None
+        self._closing = False
+        self._closed = False
         if buffer_scope_id is not None and (
             not isinstance(buffer_scope_id, str)
             or not buffer_scope_id.strip()
@@ -200,11 +226,51 @@ class ModelGuardClient:
                 max_bytes=max_buffer_bytes,
                 scope_id=scope_id,
             )
+        if self.async_ingestion:
+            self._worker = Thread(
+                target=self._worker_loop,
+                name="modelguard-telemetry-delivery",
+                daemon=True,
+            )
+            self._worker.start()
+
+    def _ensure_open(self) -> None:
+        if self._closing or self._closed:
+            raise RuntimeError("ModelGuardClient is closing or already closed")
 
     def _require_buffer(self) -> SQLiteTelemetryBuffer:
+        self._ensure_open()
         if self._buffer is None:
             raise RuntimeError("configure buffer_path to use durable telemetry buffering")
         return self._buffer
+
+    def _notify_worker(self) -> None:
+        if self._worker is not None:
+            self._worker_wakeup.set()
+
+    def _worker_loop(self) -> None:
+        while not self._worker_stop.is_set():
+            # Clear before draining so an enqueue racing with the drain leaves a wake signal.
+            self._worker_wakeup.clear()
+            try:
+                result = self._flush(
+                    limit=self.worker_batch_size,
+                    timeout=None,
+                    stop_event=self._worker_stop,
+                )
+                processed = result["sent"] + result["retried"] + result["dead_lettered"]
+                if processed >= self.worker_batch_size:
+                    continue
+            except Exception as exc:  # Keep the durable queue recoverable after worker faults.
+                self._worker_last_error = type(exc).__name__
+            if self._worker_stop.is_set():
+                break
+            self._worker_wakeup.wait(self.worker_poll_interval)
+
+    @property
+    def worker_error(self) -> str | None:
+        """Return the last worker exception type, without exposing exception text/secrets."""
+        return self._worker_last_error
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -263,6 +329,7 @@ class ModelGuardClient:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         """Register this external model identity before sending predictions."""
+        self._ensure_open()
         self._post("/api/v1/models", {
             "model_id": self.model_name,
             "display_name": display_name or self.model_name,
@@ -271,6 +338,7 @@ class ModelGuardClient:
 
     def register_version(self, *, metadata: dict[str, Any] | None = None) -> None:
         """Register this immutable model version before sending predictions."""
+        self._ensure_open()
         model_path = quote(self.model_name, safe="")
         self._post(f"/api/v1/models/{model_path}/versions", {
             "version": self.model_version,
@@ -287,6 +355,7 @@ class ModelGuardClient:
         occurred_at: str | None = None,
     ) -> str:
         """Send prediction metadata; persist IDs to replay the same event across calls."""
+        self._ensure_open()
         if prediction_id is None:
             prediction_id = str(uuid.uuid4())
         if event_id is None:
@@ -311,6 +380,7 @@ class ModelGuardClient:
                 endpoint="/api/v1/predictions",
                 payload=payload,
             )
+            self._notify_worker()
         else:
             self._post("/api/v1/predictions", payload)
         return prediction_id
@@ -325,6 +395,7 @@ class ModelGuardClient:
         idempotency_key: str | None = None,
     ) -> str:
         """Append a delayed label; return its key so callers can persist and replay it."""
+        self._ensure_open()
         if idempotency_key is None:
             idempotency_key = str(uuid.uuid4())
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
@@ -345,24 +416,55 @@ class ModelGuardClient:
                 endpoint="/api/v1/labels",
                 payload=payload,
             )
+            self._notify_worker()
         else:
             self._post("/api/v1/labels", payload)
         return idempotency_key
 
-    def flush(self, *, limit: int | None = None) -> dict[str, int]:
-        """Deliver due buffered events; server success is required to mark an item delivered."""
+    def flush(
+        self,
+        *,
+        limit: int | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, int]:
+        """Deliver buffered events; optionally wait for pending/in-flight work to drain."""
+        return self._flush(limit=limit, timeout=timeout, stop_event=None)
+
+    def _flush(
+        self,
+        *,
+        limit: int | None,
+        timeout: float | None,
+        stop_event: Event | None,
+    ) -> dict[str, int]:
         buffer = self._require_buffer()
         if limit is not None and (
             not isinstance(limit, int) or isinstance(limit, bool) or limit < 0
         ):
             raise ValueError("limit must be a non-negative integer or None")
+        timeout_value = None if timeout is None else _finite_number(
+            timeout, "timeout", positive=False,
+        )
+        if timeout_value is not None and timeout_value < 0:
+            raise ValueError("timeout must be non-negative")
+        deadline = None if timeout_value is None else time.monotonic() + timeout_value
         sent = retried = dead_lettered = 0
         processed = 0
         flush_id = uuid.uuid4().hex
         while limit is None or processed < limit:
+            if stop_event is not None and stop_event.is_set():
+                break
             item = buffer.claim_due(flush_id=flush_id)
             if item is None:
-                break
+                status = buffer.status()
+                outstanding = status["pending"] + status["in_flight"]
+                if deadline is None or outstanding == 0:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(self.worker_poll_interval, remaining))
+                continue
             processed += 1
             queue_id = item["queue_id"]
             try:
@@ -380,17 +482,30 @@ class ModelGuardClient:
                 else:
                     buffer.mark_dead_letter(queue_id, reason_code=f"http_{exc.status_code}")
                     dead_lettered += 1
-            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ):
                 delay = min(
                     self.retry_backoff * (2 ** max(item["attempts"] - 1, 0)),
                     self.max_retry_backoff,
                 )
-                buffer.schedule_retry(queue_id, reason_code="delivery_uncertain", delay_seconds=delay)
+                buffer.schedule_retry(
+                    queue_id, reason_code="delivery_uncertain", delay_seconds=delay,
+                )
                 retried += 1
             else:
                 buffer.mark_delivered(queue_id)
                 sent += 1
         status = buffer.status()
+        timed_out = int(
+            deadline is not None
+            and time.monotonic() >= deadline
+            and status["pending"] + status["in_flight"] > 0
+        )
         return {
             "sent": sent,
             "retried": retried,
@@ -401,6 +516,7 @@ class ModelGuardClient:
             "dead_letter": status["dead_letter"],
             "records": status["records"],
             "payload_bytes": status["payload_bytes"],
+            "timed_out": timed_out,
         }
 
     def buffer_status(self) -> dict[str, int]:
@@ -411,6 +527,7 @@ class ModelGuardClient:
 
     def requeue_dead_letter(self, queue_id: str) -> None:
         self._require_buffer().requeue_dead_letter(queue_id)
+        self._notify_worker()
 
     def purge_delivered(self) -> int:
         return self._require_buffer().purge_delivered()
@@ -419,7 +536,31 @@ class ModelGuardClient:
         """Explicitly discard a dead-letter event after operator review."""
         self._require_buffer().discard_dead_letter(queue_id)
 
-    def close(self) -> None:
-        """Close the local outbox; pending and in-flight records remain durable."""
-        if self._buffer is not None:
-            self._buffer.close()
+    def close(self, *, timeout: float = 5.0) -> dict[str, int] | None:
+        """Stop background delivery and close the outbox without discarding queued work.
+
+        Call `flush(timeout=...)` before close when the application wants to wait
+        for remote acknowledgement. Pending items remain durable if not drained.
+        """
+        if self._closed:
+            return None
+        if self._buffer is None:
+            return None
+        timeout_value = _finite_number(timeout, "timeout", positive=False)
+        if timeout_value < 0:
+            raise ValueError("timeout must be non-negative")
+        self._closing = True
+        deadline = time.monotonic() + timeout_value
+        if self._worker is not None:
+            self._worker_stop.set()
+            self._worker_wakeup.set()
+            self._worker.join(max(0.0, deadline - time.monotonic()))
+            if self._worker.is_alive():
+                raise TimeoutError(
+                    "telemetry delivery worker did not stop before timeout; "
+                    "the outbox remains open and durable"
+                )
+        status = self._buffer.status()
+        self._buffer.close()
+        self._closed = True
+        return status

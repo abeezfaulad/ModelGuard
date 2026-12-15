@@ -95,3 +95,35 @@ The durable `flush` path also carries a parsed `Retry-After` delay from an exhau
 ## Outbox destination binding
 
 A durable outbox database is cryptographically bound to its API URL and model identity, plus the configured workspace or a credential fingerprint. Reopening the same database for another endpoint/workspace (or another API-key identity when no workspace ID is provided) fails closed with `BufferScopeError`; it will not silently forward queued telemetry to a different tenant or server. For rotating OIDC tokens, set the stable `workspace_id`; that binding allows token refresh without changing the outbox scope. For credential rotations without a stable workspace header, provide a stable operator-managed `buffer_scope_id` (or drain the queue before changing credentials). SDK-generated queue identifiers are hashed, so arbitrary event IDs and label keys are supported without placing them in queue primary keys.
+
+
+## Optional asynchronous ingestion worker
+
+For applications that want telemetry submission moved off the prediction call, enable the background worker together with the durable outbox:
+
+```python
+client = ModelGuardClient(
+    "https://modelguard.example",
+    "fraud-detector",
+    "v1",
+    api_key="...",
+    workspace_id="risk-team",
+    buffer_path="./modelguard-outbox.db",
+    async_ingestion=True,
+    worker_batch_size=25,
+)
+
+# These calls only commit to the local durable outbox.
+client.log_prediction(1, prediction_id="prediction-123")
+
+# Wait up to the supplied timeout for pending/in-flight events to be acknowledged.
+result = client.flush(timeout=10)
+
+# Stop the worker and close its database connection.
+# Any remaining records stay in the outbox for recovery on the next start.
+client.close()
+```
+
+`async_ingestion=True` requires `buffer_path`. A single daemon worker drains bounded batches and is woken when an event is enqueued. The synchronous SDK remains the default. The worker does not run in the model inference call; the producer returns after the durable local transaction commits. Queue saturation still raises `BufferFullError` to the producer, so asynchronous mode does not silently drop events.
+
+`flush(timeout=...)` waits for due pending and in-flight records to reach a terminal state (delivered or dead letter) or for the wait deadline to expire. It returns counts, including `timed_out`, and does not hide pending work. HTTP requests still have their own configured `timeout`; the flush wait timeout cannot cancel an in-progress network request. `close(timeout=...)` stops the worker and closes SQLite, but does not discard unacknowledged records or implicitly promise that they were delivered. Call `flush` first when shutdown should wait for remote acknowledgement. If the worker cannot stop within the close timeout, `close` raises `TimeoutError` and leaves the outbox connection open; call `close` again after the in-flight request has completed. The last worker exception type is available through `client.worker_error`, without exposing error text or credentials.
