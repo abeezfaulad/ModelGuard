@@ -130,7 +130,7 @@ def test_outbox_prunes_only_confirmed_delivered_history_to_configured_tail(tmp_p
             endpoint="/api/v1/predictions",
             payload={"event_id": f"evt-{index}"},
         )
-        item = buffer.claim_due(now=100 + index)
+        buffer.claim_due(now=100 + index)
         buffer.mark_delivered(queue_id, now=100 + index)
     # The next insert removes old delivered records only; no pending/dead-letter row is dropped.
     assert buffer.enqueue(
