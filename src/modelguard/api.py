@@ -497,7 +497,7 @@ def create_app(
     def enqueue_alert_notification(model_id: str,model_version: str,alert_id: str,
         authorization: str | None=Header(default=None),
         workspace: str | None=Header(default=None,alias="X-ModelGuard-Workspace")):
-        principal=authorize(authorization,workspace_id=workspace,permission="investigation:write",model_id=model_id)
+        principal=authorize(authorization,workspace_id=workspace,permission="notification:send",model_id=model_id)
         alert=next((x for x in store.list_alerts(model_id=model_id,model_version=model_version,limit=1000)
                     if x["alert_id"]==alert_id),None)
         if alert is None: raise HTTPException(status_code=404,detail="alert not found")
@@ -937,7 +937,7 @@ def create_app(
         model_id: str, model_version: str, payload: InvestigationPolicyIn,
         authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        principal = authorize(authorization, workspace_id=workspace, permission="notification:send", model_id=model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=model_id)
         policy = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
         policy.pop("policy_id")
         policy.pop("policy_version")
