@@ -121,7 +121,8 @@ class SQLiteEventStore:
                 event_id TEXT NOT NULL REFERENCES prediction_events(event_id),
                 label_json TEXT NOT NULL,
                 observed_at TEXT NOT NULL,
-                source TEXT NOT NULL
+                source TEXT NOT NULL,
+                idempotency_key TEXT
             );
             CREATE TABLE IF NOT EXISTS reference_profiles (
                 model_id TEXT NOT NULL,
@@ -255,6 +256,17 @@ class SQLiteEventStore:
             )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
+            )
+            label_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(label_revisions)")
+            }
+            if "idempotency_key" not in label_columns:
+                self._connection.execute(
+                    "ALTER TABLE label_revisions ADD COLUMN idempotency_key TEXT"
+                )
+            self._connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_label_revision_idempotency "
+                "ON label_revisions(event_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
             )
 
         # Upgrade databases created before the registry existed. Preserve historical
@@ -880,12 +892,19 @@ class SQLiteEventStore:
     def attach_label(
         self, *, model_id: str, prediction_id: str, label: Any,
         observed_at: str, source: str = "ground-truth",
+        idempotency_key: str | None = None,
     ) -> bool:
-        """Append a delayed label or correction; exact duplicate labels are no-ops."""
+        """Append a delayed label or correction; a replay key makes retries order-safe."""
         if not isinstance(observed_at, str) or not observed_at.strip():
             raise ValueError("observed_at must be a non-empty string")
         if not isinstance(source, str) or not source.strip():
             raise ValueError("source must be a non-empty string")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 200
+        ):
+            raise ValueError("idempotency_key must be a non-empty string of at most 200 characters")
         label_json = self._json(label)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -895,17 +914,32 @@ class SQLiteEventStore:
             ).fetchone()
             if event is None:
                 raise LookupError("no prediction found for model_id and prediction_id")
-            latest = self._connection.execute(
-                "SELECT label_json, observed_at, source FROM label_revisions "
-                "WHERE event_id = ? ORDER BY revision_id DESC LIMIT 1",
-                (event["event_id"],),
-            ).fetchone()
-            if latest is not None and tuple(latest) == (label_json, observed_at, source):
-                return False
+            event_id = event["event_id"]
+            if idempotency_key is not None:
+                replay = self._connection.execute(
+                    "SELECT label_json, observed_at, source FROM label_revisions "
+                    "WHERE event_id = ? AND idempotency_key = ?",
+                    (event_id, idempotency_key),
+                ).fetchone()
+                if replay is not None:
+                    if tuple(replay) == (label_json, observed_at, source):
+                        return False
+                    raise EventConflictError(
+                        "label idempotency_key already exists with different content"
+                    )
+            else:
+                latest = self._connection.execute(
+                    "SELECT label_json, observed_at, source FROM label_revisions "
+                    "WHERE event_id = ? ORDER BY revision_id DESC LIMIT 1",
+                    (event_id,),
+                ).fetchone()
+                if latest is not None and tuple(latest) == (label_json, observed_at, source):
+                    return False
             self._connection.execute(
-                "INSERT INTO label_revisions(event_id, label_json, observed_at, source) "
-                "VALUES (?, ?, ?, ?)",
-                (event["event_id"], label_json, observed_at, source),
+                "INSERT INTO label_revisions("
+                "event_id, label_json, observed_at, source, idempotency_key"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (event_id, label_json, observed_at, source, idempotency_key),
             )
         return True
 

@@ -673,3 +673,40 @@ def test_concurrent_distinct_prediction_posts_are_all_persisted(tmp_path):
         assert count == 60
     finally:
         store.close()
+
+
+
+def test_label_idempotency_key_deduplicates_late_replay_and_conflicts(tmp_path):
+    client = _test_client(tmp_path / "labels.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    prediction = {
+        "event_id": "evt-label-idempotency", "model_id": "fraud",
+        "model_version": "1", "prediction_id": "pred-label-idempotency",
+        "occurred_at": "2026-12-11T10:00:00Z", "prediction": 1,
+    }
+    assert client.post("/api/v1/predictions", json=prediction, headers=headers).status_code == 200
+
+    first = {
+        "model_id": "fraud", "prediction_id": "pred-label-idempotency",
+        "label": 0, "observed_at": "2026-12-12T10:00:00Z",
+        "source": "ground-truth", "idempotency_key": "label-delivery-1",
+    }
+    correction = {
+        **first, "label": 1, "observed_at": "2026-12-13T10:00:00Z",
+        "source": "corrected-ground-truth", "idempotency_key": "label-delivery-2",
+    }
+    assert client.post("/api/v1/labels", json=first, headers=headers).json()["inserted"] is True
+    assert client.post("/api/v1/labels", json=correction, headers=headers).json()["inserted"] is True
+    replay = client.post("/api/v1/labels", json=first, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["inserted"] is False
+    conflict = client.post("/api/v1/labels", json={**first, "label": 1}, headers=headers)
+    assert conflict.status_code == 409, conflict.text
+    latest = client.get(
+        "/api/v1/models/fraud/predictions/pred-label-idempotency/label",
+        headers=headers,
+    )
+    assert latest.status_code == 200
+    assert latest.json()["label"] == 1
+    assert latest.json()["revision"] == 2

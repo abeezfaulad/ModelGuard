@@ -318,3 +318,94 @@ def test_backup_refuses_to_overwrite_live_database(tmp_path):
             store.backup_to(database)
     finally:
         store.close()
+
+
+
+def test_label_idempotency_key_prevents_duplicate_out_of_order_replay():
+    store = make_store()
+    record(store)
+    first = {
+        "model_id": "fraud", "prediction_id": "pred-1", "label": 0,
+        "observed_at": "2026-12-12T10:00:00Z",
+        "source": "ground-truth", "idempotency_key": "label-event-1",
+    }
+    correction = {
+        **first, "label": 1, "observed_at": "2026-12-13T10:00:00Z",
+        "source": "corrected-ground-truth", "idempotency_key": "label-event-2",
+    }
+    assert store.attach_label(**first) is True
+    assert store.attach_label(**correction) is True
+    assert store.attach_label(**first) is False
+    latest = store.latest_label(model_id="fraud", prediction_id="pred-1")
+    assert latest["label"] == 1
+    assert latest["revision"] == 2
+
+
+def test_label_idempotency_key_cannot_be_reused_for_different_content():
+    store = make_store()
+    record(store)
+    store.attach_label(
+        model_id="fraud", prediction_id="pred-1", label=0,
+        observed_at="2026-12-12T10:00:00Z", idempotency_key="same-key",
+    )
+    with pytest.raises(EventConflictError, match="idempotency_key"):
+        store.attach_label(
+            model_id="fraud", prediction_id="pred-1", label=1,
+            observed_at="2026-12-13T10:00:00Z", idempotency_key="same-key",
+        )
+
+
+def test_legacy_label_table_is_migrated_with_nullable_idempotency_key(tmp_path):
+    import sqlite3
+
+    database = tmp_path / "legacy-labels.db"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE prediction_events (
+            event_id TEXT PRIMARY KEY, model_id TEXT NOT NULL,
+            model_version TEXT NOT NULL, prediction_id TEXT NOT NULL,
+            occurred_at TEXT NOT NULL, prediction_json TEXT NOT NULL,
+            confidence REAL, UNIQUE(model_id, prediction_id)
+        );
+        CREATE TABLE label_revisions (
+            revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL REFERENCES prediction_events(event_id),
+            label_json TEXT NOT NULL, observed_at TEXT NOT NULL, source TEXT NOT NULL
+        );
+        INSERT INTO prediction_events VALUES (
+            'legacy-event', 'legacy-model', 'v1', 'legacy-prediction',
+            '2026-12-10T10:00:00Z', '1', 0.8
+        );
+        INSERT INTO label_revisions(event_id, label_json, observed_at, source)
+        VALUES ('legacy-event', '0', '2026-12-11T10:00:00Z', 'ground-truth');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    store = SQLiteEventStore(database)
+    columns = {
+        row["name"] for row in store._connection.execute("PRAGMA table_info(label_revisions)")
+    }
+    assert "idempotency_key" in columns
+    assert store.latest_label(
+        model_id="legacy-model", prediction_id="legacy-prediction",
+    )["label"] == 0
+    store.close()
+
+
+def test_label_idempotency_key_serializes_concurrent_replays_once():
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = make_store()
+    record(store)
+    arguments = {
+        "model_id": "fraud", "prediction_id": "pred-1", "label": 0,
+        "observed_at": "2026-12-12T10:00:00Z",
+        "source": "ground-truth", "idempotency_key": "concurrent-label-1",
+    }
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: store.attach_label(**arguments), range(24)))
+    assert results.count(True) == 1
+    assert results.count(False) == 23
