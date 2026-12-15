@@ -1251,7 +1251,7 @@ def create_app(
         authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Persist a traceable snapshot of supplied signal states and evidence references."""
-        authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=payload.model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="investigation:write", model_id=payload.model_id)
         if any(
             not isinstance(reference, str)
             or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", reference)
