@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import sqlite3
+import json
 
 import pytest
 
@@ -184,5 +185,74 @@ def test_lifecycle_policies_reject_non_finite_and_non_integer_thresholds(tmp_pat
             deployment_id="invalid", workspace_id="w1", model_id="m1",
             checked_by="operator", policy=CanaryPolicy(1, 0.1, 100),
             requests=10, errors=0, p95_latency_ms=float("inf"), regression=0,
+        )
+    ledger.close()
+
+
+def test_candidate_validation_record_binds_policy_and_sample_context(tmp_path):
+    ledger = LifecycleLedger(tmp_path / "candidate-context.db")
+    common = {
+        "candidate_id": "candidate-1", "workspace_id": "w1", "model_id": "m1",
+        "status": "approved", "reasons": (),
+        "comparisons": {"f1": {"incumbent": 0.9, "candidate": 0.95, "directional_change": 0.05}},
+        "validated_by": "reviewer",
+    }
+    context = {
+        "evidence_source": "caller_supplied_metrics",
+        "candidate_sample_size": 500,
+        "minimum_sample_size": 100,
+        "constraints": {"f1": {"minimum": 0.85, "maximum": None, "higher_is_better": True, "max_regression": 0.02}},
+    }
+    ledger.record_candidate_validation(**common, decision_context=context)
+    with pytest.raises(LifecyclePolicyError, match="immutable"):
+        ledger.record_candidate_validation(
+            **common,
+            decision_context={**context, "constraints": {
+                "f1": {"minimum": 0.90, "maximum": None, "higher_is_better": True, "max_regression": 0.02},
+            }},
+        )
+    row = ledger.db.execute(
+        "SELECT decision_context_json FROM candidate_validations WHERE candidate_id='candidate-1'",
+    ).fetchone()
+    assert json.loads(row["decision_context_json"]) == context
+    assert ledger.verify_audit_chain()
+    ledger.close()
+
+
+def test_canary_record_binds_policy_and_marks_caller_supplied_metrics(tmp_path):
+    ledger = LifecycleLedger(tmp_path / "canary-context.db")
+    policy = CanaryPolicy(100, 0.02, 200, 0.05)
+    ledger.record_canary(
+        deployment_id="canary-1", workspace_id="w1", model_id="m1",
+        checked_by="operator", policy=policy, requests=100, errors=0,
+        p95_latency_ms=50, regression=0,
+    )
+    row = ledger.db.execute(
+        "SELECT metrics_json FROM canary_checks WHERE deployment_id='canary-1'",
+    ).fetchone()
+    stored = json.loads(row["metrics_json"])
+    assert stored["evidence_source"] == "caller_supplied_metrics"
+    assert stored["policy"]["maximum_p95_latency_ms"] == 200
+    assert stored["observed"]["requests"] == 100
+    assert ledger.verify_audit_chain()
+    ledger.close()
+
+
+def test_approval_rejects_changed_policy_values_even_when_version_is_reused(tmp_path):
+    ledger = LifecycleLedger(tmp_path / "policy-snapshot.db")
+    original = RetrainingPolicy("prod", "same-version", True, 10, cooldown_seconds=0)
+    ledger.authorize_retraining(
+        request_id="snapshot", workspace_id="w1", model_id="m1",
+        investigation_id="i1", requested_by="requester", policy=original,
+        investigation_status="degraded", performance_status="degraded",
+        labeled_samples=100,
+    )
+    changed_without_version_bump = RetrainingPolicy(
+        "prod", "same-version", True, 20, cooldown_seconds=0,
+    )
+    with pytest.raises(LifecyclePolicyError, match="configuration changed"):
+        ledger.approve_retraining(
+            "snapshot", workspace_id="w1", approved_by="reviewer",
+            reason="attempt with changed policy", policy=changed_without_version_bump,
         )
     ledger.close()
