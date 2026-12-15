@@ -45,7 +45,7 @@ def _validated_base_url(api_url: str) -> str:
     ):
         raise ValueError("api_url must be a valid HTTP(S) base URL without credentials, query or fragment")
     try:
-        address = ipaddress.ip_address(hostname)
+        ipaddress.ip_address(hostname)
     except ValueError:
         try:
             ascii_host = hostname.encode("idna").decode("ascii").rstrip(".")
