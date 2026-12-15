@@ -44,6 +44,8 @@ off-host encrypted backup procedure; volume persistence is not a backup.
 
 ## Security boundary
 
+- API request bodies are limited to 1 MiB by default. Set `MODELGUARD_MAX_REQUEST_BODY_BYTES` in `.env` only when larger telemetry payloads are required, and keep the reverse proxy limit aligned.
+
 - The API is exposed only to the internal Compose network.
 - The console is published on the configured host port. Put it behind a TLS-terminating
   reverse proxy before any remote access.
