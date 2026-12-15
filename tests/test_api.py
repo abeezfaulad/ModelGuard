@@ -923,5 +923,15 @@ def test_notification_worker_records_receipt_and_terminal_failure(tmp_path, monk
         reset = next(x for x in service.list_deliveries("ws") if x["alert_id"] == "alert-fail")
         assert reset["status"] == "pending"
         assert reset["attempt_count"] == 0
+
+        # Exhaust the retried attempt, retire the destination, and ensure
+        # operators cannot queue another delivery to an inactive target.
+        assert service.deliver_pending(1)["failed"] == 1
+        retired_failure = next(
+            x for x in service.list_deliveries("ws")
+            if x["alert_id"] == "alert-fail"
+        )
+        assert service.delete_destination("ws", "failure") is True
+        assert service.retry_delivery("ws", retired_failure["delivery_id"]) is False
     finally:
         service.close()
