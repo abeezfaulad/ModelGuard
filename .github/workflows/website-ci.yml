@@ -1,0 +1,39 @@
+name: Public website CI
+
+on:
+  pull_request:
+    paths:
+      - "website/**"
+      - ".github/workflows/website-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/website-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SHA-256 object-format repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin https://github.com/${GITHUB_REPOSITORY}.git
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "refs/pull/${{ github.event.pull_request.number }}/merge"
+          else
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$GITHUB_SHA"
+          fi
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --prefix website
+      - run: npm run typecheck --prefix website
+      - run: npm run build --prefix website
