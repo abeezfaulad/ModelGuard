@@ -30,23 +30,6 @@ development/small-team profile, not a hardened internet-facing deployment.
 5. Open `http://localhost:3000`. Paste the API key from `.env` into the console
    connection panel. The key is held in page memory and cleared on refresh.
 
-Optional API configuration can be added to `.env` before starting the stack:
-
-```sh
-MODELGUARD_MAX_REQUEST_BODY_BYTES=1048576
-MODELGUARD_RETRAINING_ENABLED=false
-MODELGUARD_RETRAINING_POLICY_ID=deployment-managed
-MODELGUARD_RETRAINING_POLICY_VERSION=1
-MODELGUARD_RETRAINING_MIN_LABELED_SAMPLES=30
-MODELGUARD_RETRAINING_COOLDOWN_SECONDS=86400
-# Configure all three together to enable OIDC for API clients:
-# MODELGUARD_OIDC_ISSUER=https://identity.example.com/
-# MODELGUARD_OIDC_AUDIENCE=modelguard-api
-# MODELGUARD_OIDC_JWKS_URL=https://identity.example.com/.well-known/jwks.json
-```
-
-OIDC here configures API bearer-token verification; it does not add browser OIDC
-sessions to the current console. The console still uses an API-key connection flow.
 6. Verify storage-aware API readiness from inside the API container:
 
    ```sh
