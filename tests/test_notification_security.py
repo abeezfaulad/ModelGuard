@@ -155,6 +155,8 @@ def test_pinned_https_connection_uses_ip_but_keeps_hostname_for_tls_and_host(mon
             observed["closed"] = True
 
     class FakeTLSContext:
+        check_hostname = True
+
         def wrap_socket(self, sock, server_hostname):
             observed["sni"] = server_hostname
             return sock
