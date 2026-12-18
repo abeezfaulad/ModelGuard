@@ -9,7 +9,6 @@ import json
 import os
 import socket
 import sqlite3
-import ssl
 import time
 import urllib.error
 import urllib.request
