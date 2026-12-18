@@ -74,13 +74,16 @@ class NotificationService:
           alert_id TEXT NOT NULL, payload_json TEXT NOT NULL,
           status TEXT NOT NULL CHECK(status IN ('pending','sending','delivered','failed')),
           attempt_count INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
-          backoff_seconds INTEGER NOT NULL, available_at REAL NOT NULL, lease_until REAL,
+          backoff_seconds INTEGER NOT NULL, available_at REAL NOT NULL, lease_until REAL, lease_token TEXT,
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivered_at TEXT,
           receipt_id TEXT, response_status INTEGER, last_error TEXT,
           UNIQUE(workspace_id,destination_id,alert_id),
           FOREIGN KEY(workspace_id,destination_id) REFERENCES notification_destinations(workspace_id,destination_id));
         CREATE INDEX IF NOT EXISTS idx_notify_due ON notification_outbox(status,available_at,lease_until);
         """)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(notification_outbox)")}
+        if "lease_token" not in columns:
+            self.db.execute("ALTER TABLE notification_outbox ADD COLUMN lease_token TEXT")
         self.db.commit()
 
     def _cipher(self):
@@ -289,50 +292,56 @@ class NotificationService:
         except urllib.error.HTTPError as exc:
             return exc.code,None
 
-    def _finish(self,row,success,status,receipt,error,terminal=False):
+    def _finish(self,row,success,status,receipt,error,lease_token,terminal=False):
         attempts=row["attempt_count"]+1
         delay=min(3600,row["backoff_seconds"]*(2**min(attempts-1,10)))
         stamp=now()
         with self.db:
             self.db.execute("""UPDATE notification_outbox SET status=?,attempt_count=?,available_at=?,
-                lease_until=NULL,updated_at=?,delivered_at=?,receipt_id=?,response_status=?,last_error=?
-                WHERE delivery_id=?""",
+                lease_until=NULL,lease_token=NULL,updated_at=?,delivered_at=?,receipt_id=?,response_status=?,last_error=?
+                WHERE delivery_id=? AND status='sending' AND lease_token=?""",
                 ("delivered" if success else "failed" if terminal else "pending",attempts,
-                 time.time()+delay,stamp,stamp if success else None,receipt,status,error,row["delivery_id"]))
+                 time.time()+delay,stamp,stamp if success else None,receipt,status,error,row["delivery_id"],lease_token))
 
     def deliver_pending(self,limit=10):
         if not 1<=limit<=100: raise ValueError("limit must be between 1 and 100")
         counts={"delivered":0,"retried":0,"failed":0}
         for _ in range(limit):
             instant=time.time()
+            lease_token = uuid.uuid4().hex
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 row=self.db.execute("""SELECT * FROM notification_outbox
                     WHERE (status='pending' AND available_at<=?) OR (status='sending' AND lease_until<?)
                     ORDER BY available_at,created_at LIMIT 1""",(instant,instant)).fetchone()
                 if row is None: break
-                self.db.execute("UPDATE notification_outbox SET status='sending',lease_until=?,updated_at=? WHERE delivery_id=?",
-                                (instant+30,now(),row["delivery_id"]))
+                claimed = self.db.execute("UPDATE notification_outbox SET status='sending',lease_until=?,lease_token=?,updated_at=? WHERE delivery_id=?",
+                                           (instant+30,lease_token,now(),row["delivery_id"]))
+                if claimed.rowcount != 1:
+                    continue
                 dest=self.db.execute("""SELECT endpoint_url,secret_ciphertext FROM notification_destinations
                     WHERE workspace_id=? AND destination_id=? AND enabled=1""",
                     (row["workspace_id"],row["destination_id"])).fetchone()
             if dest is None:
-                self._finish(row,False,None,None,"destination disabled or deleted",True); counts["failed"]+=1; continue
+                if self._finish(row,False,None,None,"destination disabled or deleted",lease_token,True):
+                    counts["failed"]+=1
+                continue
             try:
                 status,receipt=self._send(dest["endpoint_url"],self._decrypt(dest["secret_ciphertext"]),
                                           row["payload_json"],row["delivery_id"])
                 if 200<=status<300:
-                    self._finish(row,True,status,receipt,None); counts["delivered"]+=1
+                    if self._finish(row,True,status,receipt,None,lease_token):
+                        counts["delivered"]+=1
                 else:
                     terminal=row["attempt_count"]+1>=row["max_attempts"]
-                    self._finish(row,False,status,receipt,f"webhook returned HTTP {status}",terminal)
-                    counts["failed" if terminal else "retried"]+=1
+                    if self._finish(row,False,status,receipt,f"webhook returned HTTP {status}",lease_token,terminal):
+                        counts["failed" if terminal else "retried"]+=1
             except Exception:
                 terminal=row["attempt_count"]+1>=row["max_attempts"]
                 # Transport exceptions may embed the full URL, request headers, or
                 # other credentials. Persist only a fixed, non-sensitive category.
-                self._finish(row,False,None,None,"webhook transport failure",terminal)
-                counts["failed" if terminal else "retried"]+=1
+                if self._finish(row,False,None,None,"webhook transport failure",lease_token,terminal):
+                    counts["failed" if terminal else "retried"]+=1
         return counts
 
     def close(self):
