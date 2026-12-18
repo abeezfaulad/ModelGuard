@@ -173,3 +173,62 @@ def test_pinned_https_connection_uses_ip_but_keeps_hostname_for_tls_and_host(mon
     assert observed["sni"] == "hooks.example.test"
     assert b"Host: hooks.example.test" in request_headers
     connection.close()
+
+
+
+def test_each_send_pins_fresh_dns_and_disables_proxies_and_redirects(tmp_path, monkeypatch):
+    import urllib.request
+
+    service = _service(tmp_path)
+    dns_answers = iter([[_dns_answer("8.8.8.8")], [_dns_answer("1.1.1.1")]])
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: next(dns_answers))
+    pinned_connections = []
+    proxy_settings = []
+    redirects_blocked = []
+
+    class FakeResponse:
+        status = 204
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, limit):
+            return b""
+
+    class FakeOpener:
+        def __init__(self, https_handler):
+            self.https_handler = https_handler
+
+        def open(self, request, timeout):
+            connection = self.https_handler.https_open(request)
+            pinned_connections.append(connection)
+            return FakeResponse()
+
+    def fake_build_opener(*handlers):
+        proxy = next(h for h in handlers if isinstance(h, urllib.request.ProxyHandler))
+        redirect = next(h for h in handlers if isinstance(h, urllib.request.HTTPRedirectHandler))
+        https = next(h for h in handlers if isinstance(h, urllib.request.HTTPSHandler))
+        proxy_settings.append(proxy.proxies)
+        redirects_blocked.append(redirect.redirect_request(None, None, None, None, None, None) is None)
+        https.do_open = lambda connection_factory, request, **kwargs: connection_factory(
+            request.host, **kwargs
+        )
+        return FakeOpener(https)
+
+    monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
+    try:
+        for _ in range(2):
+            assert service._send(
+                "https://hooks.example.test/webhook",
+                "signing-secret-long-enough-for-test", "{}", "delivery-1",
+            ) == (204, None)
+        assert [c._pinned_sockaddr[0] for c in pinned_connections] == ["8.8.8.8", "1.1.1.1"]
+        assert all(c.host == "hooks.example.test" for c in pinned_connections)
+        assert proxy_settings == [{}, {}]
+        assert redirects_blocked == [True, True]
+    finally:
+        service.close()
