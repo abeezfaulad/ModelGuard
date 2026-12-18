@@ -297,11 +297,12 @@ class NotificationService:
         delay=min(3600,row["backoff_seconds"]*(2**min(attempts-1,10)))
         stamp=now()
         with self.db:
-            self.db.execute("""UPDATE notification_outbox SET status=?,attempt_count=?,available_at=?,
+            cur = self.db.execute("""UPDATE notification_outbox SET status=?,attempt_count=?,available_at=?,
                 lease_until=NULL,lease_token=NULL,updated_at=?,delivered_at=?,receipt_id=?,response_status=?,last_error=?
                 WHERE delivery_id=? AND status='sending' AND lease_token=?""",
                 ("delivered" if success else "failed" if terminal else "pending",attempts,
                  time.time()+delay,stamp,stamp if success else None,receipt,status,error,row["delivery_id"],lease_token))
+        return cur.rowcount == 1
 
     def deliver_pending(self,limit=10):
         if not 1<=limit<=100: raise ValueError("limit must be between 1 and 100")
