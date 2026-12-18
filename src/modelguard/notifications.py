@@ -259,7 +259,7 @@ class NotificationService:
         # is non-global, and connect directly to a vetted numeric address.
         # The HTTPS connection still uses the original hostname for SNI and
         # certificate verification; urllib retains it for the HTTP Host header.
-        host, addresses = self._validated_endpoint(url)
+        addresses = self._validated_endpoint(url)[1]
         family, sockaddr = addresses[0]
         stamp=str(int(time.time()))
         sig=hmac.new(secret.encode(),f"{stamp}.{payload}".encode(),hashlib.sha256).hexdigest()
