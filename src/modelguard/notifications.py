@@ -81,8 +81,11 @@ class NotificationService:
 
     def validate_url(self, url):
         parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.port not in (None,443):
-            raise NotificationConfigurationError("endpoint must be HTTPS on port 443 without embedded credentials")
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or parsed.query or parsed.fragment):
+            raise NotificationConfigurationError(
+                "endpoint must be HTTPS on port 443 without embedded credentials, query, or fragment"
+            )
         host = parsed.hostname.lower().rstrip(".")
         if host not in self.allowed_hosts:
             raise NotificationConfigurationError("webhook host is not in MODELGUARD_WEBHOOK_ALLOWED_HOSTS")
@@ -125,7 +128,14 @@ class NotificationService:
             max_attempts,backoff_seconds,created_at,updated_at FROM notification_destinations
             WHERE workspace_id=? AND secret_ciphertext<>'' ORDER BY created_at""",
             (workspace_id,)).fetchall()
-        return [dict(x) for x in rows]
+        destinations = []
+        for row in rows:
+            item = dict(row)
+            parsed = urlsplit(item["endpoint_url"])
+            # Paths may contain provider tokens. Expose only the non-sensitive origin.
+            item["endpoint_url"] = f"{parsed.scheme}://{parsed.hostname}"
+            destinations.append(item)
+        return destinations
 
     def update_destination(self, workspace_id, destination_id, enabled, minimum_severity, max_attempts, backoff_seconds):
         if type(enabled) is not bool or minimum_severity not in ("warning","degraded"):
@@ -248,9 +258,9 @@ class NotificationService:
                     counts["failed" if terminal else "retried"]+=1
             except Exception as exc:
                 terminal=row["attempt_count"]+1>=row["max_attempts"]
-                msg=str(exc)
-                safe=msg[:200] if "http" not in msg.lower() else "webhook delivery failed"
-                self._finish(row,False,None,None,safe,terminal)
+                # Transport exceptions may embed the full URL, request headers, or
+                # other credentials. Persist only a fixed, non-sensitive category.
+                self._finish(row,False,None,None,"webhook transport failure",terminal)
                 counts["failed" if terminal else "retried"]+=1
         return counts
 
