@@ -256,7 +256,7 @@ class NotificationService:
                     terminal=row["attempt_count"]+1>=row["max_attempts"]
                     self._finish(row,False,status,receipt,f"webhook returned HTTP {status}",terminal)
                     counts["failed" if terminal else "retried"]+=1
-            except Exception as exc:
+            except Exception:
                 terminal=row["attempt_count"]+1>=row["max_attempts"]
                 # Transport exceptions may embed the full URL, request headers, or
                 # other credentials. Persist only a fixed, non-sensitive category.
