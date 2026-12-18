@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -24,6 +25,31 @@ def now():
 
 class NotificationConfigurationError(ValueError):
     pass
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection that dials a vetted IP without resolving the hostname again."""
+
+    def __init__(self, host, *, pinned_family, pinned_sockaddr, **kwargs):
+        super().__init__(host, **kwargs)
+        self._pinned_family = pinned_family
+        self._pinned_sockaddr = pinned_sockaddr
+
+    def connect(self):
+        if self._tunnel_host:
+            raise OSError("proxy tunneling is disabled for webhook delivery")
+        sock = socket.socket(self._pinned_family, socket.SOCK_STREAM)
+        try:
+            if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(self.timeout)
+            if self.source_address:
+                sock.bind(self.source_address)
+            sock.connect(self._pinned_sockaddr)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
 
 class NotificationService:
     def __init__(self, database, encryption_key=None, allowed_hosts=None):
@@ -79,14 +105,19 @@ class NotificationService:
         raw = base64.urlsafe_b64decode(value.encode())
         return self._cipher().decrypt(raw[:12], raw[12:], b"modelguard:webhook:v1").decode()
 
-    def validate_url(self, url):
-        parsed = urlsplit(url)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-                or parsed.port not in (None, 443) or parsed.query or parsed.fragment):
+    def _validated_endpoint(self, url):
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+            host = parsed.hostname
+        except ValueError as exc:
+            raise NotificationConfigurationError("invalid webhook endpoint URL") from exc
+        if (parsed.scheme != "https" or not host or parsed.username or parsed.password
+                or port not in (None, 443) or parsed.query or parsed.fragment):
             raise NotificationConfigurationError(
                 "endpoint must be HTTPS on port 443 without embedded credentials, query, or fragment"
             )
-        host = parsed.hostname.lower().rstrip(".")
+        host = host.lower().rstrip(".")
         if host not in self.allowed_hosts:
             raise NotificationConfigurationError("webhook host is not in MODELGUARD_WEBHOOK_ALLOWED_HOSTS")
         try:
@@ -96,11 +127,35 @@ class NotificationService:
         else:
             raise NotificationConfigurationError("IP-literal webhook hosts are not allowed")
         try:
-            addresses = {x[4][0] for x in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)}
+            answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise NotificationConfigurationError("webhook DNS lookup failed") from exc
-        if not addresses or any(not ipaddress.ip_address(x).is_global for x in addresses):
-            raise NotificationConfigurationError("webhook host must resolve only to public IP addresses")
+        vetted = []
+        seen = set()
+        for family, socktype, proto, _canonname, sockaddr in answers:
+            if family not in (socket.AF_INET, socket.AF_INET6) or socktype != socket.SOCK_STREAM:
+                raise NotificationConfigurationError("webhook DNS returned an unsupported address")
+            try:
+                address = ipaddress.ip_address(sockaddr[0])
+            except (ValueError, IndexError, TypeError) as exc:
+                raise NotificationConfigurationError("webhook DNS returned an invalid address") from exc
+            # Reject mapped IPv6 explicitly; accepting it can blur IPv4 policy checks.
+            if (family == socket.AF_INET6 and address.version == 6 and address.ipv4_mapped is not None):
+                raise NotificationConfigurationError("webhook host must not resolve to mapped IPv6 addresses")
+            if (not address.is_global or address.is_private or address.is_loopback
+                    or address.is_link_local or address.is_unspecified
+                    or address.is_multicast or address.is_reserved):
+                raise NotificationConfigurationError("webhook host must resolve only to public IP addresses")
+            key = (family, sockaddr)
+            if key not in seen:
+                seen.add(key)
+                vetted.append((family, sockaddr))
+        if not vetted:
+            raise NotificationConfigurationError("webhook host has no usable public IP addresses")
+        return host, tuple(vetted)
+
+    def validate_url(self, url):
+        host, _addresses = self._validated_endpoint(url)
         return host
 
     def create_destination(self, workspace_id, destination_id, name, endpoint_url, secret,
@@ -201,7 +256,12 @@ class NotificationService:
         return cur.rowcount==1
 
     def _send(self, url, secret, payload, delivery_id):
-        self.validate_url(url)
+        # Resolve once for this attempt, reject the whole answer set if any address
+        # is non-global, and connect directly to a vetted numeric address.
+        # The HTTPS connection still uses the original hostname for SNI and
+        # certificate verification; urllib retains it for the HTTP Host header.
+        addresses = self._validated_endpoint(url)[1]
+        family, sockaddr = addresses[0]
         stamp=str(int(time.time()))
         sig=hmac.new(secret.encode(),f"{stamp}.{payload}".encode(),hashlib.sha256).hexdigest()
         req=urllib.request.Request(url,data=payload.encode(),method="POST",headers={
@@ -210,7 +270,18 @@ class NotificationService:
             "X-ModelGuard-Signature":f"sha256={sig}"})
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self,*args): return None
-        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(handler, request):
+                def connection_factory(request_host, **kwargs):
+                    return _PinnedHTTPSConnection(
+                        request_host, pinned_family=family, pinned_sockaddr=sockaddr, **kwargs
+                    )
+                return handler.do_open(
+                    connection_factory, request, context=handler._context,
+                )
+        opener=urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirect(), PinnedHTTPSHandler()
+        )
         try:
             with opener.open(req,timeout=8) as response:
                 if len(response.read(4097))>4096: raise RuntimeError("response size limit exceeded")
