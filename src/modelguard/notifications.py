@@ -142,7 +142,9 @@ class NotificationService:
             # Reject mapped IPv6 explicitly; accepting it can blur IPv4 policy checks.
             if (family == socket.AF_INET6 and address.version == 6 and address.ipv4_mapped is not None):
                 raise NotificationConfigurationError("webhook host must not resolve to mapped IPv6 addresses")
-            if not address.is_global:
+            if (not address.is_global or address.is_private or address.is_loopback
+                    or address.is_link_local or address.is_unspecified
+                    or address.is_multicast or address.is_reserved):
                 raise NotificationConfigurationError("webhook host must resolve only to public IP addresses")
             key = (family, sockaddr)
             if key not in seen:
