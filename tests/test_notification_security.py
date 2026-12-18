@@ -1,6 +1,7 @@
 import base64
 import os
 import socket
+import ssl
 
 import pytest
 
@@ -156,6 +157,7 @@ def test_pinned_https_connection_uses_ip_but_keeps_hostname_for_tls_and_host(mon
 
     class FakeTLSContext:
         check_hostname = True
+        verify_mode = ssl.CERT_REQUIRED
 
         def wrap_socket(self, sock, server_hostname):
             observed["sni"] = server_hostname
