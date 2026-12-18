@@ -278,7 +278,6 @@ class NotificationService:
                     )
                 return handler.do_open(
                     connection_factory, request, context=handler._context,
-                    check_hostname=handler._check_hostname,
                 )
         opener=urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect(), PinnedHTTPSHandler()
