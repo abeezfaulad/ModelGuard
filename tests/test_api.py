@@ -1044,7 +1044,7 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     )
     assert insufficient.status_code == 201
     assert insufficient.json()["evidence"]["drift"]["status"] == "mixed_evidence"
-    assert insufficient.json()["evidence"]["decision"]["signals"]["drift"] == "insufficient_evidence"
+    assert insufficient.json()["evidence"]["signals"]["drift"] == "insufficient_evidence"
     assert insufficient.json()["status"] == "insufficient_evidence"
 
     alerts = client.get(
@@ -1069,7 +1069,7 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     )
     assert actual_shift.status_code == 201
     assert actual_shift.json()["evidence"]["drift"]["status"] == "mixed_evidence"
-    assert actual_shift.json()["evidence"]["decision"]["signals"]["drift"] == "drift_detected"
+    assert actual_shift.json()["evidence"]["signals"]["drift"] == "drift_detected"
     assert actual_shift.json()["status"] == "warning"
 
     alerts = client.get(
