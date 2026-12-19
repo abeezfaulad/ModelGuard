@@ -1104,11 +1104,16 @@ def create_app(
             )
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=f"invalid aggregate drift evidence: {exc}") from exc
-        drift_state = (
-            "insufficient_evidence" if drift["status"] == "insufficient_evidence"
-            else "drift_detected" if drift["status"] in {"drift_detected", "mixed_evidence"}
-            else "within_threshold"
-        )
+        feature_drift_states = [
+            feature["status"] for feature in drift["features"].values()
+        ]
+        if any(state in {"drift_detected", "high_shift"} for state in feature_drift_states):
+            drift_state = "drift_detected"
+        elif all(state == "within_threshold" for state in feature_drift_states):
+            drift_state = "within_threshold"
+        else:
+            # A mixture of stable and under-sampled features is not itself drift.
+            drift_state = "insufficient_evidence"
 
         operational_events = inputs["operations"]
         operational_count = len(operational_events)
@@ -1201,7 +1206,7 @@ def create_app(
         if inserted:
             store.record_audit_event(
                 occurred_at=_now(),
-                actor="api_key_holder" if expected_key else "local_process",
+                actor=principal.credential_id,
                 action="investigation.evaluated",
                 model_id=payload.model_id, model_version=payload.model_version,
                 entity_type="investigation",
