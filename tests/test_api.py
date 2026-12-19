@@ -1178,3 +1178,139 @@ def test_monitoring_drift_rejects_malformed_aggregate_counts_as_client_error(tmp
     )
     assert response.status_code == 422
     assert "invalid aggregate drift evidence" in response.json()["detail"]
+
+
+def _add_comparison_observations(client, headers, *, prefix, start_hour, count, correct, kind):
+    for index in range(count):
+        minute = index // 60
+        second = index % 60
+        occurred_at = f"2026-12-11T{start_hour:02d}:{minute:02d}:{second:02d}Z"
+        if kind == "classification":
+            label = 0
+            prediction = 0 if index < correct else 1
+        else:
+            label = float(index % 3) / 10
+            prediction = label + (0.1 if index < correct else 1.0)
+        event = {
+            "event_id": f"{prefix}-event-{index}",
+            "model_id": "fraud",
+            "model_version": "1",
+            "prediction_id": f"{prefix}-prediction-{index}",
+            "occurred_at": occurred_at,
+            "prediction": prediction,
+        }
+        assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
+        observed = {
+            "model_id": "fraud",
+            "prediction_id": event["prediction_id"],
+            "label": label,
+            "observed_at": "2026-12-12T10:00:00Z",
+        }
+        assert client.post("/api/v1/labels", json=observed, headers=headers).status_code == 200
+
+
+def test_historical_comparison_api_reports_accuracy_regression_without_claiming_population_comparability(tmp_path):
+    client = _test_client(tmp_path / "comparison.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    _add_comparison_observations(
+        client, headers, prefix="baseline", start_hour=0,
+        count=100, correct=98, kind="classification",
+    )
+    _add_comparison_observations(
+        client, headers, prefix="current", start_hour=2,
+        count=100, correct=55, kind="classification",
+    )
+
+    response = client.get(
+        "/api/v1/models/fraud/versions/1/monitoring/compare",
+        params={
+            "baseline_start": "2026-12-11T00:00:00Z",
+            "baseline_end": "2026-12-11T02:00:00Z",
+            "current_start": "2026-12-11T02:00:00Z",
+            "current_end": "2026-12-11T04:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "performance_kind": "classification",
+            "min_samples": 30,
+            "tolerance": 0.05,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "measured"
+    assert body["degradation_supported"] is True
+    assert body["population_comparability"] == "unverified"
+    assert body["interpretation"] == (
+        "statistical_regression_signal_population_comparability_unverified"
+    )
+    assert body["comparison"]["metric"] == "accuracy"
+    assert body["comparison"]["difference_current_minus_baseline"] == pytest.approx(-0.43)
+    assert body["windows"]["baseline"]["labeled_count"] == 100
+    assert body["windows"]["current"]["labeled_count"] == 100
+
+
+def test_historical_comparison_api_supports_regression_mae(tmp_path):
+    client = _test_client(tmp_path / "comparison-regression.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    _add_comparison_observations(
+        client, headers, prefix="baseline", start_hour=0,
+        count=20, correct=20, kind="regression",
+    )
+    _add_comparison_observations(
+        client, headers, prefix="current", start_hour=2,
+        count=20, correct=0, kind="regression",
+    )
+    response = client.get(
+        "/api/v1/models/fraud/versions/1/monitoring/compare",
+        params={
+            "baseline_start": "2026-12-11T00:00:00Z",
+            "baseline_end": "2026-12-11T02:00:00Z",
+            "current_start": "2026-12-11T02:00:00Z",
+            "current_end": "2026-12-11T04:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "performance_kind": "regression",
+            "min_samples": 10,
+            "tolerance": 0.1,
+            "resamples": 500,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "measured"
+    assert body["degradation_supported"] is True
+    assert body["comparison"]["metric"] == "mae"
+    assert body["comparison"]["current_value"] > body["comparison"]["baseline_value"]
+
+
+def test_historical_comparison_api_fails_closed_for_insufficient_or_overlapping_windows(tmp_path):
+    client = _test_client(tmp_path / "comparison-insufficient.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    params = {
+        "baseline_start": "2026-12-11T00:00:00Z",
+        "baseline_end": "2026-12-11T02:00:00Z",
+        "current_start": "2026-12-11T02:00:00Z",
+        "current_end": "2026-12-11T04:00:00Z",
+        "labels_as_of": "2026-12-13T00:00:00Z",
+        "min_samples": 2,
+    }
+    response = client.get(
+        "/api/v1/models/fraud/versions/1/monitoring/compare",
+        params=params, headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_evidence"
+    assert response.json()["degradation_supported"] is None
+    assert response.json()["reason"] == (
+        "not_enough_labels_in_both_windows_as_of_evaluation_time"
+    )
+
+    overlap = client.get(
+        "/api/v1/models/fraud/versions/1/monitoring/compare",
+        params={**params, "current_start": "2026-12-11T01:30:00Z"},
+        headers=headers,
+    )
+    assert overlap.status_code == 422
