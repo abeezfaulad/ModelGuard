@@ -169,3 +169,40 @@ def test_worker_shutdown_closes_service_after_interrupt(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         notifications.worker_main()
     assert closed == [True]
+
+
+def test_worker_shutdown_on_sigterm_finishes_current_poll_and_closes(monkeypatch):
+    import signal
+    import modelguard.notifications as notifications
+
+    handlers = {}
+    restored = []
+    closed = []
+
+    def fake_signal(signum, handler):
+        if handler is notifications.signal.getsignal(signum):
+            restored.append(signum)
+        else:
+            handlers[signum] = handler
+        return signal.SIG_DFL
+
+    class FakeService:
+        def __init__(self, database):
+            pass
+
+        def deliver_pending(self, limit):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(notifications, "NotificationService", FakeService)
+    monkeypatch.setattr(notifications.signal, "signal", fake_signal)
+    monkeypatch.setenv("MODELGUARD_DATABASE", ":memory:")
+    monkeypatch.setenv("MODELGUARD_NOTIFICATION_POLL_SECONDS", "1")
+
+    notifications.worker_main()
+
+    assert signal.SIGTERM in handlers
+    assert closed == [True]
+    assert set(restored) == {signal.SIGINT, signal.SIGTERM}
