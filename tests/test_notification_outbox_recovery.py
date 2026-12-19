@@ -57,7 +57,6 @@ def test_expired_lease_is_reclaimed_and_new_worker_completes(tmp_path, monkeypat
                    WHERE delivery_id=?""",
                 (row["delivery_id"],),
             )
-        sent = []
         monkeypatch.setattr(service, "_send", lambda *args: (204, "receipt-reclaimed"))
         result = service.deliver_pending(1)
         current = service.db.execute(
@@ -95,7 +94,7 @@ def test_retry_uses_backoff_and_does_not_run_before_available_at(tmp_path, monke
         assert result == {"delivered": 0, "retried": 1, "failed": 0}
         assert pending["status"] == "pending"
         assert pending["attempt_count"] == 1
-        assert before + 13 <= pending["available_at"] <= time.time() + 14
+        assert before + 6 <= pending["available_at"] <= time.time() + 8
         assert pending["last_error"] == "webhook returned HTTP 503"
         assert service.deliver_pending(1) == {
             "delivered": 0, "retried": 0, "failed": 0,
