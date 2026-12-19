@@ -67,3 +67,11 @@ def test_comparison_rejects_invalid_counts_and_thresholds():
     result = compare_accuracy(8, 10, 8, 10)
     with pytest.raises(ValueError):
         confirms_degradation(result, tolerance=float("nan"), higher_is_better=True)
+
+
+def test_mae_comparison_keeps_large_finite_means_finite():
+    result = compare_mae([1e308, 1e308], [1e308, 1e308], resamples=200)
+    assert result.baseline_value == 1e308
+    assert result.current_value == 1e308
+    assert result.difference == 0.0
+    assert result.lower == result.upper == 0.0
