@@ -89,3 +89,65 @@ def test_notification_outbox_schema_has_lease_token(tmp_path):
         assert "lease_token" in columns
     finally:
         service.close()
+
+def test_existing_outbox_database_is_migrated_without_losing_rows(tmp_path):
+    import sqlite3
+
+    database = tmp_path / "legacy-outbox.db"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute(
+            """CREATE TABLE notification_outbox (
+                delivery_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                destination_id TEXT NOT NULL,
+                alert_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL,
+                backoff_seconds INTEGER NOT NULL,
+                available_at REAL NOT NULL,
+                lease_until REAL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                delivered_at TEXT,
+                receipt_id TEXT,
+                response_status INTEGER,
+                last_error TEXT,
+                UNIQUE(workspace_id, destination_id, alert_id)
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO notification_outbox
+               (delivery_id, workspace_id, destination_id, alert_id, payload_json,
+                status, max_attempts, backoff_seconds, available_at, created_at, updated_at)
+               VALUES ('legacy-delivery', 'workspace', 'ops', 'alert-legacy', '{}',
+                       'pending', 5, 30, 0, 'created', 'updated')"""
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    pytest.importorskip("cryptography")
+    from modelguard.notifications import NotificationService
+
+    key = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+    service = NotificationService(
+        str(database),
+        encryption_key=key,
+        allowed_hosts="hooks.example.test",
+    )
+    try:
+        columns = {
+            row["name"]
+            for row in service.db.execute("PRAGMA table_info(notification_outbox)")
+        }
+        assert "lease_token" in columns
+        row = service.db.execute(
+            "SELECT delivery_id, status, lease_token FROM notification_outbox"
+        ).fetchone()
+        assert tuple(row) == ("legacy-delivery", "pending", None)
+    finally:
+        service.close()
+
