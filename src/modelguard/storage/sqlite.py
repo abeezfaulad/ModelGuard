@@ -1037,6 +1037,30 @@ class SQLiteEventStore:
                 })
         return result
 
+    def comparison_windows(
+        self, *, model_id: str, model_version: str,
+        baseline_start: str, baseline_end: str,
+        current_start: str, current_end: str, labels_as_of: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Read two non-overlapping prediction windows at one label cutoff/snapshot."""
+        with self._lock:
+            self._connection.execute("BEGIN")
+            try:
+                if not self.has_model_version(model_id=model_id, version=model_version):
+                    raise LookupError("model version is not registered")
+                baseline = self.prediction_window(
+                    model_id=model_id, model_version=model_version,
+                    start=baseline_start, end=baseline_end, labels_as_of=labels_as_of,
+                )
+                current = self.prediction_window(
+                    model_id=model_id, model_version=model_version,
+                    start=current_start, end=current_end, labels_as_of=labels_as_of,
+                )
+                return {"baseline": baseline, "current": current}
+            finally:
+                if self._connection.in_transaction:
+                    self._connection.rollback()
+
     def save_reference_profile(
         self, *, model_id: str, model_version: str, profile_id: str,
         created_at: str, features: dict[str, Any],
