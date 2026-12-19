@@ -1068,7 +1068,9 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
         headers=analyst,
     )
     assert actual_shift.status_code == 201
-    assert actual_shift.json()["evidence"]["drift"]["status"] == "mixed_evidence"
+    assert actual_shift.json()["evidence"]["drift"]["status"] == "drift_detected"
+    assert actual_shift.json()["evidence"]["drift"]["features"]["country"]["status"] == "high_shift"
+    assert actual_shift.json()["evidence"]["drift"]["features"]["segment"]["status"] == "insufficient_evidence"
     assert actual_shift.json()["evidence"]["signals"]["drift"] == "drift_detected"
     assert actual_shift.json()["status"] == "warning"
 
