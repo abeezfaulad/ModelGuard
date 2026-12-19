@@ -30,7 +30,7 @@ from modelguard.security import (
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
 from modelguard.monitoring.evidence import (
-    compare_aggregate_profiles, confidence_reliability, correlate_evidence, distribution_drift,
+    compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
 
 
