@@ -26,7 +26,7 @@ An interval overlapping the policy boundary is inconclusive; it is not evidence 
 
 - The two windows must represent comparable task definitions, model identity/version semantics, label definitions, schemas, populations and evaluation protocols. The helper cannot establish comparability.
 - The accuracy interval treats the two window estimates as independent proportions. It is not a paired test.
-- The MAE bootstrap assumes independent observations within and across windows. Temporal dependence, clustered users, repeated entities and covariate shift can invalidate nominal coverage; use a block/cluster-aware method when those structures exist.
+- The MAE bootstrap assumes independent observations within and across windows. Temporal dependence, clustered users, repeated entities and covariate shift can invalidate nominal coverage; use a block/cluster-aware method when those structures exist. A 20-million-resampled-observation work limit prevents unbounded CPU use; callers must lower the resample count for larger windows.
 - Bootstrap output is deterministic for a fixed input order, seed and resample count. This supports reproducibility, not statistical validity by itself.
 - The current primitives do not address multiple-window/multiple-metric testing, sequential peeking, confidence-interval calibration under drift, subgroup fairness, or multiplicity correction.
 - A confidence interval is not a posterior probability that the model is worse.
