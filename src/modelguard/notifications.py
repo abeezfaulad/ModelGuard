@@ -8,6 +8,8 @@ import ipaddress
 import json
 import os
 import socket
+import signal
+import threading
 import sqlite3
 import time
 import urllib.error
@@ -349,11 +351,24 @@ class NotificationService:
         self.db.close()
 
 def worker_main():
-    service=NotificationService(os.getenv("MODELGUARD_DATABASE","modelguard.db"))
+    service = NotificationService(os.getenv("MODELGUARD_DATABASE", "modelguard.db"))
+    stop = threading.Event()
+    previous_handlers = {}
+
+    def request_shutdown(_signum, _frame):
+        stop.set()
+
     try:
-        interval=max(1,int(os.getenv("MODELGUARD_NOTIFICATION_POLL_SECONDS","3")))
-        while True:
+        # SIGTERM is the normal container-orchestrator shutdown path. Finish the
+        # current bounded delivery attempt, then stop polling and close cleanly.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, request_shutdown)
+        interval = max(1, int(os.getenv("MODELGUARD_NOTIFICATION_POLL_SECONDS", "3")))
+        while not stop.is_set():
             service.deliver_pending(25)
-            time.sleep(interval)
+            stop.wait(interval)
     finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
         service.close()
