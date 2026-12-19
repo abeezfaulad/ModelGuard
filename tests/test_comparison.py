@@ -80,3 +80,8 @@ def test_mae_comparison_keeps_large_finite_means_finite():
 def test_mae_comparison_rejects_boolean_string_and_overflowing_integer_samples(values):
     with pytest.raises(ValueError):
         compare_mae(*values, resamples=200)
+
+def test_mae_comparison_bounds_bootstrap_workload():
+    values = [0.1] * 101
+    with pytest.raises(ValueError, match="workload"):
+        compare_mae(values, values, resamples=100000)
