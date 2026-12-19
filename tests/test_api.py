@@ -935,3 +935,120 @@ def test_notification_worker_records_receipt_and_terminal_failure(tmp_path, monk
         assert service.retry_delivery("ws", retired_failure["delivery_id"]) is False
     finally:
         service.close()
+
+
+def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_path):
+    client = _test_client(tmp_path / "investigation-evidence.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, owner)
+
+    issued = client.post(
+        "/api/v1/security/api-keys",
+        json={"role": "analyst"},
+        headers=owner,
+    )
+    assert issued.status_code == 201
+    analyst_id = issued.json()["credential_id"]
+    analyst = {"Authorization": f"Bearer {issued.json()['api_key']}"}
+
+    policy = {
+        "policy_id": "conservative", "policy_version": "1",
+        "min_labeled_samples": 1, "min_operational_events": 1,
+        "min_drift_samples": 30, "drift_warning_psi": 0.1,
+        "drift_critical_psi": 0.25, "failure_rate_warning": 0.05,
+        "failure_rate_critical": 0.2, "max_p95_latency_ms": None,
+        "classification_min_accuracy": 0.8, "regression_max_mae": None,
+    }
+    created_policy = client.post(
+        "/api/v1/models/fraud/versions/1/investigation-policies",
+        json=policy, headers=analyst,
+    )
+    assert created_policy.status_code == 201
+
+    baseline = {
+        "country": {"kind": "categorical", "categories": ["A", "B"], "counts": [50, 50]},
+        "segment": {"kind": "categorical", "categories": ["X", "Y"], "counts": [50, 50]},
+    }
+    profile = client.post(
+        "/api/v1/models/fraud/versions/1/reference-profiles",
+        json={"profile_id": "baseline", "features": baseline},
+        headers=owner,
+    )
+    assert profile.status_code == 201
+
+    event = {
+        "event_id": "evidence-event", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "evidence-prediction",
+        "occurred_at": "2026-12-11T10:00:00Z", "prediction": 1,
+    }
+    assert client.post("/api/v1/predictions", json=event, headers=owner).status_code == 200
+    label = {
+        "model_id": "fraud", "prediction_id": "evidence-prediction",
+        "label": 1, "observed_at": "2026-12-12T10:00:00Z",
+    }
+    assert client.post("/api/v1/labels", json=label, headers=owner).status_code == 200
+    operational = {
+        "event_id": "evidence-operation", "model_id": "fraud",
+        "model_version": "1", "component": "prediction-api",
+        "status": "ok", "occurred_at": "2026-12-11T10:30:00Z",
+        "latency_ms": 10,
+    }
+    assert client.post(
+        "/api/v1/operational-events", json=operational, headers=owner,
+    ).status_code == 201
+
+    common = {
+        "model_id": "fraud", "model_version": "1",
+        "policy_id": "conservative", "policy_version": "1",
+        "profile_id": "baseline", "performance_kind": "classification",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "labels_as_of": "2026-12-13T00:00:00Z",
+    }
+    healthy = client.post(
+        "/api/v1/investigations/evaluate",
+        json={
+            **common, "investigation_id": "fully-measured",
+            "current_features": baseline,
+        },
+        headers=analyst,
+    )
+    assert healthy.status_code == 201
+    assert healthy.json()["status"] == "healthy"
+
+    audit = client.get(
+        "/api/v1/models/fraud/versions/1/audit", headers=owner,
+    )
+    evaluation = next(
+        item for item in audit.json()["events"]
+        if item["action"] == "investigation.evaluated"
+        and item["entity_id"] == "fully-measured"
+    )
+    assert evaluation["actor"] == analyst_id
+
+    # One feature is measured and stable; the other is under-sampled. This is
+    # insufficient evidence, not a drift alert.
+    mixed = {
+        "country": baseline["country"],
+        "segment": {
+            "kind": "categorical", "categories": ["X", "Y"], "counts": [1, 0],
+        },
+    }
+    insufficient = client.post(
+        "/api/v1/investigations/evaluate",
+        json={
+            **common, "investigation_id": "mixed-sufficiency",
+            "current_features": mixed,
+        },
+        headers=analyst,
+    )
+    assert insufficient.status_code == 201
+    assert insufficient.json()["evidence"]["drift"]["status"] == "mixed_evidence"
+    assert insufficient.json()["evidence"]["decision"]["signals"]["drift"] == "insufficient_evidence"
+    assert insufficient.json()["status"] == "insufficient_evidence"
+
+    alerts = client.get(
+        "/api/v1/models/fraud/versions/1/alerts", headers=owner,
+    )
+    assert alerts.status_code == 200
+    assert alerts.json()["alerts"] == []
