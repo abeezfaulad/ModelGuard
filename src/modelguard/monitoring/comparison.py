@@ -133,6 +133,8 @@ def compare_mae(
         raise ValueError("resamples must be an integer between 200 and 100000")
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
+    if resamples * (len(baseline_errors) + len(current_errors)) > 20_000_000:
+        raise ValueError("bootstrap workload exceeds the 20 million draw safety limit")
 
     baseline = _mean_nonnegative(baseline_errors)
     current = _mean_nonnegative(current_errors)
