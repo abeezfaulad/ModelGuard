@@ -2,7 +2,16 @@ import socket
 
 import pytest
 
-from test_api import TEST_API_KEY, _test_client
+TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
+
+
+def _test_client(database):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    return TestClient(create_app(str(database), api_key=TEST_API_KEY))
 
 
 def _public_dns(monkeypatch):
