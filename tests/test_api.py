@@ -725,20 +725,41 @@ def test_investigation_warning_creates_alert_and_alert_can_be_acknowledged(tmp_p
     assert any(event["action"] == "alert.acknowledged" for event in audit.json()["events"])
 
 
-def test_investigation_bundle_rolls_back_when_alert_persistence_fails(tmp_path):
+def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path, monkeypatch):
+    import base64
+    import os
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
+    pytest.importorskip("cryptography")
     from fastapi.testclient import TestClient
     from modelguard.api import create_app
 
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
     app = create_app(str(tmp_path / "atomic-investigation.db"), api_key=TEST_API_KEY)
     with TestClient(app, raise_server_exceptions=False) as client:
         headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+        service = client.app.state.notification_service
+        monkeypatch.setattr(service, "validate_url", lambda url: "hooks.example.com")
+        destination = client.post(
+            "/api/v1/notifications/destinations",
+            headers=headers,
+            json={
+                "destination_id": "atomic-ops", "name": "Atomic operations",
+                "endpoint_url": "https://hooks.example.com/ingest",
+                "secret": "test-secret-material-that-is-long-enough",
+                "enabled": True, "minimum_severity": "warning",
+                "max_attempts": 3, "backoff_seconds": 10,
+            },
+        )
+        assert destination.status_code == 201
         _register_model(client, headers)
         store = client.app.state.event_store
         store._connection.execute(
-            "CREATE TRIGGER reject_alert_insert BEFORE INSERT ON alert_events "
-            "BEGIN SELECT RAISE(ABORT, 'injected alert persistence failure'); END"
+            "CREATE TRIGGER reject_outbox_insert BEFORE INSERT ON notification_outbox "
+            "BEGIN SELECT RAISE(ABORT, 'injected outbox persistence failure'); END"
         )
         store._connection.commit()
         investigation = {
@@ -759,12 +780,14 @@ def test_investigation_bundle_rolls_back_when_alert_persistence_fails(tmp_path):
         assert store.list_investigations(model_id="fraud", model_version="1") == []
         assert store.list_alerts(model_id="fraud", model_version="1") == []
         assert store.list_audit_events(model_id="fraud", model_version="1") == []
+        assert client.get("/api/v1/notifications/deliveries", headers=headers).json()["deliveries"] == []
 
-        store._connection.execute("DROP TRIGGER reject_alert_insert")
+        store._connection.execute("DROP TRIGGER reject_outbox_insert")
         store._connection.commit()
         recovered = client.post("/api/v1/investigations", json=investigation, headers=headers)
         assert recovered.status_code == 201
         assert recovered.json()["inserted"] is True
+        assert recovered.json()["notification_deliveries_queued"] == 1
         audit = store.list_audit_events(model_id="fraud", model_version="1")
         assert sum(event["action"] == "investigation.created" for event in audit) == 1
 
