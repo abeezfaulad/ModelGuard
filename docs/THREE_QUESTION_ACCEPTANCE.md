@@ -68,7 +68,7 @@ Persist the complete decision snapshot, including:
 - Evaluation timestamp and actor/credential attribution.
 - Stable identifiers that let an operator retrieve the underlying events and reproduce the calculation.
 
-Investigation persistence, audit append, alert creation and notification enqueue must have a documented atomicity/recovery boundary. A crash must not leave a persisted alert without its intended delivery record, or a delivery record for an investigation that was rolled back. Where one SQLite transaction cannot cover all writes, use a transactional outbox in the same database transaction or a durable reconciliation protocol with idempotent repair and explicit state.
+Investigation persistence, audit append, alert creation and notification outbox intent must share one transaction or a documented durable reconciliation boundary. The current file-backed SQLite path implements a single event-store transaction for investigation, alert, audit and selected outbox rows; remote webhook delivery remains at-least-once. A crash must not leave a persisted alert without its intended delivery record, or a delivery record for an investigation that was rolled back.
 
 ### Acceptance tests
 
