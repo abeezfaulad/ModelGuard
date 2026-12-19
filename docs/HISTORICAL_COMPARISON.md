@@ -50,3 +50,29 @@ Before these intervals can drive an investigation decision, ModelGuard must:
 Suppose baseline accuracy is 0.95 and current accuracy is 0.70. The helper estimates the difference and its confidence interval. If the full interval lies below a predeclared `-0.05` tolerance, the accuracy comparison supports a material regression. If the interval overlaps that boundary, the correct conclusion is inconclusive and the investigation must not silently call the model healthy.
 
 The interval does not explain *why* the model changed. That requires separate evidence correlation with explicit provenance and non-causal language.
+
+## REST comparison endpoint
+
+The API exposes:
+
+`GET /api/v1/models/{model_id}/versions/{model_version}/monitoring/compare`
+
+Required query parameters:
+- `baseline_start`, `baseline_end`
+- `current_start`, `current_end`
+- `labels_as_of`
+
+Optional parameters:
+- `performance_kind=classification|regression` (default: classification)
+- `min_samples` (default: 30, minimum 2)
+- `confidence` (default: 0.95)
+- `tolerance` (default: 0.05)
+- `resamples` (default: 2000; used for MAE bootstrap)
+
+The endpoint requires timezone-aware, ordered, non-overlapping windows and one shared label cutoff. Both windows are read inside a single SQLite read transaction. The endpoint uses the latest label revision observed by the supplied cutoff, and reports labeled and unlabeled counts separately.
+
+For classification it currently accepts binary integer labels/predictions and compares accuracy. For regression it compares per-observation absolute errors and MAE. Unsupported/malformed data and insufficient label counts fail closed.
+
+**Critical limitation:** this endpoint only establishes that both windows belong to the same registered model version and task kind. It cannot establish that their underlying populations, cohorts, feature schemas or evaluation protocols are equivalent. It therefore returns `population_comparability: "unverified"` and describes any interval result as a *statistical regression signal*, never as a definitive model-degradation verdict. A caller must not use this response alone to authorize retraining or deployment.
+
+The SQLite method `comparison_windows` reads both windows under one database snapshot to avoid baseline/current reads straddling concurrent writes. This provides local snapshot consistency, not an immutable external dataset snapshot.
