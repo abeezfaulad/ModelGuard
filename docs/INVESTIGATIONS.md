@@ -74,15 +74,15 @@ The server reads the selected policy, reference profile, prediction/label window
 - `degraded`: measured performance breaches its task-specific threshold, or critical operational evidence is present.
 - `insufficient_evidence`: one or more required domains lack sufficient samples, compatible labels, a task threshold or latency observations required by policy.
 
-A high PSI or other drift measurement alone is never enough to produce `degraded`. No investigation result triggers retraining, candidate validation, promotion or deployment.
+A high PSI or other drift measurement alone is never enough to produce `degraded`. Feature-level sample sufficiency is evaluated separately: a stable feature plus an under-sampled feature does not become a drift warning, while a measured shift in one sufficiently sampled feature remains a warning even if another feature is under-sampled. No investigation result triggers retraining, candidate validation, promotion or deployment.
 
 The returned confidence field is explicitly `not_statistically_calibrated`; this version does not calculate confidence intervals or statistical power for the combined decision. Operational evidence represents submitted telemetry, not an independently probed infrastructure agent.
 
 ## Audit history
 
-Policy creation and newly persisted recomputed investigations append audit events. Each event includes an actor class, action, model/version, entity reference, structured details, previous hash and SHA-256 entry hash. SQLite triggers reject row updates and deletes, and `GET /api/v1/audit/verify` recomputes the chain.
+Policy creation and newly persisted recomputed investigations append audit events. Each event includes the authenticated principal's credential identifier, action, model/version, entity reference, structured details, previous hash and SHA-256 entry hash. OIDC actors use a stable digest-derived identifier rather than storing the raw issuer/subject pair in the model audit event. SQLite triggers reject row updates and deletes, and `GET /api/v1/audit/verify` recomputes the chain.
 
-Actor attribution is currently coarse: `api_key_holder` when the shared API key is configured, otherwise `local_process`. It is not per-user identity or RBAC. Hash chaining detects row tampering while the schema and chain remain intact; it is not a signed, externally anchored audit log and cannot protect against a privileged administrator replacing the database or dropping triggers.
+Credential-level attribution is not a human-readable identity directory: a shared bootstrap credential remains attributable only to that credential, and a service credential does not identify the individual operator behind it. Per-user identity mapping and signed, externally anchored audit export remain separate requirements. Hash chaining detects row tampering while the schema and chain remain intact; it is not a signed, externally anchored audit log and cannot protect against a privileged administrator replacing the database or dropping triggers.
 
 ## Operational safeguards
 

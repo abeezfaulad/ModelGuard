@@ -30,7 +30,7 @@ from modelguard.security import (
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
 from modelguard.monitoring.evidence import (
-    compare_aggregate_profiles, confidence_reliability, correlate_evidence, distribution_drift,
+    compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
 
 
@@ -827,48 +827,23 @@ def create_app(
         )
         if profile is None:
             raise HTTPException(status_code=404, detail="reference profile not found")
-        if payload.critical_psi < payload.warning_psi:
-            raise HTTPException(status_code=422, detail="critical_psi must be >= warning_psi")
-        if set(payload.current_features) != set(profile["features"]):
-            raise HTTPException(status_code=422, detail="current feature names must exactly match reference profile")
-        results = {}
-        for name, baseline in profile["features"].items():
-            current = payload.current_features[name]
-            if not isinstance(current, dict) or current.get("kind") != baseline["kind"]:
-                raise HTTPException(status_code=422, detail=f"feature {name!r} kind does not match reference")
-            if baseline["kind"] == "numeric":
-                if current.get("edges") != baseline["edges"]:
-                    raise HTTPException(status_code=422, detail=f"numeric feature {name!r} must use reference edges")
-            elif current.get("categories") != baseline["categories"]:
-                raise HTTPException(status_code=422, detail=f"categorical feature {name!r} must use reference categories")
-            try:
-                result = distribution_drift(baseline["counts"], current.get("counts", []))
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=f"feature {name!r}: {exc}") from exc
-            if result["reference_count"] < payload.min_samples or result["current_count"] < payload.min_samples:
-                state = "insufficient_evidence"
-            elif result["psi"] >= payload.critical_psi:
-                state = "high_shift"
-            elif result["psi"] >= payload.warning_psi:
-                state = "drift_detected"
-            else:
-                state = "within_threshold"
-            results[name] = {**result, "status": state}
-        states = [item["status"] for item in results.values()]
-        overall = (
-            "insufficient_evidence" if all(state == "insufficient_evidence" for state in states)
-            else "drift_detected" if any(state in {"drift_detected", "high_shift"} for state in states)
-            else "within_threshold" if all(state == "within_threshold" for state in states)
-            else "mixed_evidence"
-        )
+        try:
+            result = compare_aggregate_profiles(
+                profile["features"], payload.current_features,
+                min_samples=payload.min_samples,
+                warning_psi=payload.warning_psi,
+                critical_psi=payload.critical_psi,
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail=f"invalid aggregate drift evidence: {exc}") from exc
         return {
             "model_id": model_id, "model_version": model_version,
             "reference_profile_id": payload.profile_id,
-            "status": overall, "thresholds": {
+            "status": result["status"], "thresholds": {
                 "warning_psi": payload.warning_psi, "critical_psi": payload.critical_psi,
                 "minimum_samples_per_distribution": payload.min_samples,
             },
-            "features": results,
+            "features": result["features"],
             "interpretation": "distribution shift is a monitoring signal, not proof of model-quality degradation",
         }
 
@@ -1104,11 +1079,16 @@ def create_app(
             )
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=f"invalid aggregate drift evidence: {exc}") from exc
-        drift_state = (
-            "insufficient_evidence" if drift["status"] == "insufficient_evidence"
-            else "drift_detected" if drift["status"] in {"drift_detected", "mixed_evidence"}
-            else "within_threshold"
-        )
+        feature_drift_states = [
+            feature["status"] for feature in drift["features"].values()
+        ]
+        if any(state in {"drift_detected", "high_shift"} for state in feature_drift_states):
+            drift_state = "drift_detected"
+        elif all(state == "within_threshold" for state in feature_drift_states):
+            drift_state = "within_threshold"
+        else:
+            # A mixture of stable and under-sampled features is not itself drift.
+            drift_state = "insufficient_evidence"
 
         operational_events = inputs["operations"]
         operational_count = len(operational_events)
@@ -1201,7 +1181,7 @@ def create_app(
         if inserted:
             store.record_audit_event(
                 occurred_at=_now(),
-                actor="api_key_holder" if expected_key else "local_process",
+                actor=principal.credential_id,
                 action="investigation.evaluated",
                 model_id=payload.model_id, model_version=payload.model_version,
                 entity_type="investigation",
