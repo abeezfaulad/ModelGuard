@@ -1081,3 +1081,36 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     assert [item["investigation_id"] for item in alerts.json()["alerts"]] == [
         "measured-shift-with-insufficient-feature",
     ]
+
+
+def test_monitoring_drift_rejects_malformed_aggregate_counts_as_client_error(tmp_path):
+    client = _test_client(tmp_path / "malformed-drift.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    profile = {
+        "country": {
+            "kind": "categorical", "categories": ["A", "B"], "counts": [50, 50],
+        },
+    }
+    stored = client.post(
+        "/api/v1/models/fraud/versions/1/reference-profiles",
+        json={"profile_id": "baseline", "features": profile},
+        headers=headers,
+    )
+    assert stored.status_code == 201
+
+    response = client.post(
+        "/api/v1/models/fraud/versions/1/monitoring/drift",
+        json={
+            "profile_id": "baseline",
+            "current_features": {
+                "country": {
+                    "kind": "categorical", "categories": ["A", "B"], "counts": None,
+                },
+            },
+            "min_samples": 1,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 422
+    assert "invalid aggregate drift evidence" in response.json()["detail"]
