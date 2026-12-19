@@ -725,6 +725,50 @@ def test_investigation_warning_creates_alert_and_alert_can_be_acknowledged(tmp_p
     assert any(event["action"] == "alert.acknowledged" for event in audit.json()["events"])
 
 
+def test_investigation_bundle_rolls_back_when_alert_persistence_fails(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    app = create_app(str(tmp_path / "atomic-investigation.db"), api_key=TEST_API_KEY)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+        _register_model(client, headers)
+        store = client.app.state.event_store
+        store._connection.execute(
+            "CREATE TRIGGER reject_alert_insert BEFORE INSERT ON alert_events "
+            "BEGIN SELECT RAISE(ABORT, 'injected alert persistence failure'); END"
+        )
+        store._connection.commit()
+        investigation = {
+            "investigation_id": "atomic-rollback-1",
+            "model_id": "fraud",
+            "model_version": "1",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "signals": {
+                "performance": "healthy",
+                "drift": "drift_detected",
+                "operations": "healthy",
+            },
+            "evidence_refs": ["profile:baseline-1"],
+        }
+        failed = client.post("/api/v1/investigations", json=investigation, headers=headers)
+        assert failed.status_code == 500
+        assert store.list_investigations(model_id="fraud", model_version="1") == []
+        assert store.list_alerts(model_id="fraud", model_version="1") == []
+        assert store.list_audit_events(model_id="fraud", model_version="1") == []
+
+        store._connection.execute("DROP TRIGGER reject_alert_insert")
+        store._connection.commit()
+        recovered = client.post("/api/v1/investigations", json=investigation, headers=headers)
+        assert recovered.status_code == 201
+        assert recovered.json()["inserted"] is True
+        audit = store.list_audit_events(model_id="fraud", model_version="1")
+        assert sum(event["action"] == "investigation.created" for event in audit) == 1
+
+
 def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     client = _test_client(tmp_path / "alerts.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
