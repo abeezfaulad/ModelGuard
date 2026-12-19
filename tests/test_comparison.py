@@ -75,3 +75,8 @@ def test_mae_comparison_keeps_large_finite_means_finite():
     assert result.current_value == 1e308
     assert result.difference == 0.0
     assert result.lower == result.upper == 0.0
+
+@pytest.mark.parametrize("values", [([True, 1], [1, 2]), (["1", "2"], [1, 2]), ([10**1000, 1], [1, 2])])
+def test_mae_comparison_rejects_boolean_string_and_overflowing_integer_samples(values):
+    with pytest.raises(ValueError):
+        compare_mae(*values, resamples=200)
