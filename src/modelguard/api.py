@@ -1169,42 +1169,23 @@ def create_app(
             },
         }
         try:
-            inserted = store.record_investigation(
+            inserted, queued = store.record_investigation_bundle(
                 investigation_id=payload.investigation_id,
                 model_id=payload.model_id, model_version=payload.model_version,
                 created_at=_now(), window_start=payload.window_start,
                 window_end=payload.window_end, status=correlated["status"],
                 rationale=correlated["rationale"], evidence=evidence,
-            )
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if inserted:
-            store.record_audit_event(
-                occurred_at=_now(),
-                actor=principal.credential_id,
-                action="investigation.evaluated",
-                model_id=payload.model_id, model_version=payload.model_version,
-                entity_type="investigation",
-                entity_id=payload.investigation_id,
-                details={
+                workspace_id=principal.workspace_id, actor=principal.credential_id,
+                audit_action="investigation.evaluated",
+                audit_details={
                     "status": correlated["status"],
                     "policy_id": payload.policy_id,
                     "policy_version": payload.policy_version,
                     "provenance": evidence["provenance"],
                 },
             )
-        queued = 0
-        if correlated["status"] in {"warning", "degraded"}:
-            alert = next((item for item in store.list_alerts(
-                model_id=payload.model_id, model_version=payload.model_version, limit=1000
-            ) if item["investigation_id"] == payload.investigation_id), None)
-            if alert is not None:
-                queued = notification_service.enqueue_alert(principal.workspace_id, {
-                    "alert_id": alert["alert_id"], "model_id": payload.model_id,
-                    "model_version": payload.model_version, "severity": alert["severity"],
-                    "created_at": alert["created_at"], "rationale": alert["rationale"],
-                    "status": alert["status"],
-                })
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
             "created": True, "inserted": inserted,
             "investigation_id": payload.investigation_id,
@@ -1252,29 +1233,24 @@ def create_app(
             "limitations": "Signal states are supplied by the caller; this record does not independently re-run source monitors.",
         }
         try:
-            inserted = store.record_investigation(
+            inserted, queued = store.record_investigation_bundle(
                 investigation_id=payload.investigation_id,
                 model_id=payload.model_id, model_version=payload.model_version,
                 created_at=_now(), window_start=payload.window_start,
                 window_end=payload.window_end, status=correlated["status"],
                 rationale=correlated["rationale"], evidence=evidence,
+                workspace_id=principal.workspace_id, actor=principal.credential_id,
+                audit_action="investigation.created",
+                audit_details={
+                    "status": correlated["status"],
+                    "provenance": evidence["provenance"],
+                    "evidence_refs": payload.evidence_refs,
+                },
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        queued = 0
-        if correlated["status"] in {"warning", "degraded"}:
-            alert = next((item for item in store.list_alerts(
-                model_id=payload.model_id, model_version=payload.model_version, limit=1000
-            ) if item["investigation_id"] == payload.investigation_id), None)
-            if alert is not None:
-                queued = notification_service.enqueue_alert(principal.workspace_id, {
-                    "alert_id": alert["alert_id"], "model_id": payload.model_id,
-                    "model_version": payload.model_version, "severity": alert["severity"],
-                    "created_at": alert["created_at"], "rationale": alert["rationale"],
-                    "status": alert["status"],
-                })
         return {
             "created": True, "inserted": inserted,
             "investigation_id": payload.investigation_id,
