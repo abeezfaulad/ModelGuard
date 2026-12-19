@@ -1052,3 +1052,30 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     )
     assert alerts.status_code == 200
     assert alerts.json()["alerts"] == []
+
+    shifted_but_under_sampled = {
+        "country": {
+            "kind": "categorical", "categories": ["A", "B"], "counts": [100, 0],
+        },
+        "segment": mixed["segment"],
+    }
+    actual_shift = client.post(
+        "/api/v1/investigations/evaluate",
+        json={
+            **common, "investigation_id": "measured-shift-with-insufficient-feature",
+            "current_features": shifted_but_under_sampled,
+        },
+        headers=analyst,
+    )
+    assert actual_shift.status_code == 201
+    assert actual_shift.json()["evidence"]["drift"]["status"] == "mixed_evidence"
+    assert actual_shift.json()["evidence"]["decision"]["signals"]["drift"] == "drift_detected"
+    assert actual_shift.json()["status"] == "warning"
+
+    alerts = client.get(
+        "/api/v1/models/fraud/versions/1/alerts", headers=owner,
+    )
+    assert alerts.status_code == 200
+    assert [item["investigation_id"] for item in alerts.json()["alerts"]] == [
+        "measured-shift-with-insufficient-feature",
+    ]
