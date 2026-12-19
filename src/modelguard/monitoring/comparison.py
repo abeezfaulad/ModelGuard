@@ -85,7 +85,12 @@ def compare_accuracy(
 def _finite_nonnegative(values: Sequence[float], name: str) -> list[float]:
     if isinstance(values, (str, bytes)) or not values:
         raise ValueError(f"{name} absolute errors must be a non-empty sequence")
-    converted = [float(value) for value in values]
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values):
+        raise ValueError(f"{name} absolute errors must be numeric, not booleans or strings")
+    try:
+        converted = [float(value) for value in values]
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} absolute errors must be finite numbers") from exc
     if any(not isfinite(value) or value < 0 for value in converted):
         raise ValueError(f"{name} absolute errors must be finite and non-negative")
     return converted
@@ -97,6 +102,12 @@ def _percentile(sorted_values: list[float], probability: float) -> float:
     upper_index = min(lower_index + 1, len(sorted_values) - 1)
     fraction = position - lower_index
     return sorted_values[lower_index] * (1 - fraction) + sorted_values[upper_index] * fraction
+
+
+def _mean_nonnegative(values: list[float]) -> float:
+    # Divide before summing so a finite mean cannot overflow merely because
+    # the unscaled sum of large, finite observations would overflow.
+    return sum(value / len(values) for value in values)
 
 
 def compare_mae(
@@ -123,14 +134,14 @@ def compare_mae(
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
 
-    baseline = sum(baseline_errors) / len(baseline_errors)
-    current = sum(current_errors) / len(current_errors)
+    baseline = _mean_nonnegative(baseline_errors)
+    current = _mean_nonnegative(current_errors)
     difference = current - baseline
     rng = Random(seed)
     samples: list[float] = []
     for _ in range(resamples):
-        base_mean = sum(rng.choice(baseline_errors) for _ in baseline_errors) / len(baseline_errors)
-        current_mean = sum(rng.choice(current_errors) for _ in current_errors) / len(current_errors)
+        base_mean = _mean_nonnegative([rng.choice(baseline_errors) for _ in baseline_errors])
+        current_mean = _mean_nonnegative([rng.choice(current_errors) for _ in current_errors])
         samples.append(current_mean - base_mean)
     samples.sort()
     tail = (1 - confidence) / 2
