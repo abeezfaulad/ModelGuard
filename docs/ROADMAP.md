@@ -16,7 +16,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [ ] Feature schema registry and automated feature extraction from external adapters.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
-- [x] Historical prediction windows and delayed-label cutoffs; initial independent-window accuracy and MAE uncertainty comparison primitives are implemented, while API integration, temporal/cluster-aware inference, calibration and multiple-window controls remain open.
+- [x] Historical prediction windows, delayed-label cutoffs, and an API endpoint for uncertainty-aware accuracy/MAE comparisons across two ordered windows; population/cohort/schema comparability, temporal/cluster-aware inference, calibration and multiple-window controls remain open.
 - [x] Delayed-label association, revision/correction history, and as-of evaluation semantics.
 - [x] Binary classification and regression window metrics with delayed-label cutoffs.
 - [x] Predicted-class confidence reliability (ECE/Brier); positive-class probability-vector calibration remains open.
