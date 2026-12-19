@@ -667,6 +667,159 @@ def create_app(
         }
         return result
 
+    @app.get("/api/v1/models/{model_id}/versions/{model_version}/monitoring/compare")
+    def monitoring_compare(
+        model_id: str,
+        model_version: str,
+        baseline_start: str,
+        baseline_end: str,
+        current_start: str,
+        current_end: str,
+        labels_as_of: str,
+        performance_kind: str = "classification",
+        min_samples: int = 30,
+        confidence: float = 0.95,
+        tolerance: float = 0.05,
+        resamples: int = 2000,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        """Compare two historical windows without treating drift or uncertainty as health."""
+        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
+        if performance_kind not in {"classification", "regression"}:
+            raise HTTPException(status_code=422, detail="performance_kind must be classification or regression")
+        if not 2 <= min_samples <= 10000:
+            raise HTTPException(status_code=422, detail="min_samples must be between 2 and 10000")
+        try:
+            parsed = [
+                datetime.fromisoformat(value.replace("Z", "+00:00"))
+                for value in (baseline_start, baseline_end, current_start, current_end)
+            ]
+            if any(value.tzinfo is None or value.utcoffset() is None for value in parsed):
+                raise ValueError("comparison window timestamps must be timezone-aware")
+            baseline_start_dt, baseline_end_dt, current_start_dt, current_end_dt = (
+                value.astimezone(timezone.utc) for value in parsed
+            )
+            if not (
+                baseline_start_dt < baseline_end_dt
+                and baseline_end_dt <= current_start_dt
+                and current_start_dt < current_end_dt
+            ):
+                raise ValueError("baseline and current windows must be ordered and non-overlapping")
+            windows = store.comparison_windows(
+                model_id=model_id, model_version=model_version,
+                baseline_start=baseline_start, baseline_end=baseline_end,
+                current_start=current_start, current_end=current_end,
+                labels_as_of=labels_as_of,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        baseline_events = windows["baseline"]
+        current_events = windows["current"]
+        baseline_labeled = [event for event in baseline_events if event["label"] is not None]
+        current_labeled = [event for event in current_events if event["label"] is not None]
+        response: dict[str, Any] = {
+            "model_id": model_id,
+            "model_version": model_version,
+            "performance_kind": performance_kind,
+            "windows": {
+                "baseline": {
+                    "start": baseline_start, "end_exclusive": baseline_end,
+                    "prediction_count": len(baseline_events),
+                    "labeled_count": len(baseline_labeled),
+                    "unlabeled_count": len(baseline_events) - len(baseline_labeled),
+                },
+                "current": {
+                    "start": current_start, "end_exclusive": current_end,
+                    "prediction_count": len(current_events),
+                    "labeled_count": len(current_labeled),
+                    "unlabeled_count": len(current_events) - len(current_labeled),
+                },
+                "labels_as_of": labels_as_of,
+            },
+            "minimum_labeled_samples_per_window": min_samples,
+            "confidence": confidence,
+            "tolerance": tolerance,
+            "status": "insufficient_evidence",
+            "reason": None,
+            "population_comparability": "unverified",
+            "degradation_supported": None,
+            "interpretation": "population_comparability_not_established",
+            "comparison": None,
+        }
+        if len(baseline_labeled) < min_samples or len(current_labeled) < min_samples:
+            response["reason"] = "not_enough_labels_in_both_windows_as_of_evaluation_time"
+            return response
+
+        from modelguard.monitoring.comparison import (
+            compare_accuracy, compare_mae, confirms_degradation,
+        )
+        try:
+            if performance_kind == "classification":
+                observations = [
+                    event["label"] for event in baseline_labeled + current_labeled
+                ] + [
+                    event["prediction"] for event in baseline_labeled + current_labeled
+                ]
+                if any(type(value) is not int or value not in {0, 1} for value in observations):
+                    response["reason"] = "incompatible_or_invalid_binary_classification_evidence"
+                    return response
+                comparison = compare_accuracy(
+                    sum(event["prediction"] == event["label"] for event in baseline_labeled),
+                    len(baseline_labeled),
+                    sum(event["prediction"] == event["label"] for event in current_labeled),
+                    len(current_labeled),
+                    confidence=confidence,
+                )
+                higher_is_better = True
+                metric_name = "accuracy"
+            else:
+                pairs = [
+                    (event["label"], event["prediction"])
+                    for event in baseline_labeled + current_labeled
+                ]
+                if any(
+                    isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not isfinite(value)
+                    for pair in pairs for value in pair
+                ):
+                    response["reason"] = "invalid_or_nonfinite_regression_evidence"
+                    return response
+                comparison = compare_mae(
+                    [abs(float(event["prediction"]) - float(event["label"])) for event in baseline_labeled],
+                    [abs(float(event["prediction"]) - float(event["label"])) for event in current_labeled],
+                    confidence=confidence, resamples=resamples,
+                )
+                higher_is_better = False
+                metric_name = "mae"
+            supported = confirms_degradation(
+                comparison, tolerance=tolerance, higher_is_better=higher_is_better,
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail=f"invalid comparison parameters or evidence: {exc}") from exc
+
+        response["status"] = "measured"
+        response["degradation_supported"] = supported
+        response["interpretation"] = (
+            "statistical_regression_signal_population_comparability_unverified"
+            if supported else "no_regression_signal_confirmed_population_comparability_unverified"
+        )
+        response["comparison"] = {
+            "metric": metric_name,
+            "baseline_value": comparison.baseline_value,
+            "current_value": comparison.current_value,
+            "difference_current_minus_baseline": comparison.difference,
+            "lower": comparison.lower,
+            "upper": comparison.upper,
+            "confidence": comparison.confidence,
+            "method": comparison.method,
+            "practical_regression_tolerance": tolerance,
+        }
+        return response
+
     @app.get("/api/v1/models/{model_id}/versions/{model_version}/monitoring/regression")
     def monitoring_regression(
         model_id: str, model_version: str, start: str, end: str,
