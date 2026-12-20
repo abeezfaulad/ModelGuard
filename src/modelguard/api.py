@@ -67,6 +67,10 @@ class ModelVersionIn(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class EvaluationContractIn(BaseModel):
+    contract: dict[str, Any]
+
+
 class PredictionIn(BaseModel):
     event_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
@@ -75,6 +79,8 @@ class PredictionIn(BaseModel):
     occurred_at: str = Field(min_length=1, max_length=64)
     prediction: Any
     confidence: float | None = Field(default=None, ge=0, le=1)
+    evaluation_contract_id: str | None = Field(default=None, min_length=1, max_length=200)
+    evaluation_contract_version: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class LabelIn(BaseModel):
@@ -556,6 +562,47 @@ def create_app(
             "registered": True, "inserted": inserted,
             "model_id": model_id, "version": payload.version,
         }
+
+    @app.post("/api/v1/evaluation-contracts/{contract_id}/versions/{contract_version}", status_code=201)
+    def register_evaluation_contract(
+        contract_id: str, contract_version: str, payload: EvaluationContractIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="model:write",
+        )
+        try:
+            result = store.register_evaluation_contract(
+                workspace_id=principal.workspace_id,
+                contract_id=contract_id, version=contract_version,
+                contract=payload.contract, created_at=_now(),
+                actor_credential_id=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"registered": True, **result}
+
+    @app.get("/api/v1/evaluation-contracts/{contract_id}/versions/{contract_version}")
+    def get_evaluation_contract(
+        contract_id: str, contract_version: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="model:read",
+        )
+        result = store.get_evaluation_contract(
+            workspace_id=principal.workspace_id,
+            contract_id=contract_id, version=contract_version,
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="evaluation contract not found")
+        return result
 
     @app.get("/api/v1/models")
     def list_models(authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
