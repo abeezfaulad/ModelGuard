@@ -67,6 +67,11 @@ class ModelVersionIn(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class EvaluationContractIn(BaseModel):
+    contract_id: str = Field(min_length=1, max_length=200)
+    contract: dict[str, Any]
+
+
 class PredictionIn(BaseModel):
     event_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
@@ -75,6 +80,7 @@ class PredictionIn(BaseModel):
     occurred_at: str = Field(min_length=1, max_length=64)
     prediction: Any
     confidence: float | None = Field(default=None, ge=0, le=1)
+    evaluation_contract_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class LabelIn(BaseModel):
@@ -557,6 +563,34 @@ def create_app(
             "model_id": model_id, "version": payload.version,
         }
 
+    @app.post("/api/v1/models/{model_id}/evaluation-contracts", status_code=201)
+    def register_evaluation_contract(
+        model_id: str, payload: EvaluationContractIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="model:write",
+            model_id=model_id,
+        )
+        try:
+            result = store.register_evaluation_contract(
+                workspace_id=principal.workspace_id, model_id=model_id,
+                contract_id=payload.contract_id, contract=payload.contract,
+                created_at=_now(), created_by=principal.credential_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "registered": True, "inserted": result["inserted"],
+            "model_id": model_id, "contract_id": result["contract_id"],
+            "fingerprint": result["fingerprint"],
+        }
+
     @app.get("/api/v1/models")
     def list_models(authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")):
         principal = authorize(authorization, workspace_id=workspace, permission="model:read")
@@ -564,8 +598,9 @@ def create_app(
 
     @app.post("/api/v1/predictions")
     def prediction(payload: PredictionIn, authorization: str | None = Header(default=None), workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace")) -> dict[str, Any]:
-        authorize(authorization, workspace_id=workspace, permission="ingest:write", model_id=payload.model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="ingest:write", model_id=payload.model_id)
         data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+        data["workspace_id"] = principal.workspace_id
         try:
             inserted = store.record_prediction(**data)
         except EventConflictError as exc:
