@@ -55,3 +55,19 @@ Before the historical comparison endpoint can report comparable populations, the
 - enforce workspace authorization and test cross-workspace access, replay, concurrent registration and attempted mutation.
 
 Even a matching fingerprint proves only declared-contract equivalence. It does not independently verify population representativeness, label correctness or the execution of preprocessing code.
+
+## Implemented registry and ingestion binding
+
+The SQLite event store now persists immutable contracts keyed by workspace, model and caller-supplied contract ID. Registration canonicalizes and fingerprints the contract, is idempotent for exact replays, rejects identity reuse with different content, and appends a workspace security-audit event in the same transaction. SQLite triggers reject updates and deletes.
+
+The REST registration endpoint is:
+
+`POST /api/v1/models/{model_id}/evaluation-contracts`
+
+It requires the workspace-scoped `model:write` permission. The response exposes the contract fingerprint, not raw feature data.
+
+Prediction ingestion may now include `evaluation_contract_id`. The store resolves that ID within the authenticated model workspace and writes the resulting fingerprint onto the event in the same transaction as the event insert. Unknown IDs and cross-workspace model references fail closed. Exact event replays include the fingerprint in their idempotency comparison, so a replay cannot silently change its evaluation binding.
+
+Events submitted without an evaluation contract remain explicitly unknown (`contract_fingerprint = NULL`). A migration adds this nullable field to existing databases without inferring or backfilling contracts for historical events. This is intentional: historical contract identity cannot safely be reconstructed from predictions.
+
+This increment establishes registry and ingestion provenance only. Historical comparison still reports `population_comparability: unverified` until the next increment adds window-level contract coverage and fail-closed comparison gating.
