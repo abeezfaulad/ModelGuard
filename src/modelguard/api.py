@@ -721,7 +721,7 @@ def create_app(
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Compare two historical windows without treating drift or uncertainty as health."""
-        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if performance_kind not in {"classification", "regression"}:
             raise HTTPException(status_code=422, detail="performance_kind must be classification or regression")
         if not 2 <= min_samples <= 10000:
@@ -798,6 +798,28 @@ def create_app(
             response["reason"] = contract_comparability["reason"]
             response["interpretation"] = "windows_not_comparable_under_declared_evaluation_contracts"
             return response
+        if contract_comparability["status"] == "declared_contract_match_execution_unverified":
+            contract_record = store.get_evaluation_contract_by_fingerprint(
+                workspace_id=principal.workspace_id, model_id=model_id,
+                fingerprint=contract_comparability["baseline"]["fingerprints"][0],
+            )
+            if contract_record is None:
+                contract_comparability["status"] = "insufficient_evidence"
+                contract_comparability["reason"] = "registered_contract_metadata_unavailable"
+            else:
+                declared_task = contract_record["contract"]["task"]
+                expected_task = (
+                    {"kind": "binary_classification", "metric": "accuracy"}
+                    if performance_kind == "classification"
+                    else {"kind": "regression", "metric": "mae"}
+                )
+                contract_comparability["declared_task"] = {
+                    "kind": declared_task["kind"], "metric": declared_task["metric"],
+                }
+                if any(declared_task[key] != value for key, value in expected_task.items()):
+                    contract_comparability["status"] = "incomparable"
+                    contract_comparability["reason"] = "evaluation_contract_task_does_not_match_requested_performance_kind"
+        response["population_comparability"] = contract_comparability["status"]
         if len(baseline_labeled) < min_samples or len(current_labeled) < min_samples:
             response["reason"] = "not_enough_labels_in_both_windows_as_of_evaluation_time"
             return response
