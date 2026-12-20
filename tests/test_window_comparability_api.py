@@ -92,7 +92,7 @@ def _label(client, headers, prediction_id, observed_at):
     assert response.status_code == 200
 
 
-def _compare(client, headers):
+def _compare(client, headers, performance_kind="classification"):
     return client.get(
         "/api/v1/models/fraud/versions/1/monitoring/compare",
         params={
@@ -102,6 +102,7 @@ def _compare(client, headers):
             "current_end": "2026-12-03T00:00:00Z",
             "labels_as_of": "2026-12-04T00:00:00Z",
             "min_samples": 2,
+            "performance_kind": performance_kind,
         },
         headers=headers,
     )
@@ -161,3 +162,20 @@ def test_matching_contract_allows_descriptive_metrics_only(tmp_path):
     assert body["contract_comparability"]["execution_verified"] is False
     assert body["degradation_supported"] is None
     assert body["interpretation"] == "descriptive_metric_difference_only_execution_provenance_unverified"
+
+
+
+def test_comparison_rejects_contract_task_mismatch(tmp_path):
+    client = _client(tmp_path / "task-mismatch.db")
+    headers = _setup(client)
+    _register_contract(client, headers, "eval-a", _contract("3"))
+    _prediction(client, headers, "e1", "p1", "2026-12-01T12:00:00Z", "eval-a")
+    _prediction(client, headers, "e2", "p2", "2026-12-02T12:00:00Z", "eval-a")
+
+    response = _compare(client, headers, performance_kind="regression")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "incomparable"
+    assert body["population_comparability"] == "incomparable"
+    assert body["reason"] == "evaluation_contract_task_does_not_match_requested_performance_kind"
+    assert body["comparison"] is None
