@@ -93,4 +93,4 @@ that the caller declared matching contract metadata; it does not attest that
 the preprocessing, sampling or label pipeline actually executed as declared.
 The endpoint may return descriptive metric differences in this state, but
 `degradation_supported` remains null and no degradation decision is made.
-Legacy events are never backfilled or silently treated as comparable.
+Legacy events are never backfilled or silently treated as comparable. The registered contract's task kind and metric must also match the requested comparison (binary classification/accuracy or regression/MAE); a task mismatch is incomparable.
