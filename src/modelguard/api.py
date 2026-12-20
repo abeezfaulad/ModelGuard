@@ -29,7 +29,7 @@ from modelguard.security import (
 )
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
-from modelguard.evaluation import assess_window_contract_comparability
+from modelguard.evaluation import (\n    assess_window_contract_comparability, summarize_evaluation_contract_coverage,\n)
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
@@ -1206,6 +1206,9 @@ def create_app(
             "metrics": None,
             "reason": None,
         }
+        performance["evaluation_contract_coverage"] = (
+            summarize_evaluation_contract_coverage(predictions)
+        )
         performance_state = "insufficient_evidence"
         if len(labeled) < policy["min_labeled_samples"]:
             performance["reason"] = "not_enough_labels_available_as_of_evaluation_time"
@@ -1356,6 +1359,7 @@ def create_app(
                 "limitations": [
                     "Aggregate drift is a distribution-shift signal, not proof of model degradation.",
                     "Performance decisions use the explicit task-specific threshold in the selected immutable policy.",
+                    "Contract fingerprints are caller-declared metadata; unbound or mixed windows cannot support historical comparability, and matching declarations do not attest execution.",
                     "Operational health reflects submitted telemetry, not independently probed infrastructure.",
                     "This evaluation does not authorize retraining, validation, promotion or deployment.",
                 ],
