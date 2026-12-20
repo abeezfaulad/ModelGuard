@@ -14,6 +14,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 ## Stage 1 — Monitoring
 - [x] Versioned aggregate reference profiles with numeric edges and categorical category counts.
 - [ ] Feature schema registry and automated feature extraction from external adapters.
+- [x] Immutable workspace-scoped evaluation-contract registry, deterministic fingerprints, audited registration, and prediction-event binding; historical comparison gating remains open.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
 - [x] Historical prediction windows, delayed-label cutoffs, and an API endpoint for uncertainty-aware accuracy/MAE comparisons across two ordered windows; population/cohort/schema comparability, temporal/cluster-aware inference, calibration and multiple-window controls remain open.
