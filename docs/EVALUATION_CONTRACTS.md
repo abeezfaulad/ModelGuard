@@ -106,3 +106,9 @@ new performance threshold. Existing absolute policy-threshold evaluations
 remain visible, while the investigation limitations explicitly prevent
 interpreting a declared fingerprint as proof of pipeline execution or
 historical comparability.
+
+
+Single-window investigation performance is explicitly marked with
+`decision_basis: absolute_policy_threshold`. It is not a historical
+deterioration finding; that requires a baseline comparison with sufficient
+contract and execution provenance.
