@@ -135,6 +135,7 @@ def test_investigation_recomputes_persisted_evidence_and_records_audit(tmp_path)
     assert evidence["provenance"] == "server_recomputed_from_persisted_event_store_snapshot"
     assert evidence["performance"]["metrics"]["accuracy"] == pytest.approx(0.5)
     assert evidence["performance"]["decision_state"] == "degraded"
+    assert evidence["performance"]["decision_basis"] == "absolute_policy_threshold"
     contract_coverage = evidence["performance"]["evaluation_contract_coverage"]
     assert contract_coverage["status"] == "incomplete"
     assert contract_coverage["prediction_count"] == 4
@@ -146,6 +147,7 @@ def test_investigation_recomputes_persisted_evidence_and_records_audit(tmp_path)
     assert evidence["decision"]["confidence"] == "not_statistically_calibrated"
     assert "does not authorize retraining" in " ".join(evidence["decision"]["limitations"])
     assert "do not attest execution" in " ".join(evidence["decision"]["limitations"])
+    assert "does not establish deterioration relative to a baseline" in " ".join(evidence["decision"]["limitations"])
 
     replay = _evaluate(client)
     assert replay.status_code == 201
