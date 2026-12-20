@@ -1,3 +1,8 @@
+import pytest
+
+from modelguard.storage.sqlite import EventConflictError, RegistryConflictError, SQLiteEventStore
+
+
 def evaluation_contract():
     return {
         "schema_version": 1,
@@ -19,11 +24,6 @@ def evaluation_contract():
             "aggregation": "per_observation",
         },
     }
-
-
-import pytest
-
-from modelguard.storage.sqlite import EventConflictError, RegistryConflictError, SQLiteEventStore
 
 
 def make_store():
