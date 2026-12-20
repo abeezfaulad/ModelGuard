@@ -1181,14 +1181,14 @@ def test_monitoring_drift_rejects_malformed_aggregate_counts_as_client_error(tmp
     assert "invalid aggregate drift evidence" in response.json()["detail"]
 
 
-def _register_comparison_contract(client, headers):
+def _register_comparison_contract(client, headers, *, kind="classification"):
     contract = {
         "schema_version": 1,
         "task": {
-            "kind": "binary_classification",
-            "metric": "accuracy",
+            "kind": "binary_classification" if kind == "classification" else "regression",
+            "metric": "accuracy" if kind == "classification" else "mae",
             "label_definition": "label observed within 30 days",
-            "positive_label": "1",
+            "positive_label": "1" if kind == "classification" else None,
         },
         "input": {
             "schema_fingerprint": "sha256:" + "1" * 64,
@@ -1289,7 +1289,7 @@ def test_historical_comparison_api_supports_regression_mae(tmp_path):
     client = _test_client(tmp_path / "comparison-regression.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
-    _register_comparison_contract(client, headers)
+    _register_comparison_contract(client, headers, kind="regression")
     _add_comparison_observations(
         client, headers, prefix="baseline", start_hour=0,
         count=20, correct=20, kind="regression",
