@@ -1235,6 +1235,7 @@ def create_app(
             "prediction_count": len(predictions),
             "labeled_count": len(labeled),
             "minimum_labeled_samples": policy["min_labeled_samples"],
+            "decision_basis": "absolute_policy_threshold",
             "metrics": None,
             "reason": None,
         }
@@ -1392,6 +1393,7 @@ def create_app(
                     "Aggregate drift is a distribution-shift signal, not proof of model degradation.",
                     "Performance decisions use the explicit task-specific threshold in the selected immutable policy.",
                     "Contract fingerprints are caller-declared metadata; unbound or mixed windows cannot support historical comparability, and matching declarations do not attest execution.",
+                    "A single-window absolute threshold result does not establish deterioration relative to a baseline window.",
                     "Operational health reflects submitted telemetry, not independently probed infrastructure.",
                     "This evaluation does not authorize retraining, validation, promotion or deployment.",
                 ],
