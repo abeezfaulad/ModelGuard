@@ -94,3 +94,15 @@ the preprocessing, sampling or label pipeline actually executed as declared.
 The endpoint may return descriptive metric differences in this state, but
 `degradation_supported` remains null and no degradation decision is made.
 Legacy events are never backfilled or silently treated as comparable.
+
+
+## Investigation evidence quality
+
+Server-recomputed investigations now include a per-window
+`performance.evaluation_contract_coverage` summary with bound/unbound/invalid
+counts, coverage ratio, distinct fingerprints and an explicit
+`execution_verified: false` marker. This is evidence-quality metadata, not a
+new performance threshold. Existing absolute policy-threshold evaluations
+remain visible, while the investigation limitations explicitly prevent
+interpreting a declared fingerprint as proof of pipeline execution or
+historical comparability.
