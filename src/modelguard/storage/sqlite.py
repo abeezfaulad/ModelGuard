@@ -106,6 +106,22 @@ class SQLiteEventStore:
                 metadata_json TEXT NOT NULL,
                 PRIMARY KEY(model_id, version)
             );
+            CREATE TABLE IF NOT EXISTS evaluation_contracts (
+                workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                contract_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                canonical_json TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(workspace_id, contract_id, version),
+                UNIQUE(workspace_id, fingerprint)
+            );
+            CREATE TRIGGER IF NOT EXISTS evaluation_contracts_no_update
+                BEFORE UPDATE ON evaluation_contracts
+                BEGIN SELECT RAISE(ABORT, 'evaluation contracts are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS evaluation_contracts_no_delete
+                BEFORE DELETE ON evaluation_contracts
+                BEGIN SELECT RAISE(ABORT, 'evaluation contracts are immutable'); END;
             CREATE TABLE IF NOT EXISTS prediction_events (
                 event_id TEXT PRIMARY KEY,
                 model_id TEXT NOT NULL,
@@ -114,6 +130,8 @@ class SQLiteEventStore:
                 occurred_at TEXT NOT NULL,
                 prediction_json TEXT NOT NULL,
                 confidence REAL,
+                evaluation_contract_id TEXT,
+                evaluation_contract_version TEXT,
                 UNIQUE(model_id, prediction_id),
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
@@ -275,6 +293,17 @@ class SQLiteEventStore:
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
             )
+            prediction_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(prediction_events)")
+            }
+            if "evaluation_contract_id" not in prediction_columns:
+                self._connection.execute(
+                    "ALTER TABLE prediction_events ADD COLUMN evaluation_contract_id TEXT"
+                )
+            if "evaluation_contract_version" not in prediction_columns:
+                self._connection.execute(
+                    "ALTER TABLE prediction_events ADD COLUMN evaluation_contract_version TEXT"
+                )
 
         # Backfill alert records for pre-existing warning/degraded investigations.
         with self._lock, self._connection:
@@ -874,10 +903,92 @@ class SQLiteEventStore:
                 })
         return result
 
+    def register_evaluation_contract(
+        self, *, workspace_id: str, contract_id: str, version: str,
+        contract: dict[str, Any], created_at: str, actor_credential_id: str,
+    ) -> dict[str, Any]:
+        """Register immutable canonical evaluation metadata in one audited transaction."""
+        from modelguard.evaluation import (
+            canonical_evaluation_contract_json, evaluation_contract_fingerprint,
+        )
+        for value, field in (
+            (workspace_id, "workspace_id"), (contract_id, "contract_id"),
+            (version, "version"), (created_at, "created_at"),
+            (actor_credential_id, "actor_credential_id"),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{field} must be a non-empty string")
+        canonical_json = canonical_evaluation_contract_json(contract)
+        fingerprint = evaluation_contract_fingerprint(contract)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.workspace_exists(workspace_id):
+                raise LookupError("workspace not found")
+            existing = self._connection.execute(
+                "SELECT canonical_json, fingerprint FROM evaluation_contracts "
+                "WHERE workspace_id = ? AND contract_id = ? AND version = ?",
+                (workspace_id, contract_id, version),
+            ).fetchone()
+            if existing is not None:
+                if existing["canonical_json"] == canonical_json:
+                    return {
+                        "inserted": False, "contract_id": contract_id,
+                        "version": version, "fingerprint": existing["fingerprint"],
+                    }
+                raise RegistryConflictError(
+                    "evaluation contract identity already exists with different canonical content"
+                )
+            collision = self._connection.execute(
+                "SELECT contract_id, version FROM evaluation_contracts "
+                "WHERE workspace_id = ? AND fingerprint = ?",
+                (workspace_id, fingerprint),
+            ).fetchone()
+            if collision is not None:
+                raise RegistryConflictError(
+                    "evaluation contract fingerprint is already registered under another identity"
+                )
+            self._connection.execute(
+                "INSERT INTO evaluation_contracts "
+                "(workspace_id, contract_id, version, canonical_json, fingerprint, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (workspace_id, contract_id, version, canonical_json, fingerprint, created_at),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=created_at,
+                actor_credential_id=actor_credential_id,
+                action="evaluation_contract.registered",
+                target_id=f"{contract_id}:{version}",
+                details={"fingerprint": fingerprint},
+            )
+        return {
+            "inserted": True, "contract_id": contract_id,
+            "version": version, "fingerprint": fingerprint,
+        }
+
+    def get_evaluation_contract(
+        self, *, workspace_id: str, contract_id: str, version: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT contract_id, version, canonical_json, fingerprint, created_at "
+                "FROM evaluation_contracts WHERE workspace_id = ? "
+                "AND contract_id = ? AND version = ?",
+                (workspace_id, contract_id, version),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "contract_id": row["contract_id"], "version": row["version"],
+            "contract": json.loads(row["canonical_json"]),
+            "fingerprint": row["fingerprint"], "created_at": row["created_at"],
+        }
+
     def record_prediction(
         self, *, event_id: str, model_id: str, model_version: str,
         prediction_id: str, occurred_at: str, prediction: Any,
         confidence: float | None = None,
+        evaluation_contract_id: str | None = None,
+        evaluation_contract_version: str | None = None,
     ) -> bool:
         """Insert a registered model event; return False for an exact replay."""
         required = (event_id, model_id, model_version, prediction_id, occurred_at)
@@ -885,8 +996,18 @@ class SQLiteEventStore:
             raise ValueError("event and model identifiers and timestamp must be non-empty strings")
         if confidence is not None and not 0.0 <= confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
+        if (evaluation_contract_id is None) != (evaluation_contract_version is None):
+            raise ValueError("evaluation_contract_id and evaluation_contract_version must be supplied together")
+        if evaluation_contract_id is not None and any(
+            not isinstance(value, str) or not value.strip()
+            for value in (evaluation_contract_id, evaluation_contract_version)
+        ):
+            raise ValueError("evaluation contract identity must contain non-empty strings")
         payload = self._json(prediction)
-        values = (model_id, model_version, prediction_id, occurred_at, payload, confidence)
+        values = (
+            model_id, model_version, prediction_id, occurred_at, payload, confidence,
+            evaluation_contract_id, evaluation_contract_version,
+        )
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             existing = self._connection.execute(
@@ -895,7 +1016,8 @@ class SQLiteEventStore:
             if existing is not None:
                 old = tuple(existing[key] for key in (
                     "model_id", "model_version", "prediction_id", "occurred_at",
-                    "prediction_json", "confidence"
+                    "prediction_json", "confidence",
+                    "evaluation_contract_id", "evaluation_contract_version",
                 ))
                 if old == values:
                     return False
@@ -906,13 +1028,25 @@ class SQLiteEventStore:
             ).fetchone()
             if identity is not None:
                 raise EventConflictError("prediction_id already exists for this model")
-            if self._connection.execute(
+            model = self._connection.execute(
+                "SELECT workspace_id FROM models WHERE model_id = ?", (model_id,)
+            ).fetchone()
+            if model is None or self._connection.execute(
                 "SELECT 1 FROM model_versions WHERE model_id = ? AND version = ?",
                 (model_id, model_version),
             ).fetchone() is None:
                 raise LookupError("model version is not registered")
+            if evaluation_contract_id is not None and self._connection.execute(
+                "SELECT 1 FROM evaluation_contracts WHERE workspace_id = ? "
+                "AND contract_id = ? AND version = ?",
+                (model["workspace_id"], evaluation_contract_id, evaluation_contract_version),
+            ).fetchone() is None:
+                raise LookupError("evaluation contract is not registered in the model workspace")
             self._connection.execute(
-                "INSERT INTO prediction_events VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO prediction_events "
+                "(event_id, model_id, model_version, prediction_id, occurred_at, prediction_json, "
+                "confidence, evaluation_contract_id, evaluation_contract_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, *values),
             )
         return True
@@ -998,8 +1132,14 @@ class SQLiteEventStore:
             raise ValueError("labels_as_of must be at or after the window end")
         with self._lock:
             rows = self._connection.execute(
-                "SELECT event_id, prediction_id, occurred_at, prediction_json, confidence "
-                "FROM prediction_events WHERE model_id = ? AND model_version = ?",
+                "SELECT p.event_id, p.prediction_id, p.occurred_at, p.prediction_json, p.confidence, "
+                "p.evaluation_contract_id, p.evaluation_contract_version, c.fingerprint "
+                "FROM prediction_events p "
+                "JOIN models m ON m.model_id = p.model_id "
+                "LEFT JOIN evaluation_contracts c ON c.workspace_id = m.workspace_id "
+                "AND c.contract_id = p.evaluation_contract_id "
+                "AND c.version = p.evaluation_contract_version "
+                "WHERE p.model_id = ? AND p.model_version = ?",
                 (model_id, model_version),
             ).fetchall()
             result = []
@@ -1030,6 +1170,9 @@ class SQLiteEventStore:
                     "occurred_at": row["occurred_at"],
                     "prediction": json.loads(row["prediction_json"]),
                     "confidence": row["confidence"],
+                    "evaluation_contract_id": row["evaluation_contract_id"],
+                    "evaluation_contract_version": row["evaluation_contract_version"],
+                    "evaluation_contract_fingerprint": row["fingerprint"],
                     "label": json.loads(latest["label_json"]) if latest else None,
                     "label_observed_at": latest["observed_at"] if latest else None,
                     "label_source": latest["source"] if latest else None,
