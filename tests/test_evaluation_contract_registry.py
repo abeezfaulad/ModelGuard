@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from modelguard.storage.sqlite import RegistryConflictError, SQLiteEventStore
@@ -150,7 +152,7 @@ def test_unknown_contract_is_rejected_during_ingestion():
 
 def test_contract_registry_is_immutable_at_sqlite_boundary():
     store = _registered_store()
-    with pytest.raises(Exception, match="immutable"):
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
         store._connection.execute(
             "UPDATE evaluation_contracts SET fingerprint = 'forged' WHERE contract_id = 'eval-v1'"
         )
