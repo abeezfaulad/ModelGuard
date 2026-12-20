@@ -78,6 +78,20 @@ def _prediction(client, headers, event_id, prediction_id, occurred_at, contract_
     assert response.status_code == 200
 
 
+def _label(client, headers, prediction_id, observed_at):
+    response = client.post(
+        "/api/v1/labels",
+        json={
+            "model_id": "fraud",
+            "prediction_id": prediction_id,
+            "label": 1,
+            "observed_at": observed_at,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200
+
+
 def _compare(client, headers):
     return client.get(
         "/api/v1/models/fraud/versions/1/monitoring/compare",
@@ -132,8 +146,13 @@ def test_matching_contract_allows_descriptive_metrics_only(tmp_path):
     client = _client(tmp_path / "matching.db")
     headers = _setup(client)
     _register_contract(client, headers, "eval-a", _contract())
-    _prediction(client, headers, "e1", "p1", "2026-12-01T12:00:00Z", "eval-a")
-    _prediction(client, headers, "e2", "p2", "2026-12-02T12:00:00Z", "eval-a")
+    for index, day in enumerate(("2026-12-01", "2026-12-01", "2026-12-02", "2026-12-02"), start=1):
+        prediction_id = f"p{index}"
+        _prediction(
+            client, headers, f"e{index}", prediction_id,
+            f"{day}T12:00:00Z", "eval-a",
+        )
+        _label(client, headers, prediction_id, "2026-12-04T00:00:00Z")
 
     response = _compare(client, headers)
     assert response.status_code == 200
