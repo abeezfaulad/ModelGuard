@@ -1,6 +1,29 @@
 import pytest
 
-from modelguard.storage.sqlite import EventConflictError, SQLiteEventStore
+from modelguard.storage.sqlite import EventConflictError, RegistryConflictError, SQLiteEventStore
+
+
+def evaluation_contract():
+    return {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "fraud confirmed within 30 days", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1",
+            "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
 
 
 def make_store():
@@ -318,3 +341,112 @@ def test_backup_refuses_to_overwrite_live_database(tmp_path):
             store.backup_to(database)
     finally:
         store.close()
+
+
+def test_evaluation_contract_registration_is_immutable_and_audited():
+    store = make_store()
+    result = store.register_evaluation_contract(
+        workspace_id="default", contract_id="fraud-eval", version="1",
+        contract=evaluation_contract(), created_at="2026-12-20T00:00:00Z",
+        actor_credential_id="bootstrap",
+    )
+    assert result["inserted"] is True
+    replay = store.register_evaluation_contract(
+        workspace_id="default", contract_id="fraud-eval", version="1",
+        contract=evaluation_contract(), created_at="2026-12-20T00:01:00Z",
+        actor_credential_id="bootstrap",
+    )
+    assert replay["inserted"] is False
+    assert replay["fingerprint"] == result["fingerprint"]
+    changed = evaluation_contract()
+    changed["population"]["definition_fingerprint"] = "sha256:" + "6" * 64
+    with pytest.raises(RegistryConflictError, match="different canonical content"):
+        store.register_evaluation_contract(
+            workspace_id="default", contract_id="fraud-eval", version="1",
+            contract=changed, created_at="2026-12-20T00:02:00Z",
+            actor_credential_id="bootstrap",
+        )
+    audit = store.list_security_audit_events(workspace_id="default")
+    assert any(item["action"] == "evaluation_contract.registered" for item in audit)
+
+
+def test_prediction_binds_registered_contract_and_preserves_unknown_legacy_state():
+    store = make_store()
+    record(store)
+    store.register_evaluation_contract(
+        workspace_id="default", contract_id="fraud-eval", version="1",
+        contract=evaluation_contract(), created_at="2026-12-20T00:00:00Z",
+        actor_credential_id="bootstrap",
+    )
+    assert store.record_prediction(
+        event_id="evt-contract", model_id="fraud", model_version="1.0",
+        prediction_id="pred-contract", occurred_at="2026-12-11T11:00:00Z",
+        prediction=1, evaluation_contract_id="fraud-eval",
+        evaluation_contract_version="1",
+    ) is True
+    events = store.prediction_window(
+        model_id="fraud", model_version="1.0",
+        start="2026-12-11T00:00:00Z", end="2026-12-12T00:00:00Z",
+        labels_as_of="2026-12-12T00:00:00Z",
+    )
+    legacy = next(item for item in events if item["prediction_id"] == "pred-1")
+    bound = next(item for item in events if item["prediction_id"] == "pred-contract")
+    assert legacy["evaluation_contract_id"] is None
+    assert legacy["evaluation_contract_fingerprint"] is None
+    assert bound["evaluation_contract_id"] == "fraud-eval"
+    assert bound["evaluation_contract_fingerprint"].startswith("sha256:")
+
+
+def test_prediction_cannot_bind_contract_from_another_workspace():
+    store = make_store()
+    store.create_workspace(
+        workspace_id="other", name="Other", created_at="2026-12-20T00:00:00Z",
+    )
+    store.register_model(
+        model_id="other-model", display_name="Other model",
+        created_at="2026-12-20T00:00:00Z", workspace_id="other",
+    )
+    store.register_model_version(
+        model_id="other-model", version="1", created_at="2026-12-20T00:00:00Z",
+    )
+    store.register_evaluation_contract(
+        workspace_id="default", contract_id="fraud-eval", version="1",
+        contract=evaluation_contract(), created_at="2026-12-20T00:00:00Z",
+        actor_credential_id="bootstrap",
+    )
+    with pytest.raises(LookupError, match="model workspace"):
+        store.record_prediction(
+            event_id="other-event", model_id="other-model", model_version="1",
+            prediction_id="other-prediction", occurred_at="2026-12-20T01:00:00Z",
+            prediction=1, evaluation_contract_id="fraud-eval",
+            evaluation_contract_version="1",
+        )
+
+
+def test_prediction_replay_cannot_change_evaluation_contract():
+    store = make_store()
+    store.register_model(
+        model_id="fraud", display_name="Fraud detector",
+        created_at="2026-12-20T00:00:00Z",
+    )
+    store.register_model_version(
+        model_id="fraud", version="1.0", created_at="2026-12-20T00:00:00Z",
+    )
+    store.register_evaluation_contract(
+        workspace_id="default", contract_id="fraud-eval", version="1",
+        contract=evaluation_contract(), created_at="2026-12-20T00:00:00Z",
+        actor_credential_id="bootstrap",
+    )
+    kwargs = dict(
+        event_id="bound-event", model_id="fraud", model_version="1.0",
+        prediction_id="bound-prediction", occurred_at="2026-12-20T01:00:00Z",
+        prediction=1, evaluation_contract_id="fraud-eval",
+        evaluation_contract_version="1",
+    )
+    assert store.record_prediction(**kwargs) is True
+    assert store.record_prediction(**kwargs) is False
+    with pytest.raises(EventConflictError):
+        store.record_prediction(**{
+            **kwargs, "evaluation_contract_id": None,
+            "evaluation_contract_version": None,
+        })

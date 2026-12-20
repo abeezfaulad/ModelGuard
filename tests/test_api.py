@@ -1316,3 +1316,75 @@ def test_historical_comparison_api_fails_closed_for_insufficient_or_overlapping_
         headers=headers,
     )
     assert overlap.status_code == 422
+
+
+def test_evaluation_contract_registration_and_prediction_binding_api(tmp_path):
+    client = _test_client(tmp_path / "evaluation-contract.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    contract = {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "fraud confirmed within 30 days", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1",
+            "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+    registered = client.post(
+        "/api/v1/evaluation-contracts/fraud-eval/versions/1",
+        json={"contract": contract}, headers=headers,
+    )
+    assert registered.status_code == 201
+    fingerprint = registered.json()["fingerprint"]
+    fetched = client.get(
+        "/api/v1/evaluation-contracts/fraud-eval/versions/1", headers=headers,
+    )
+    assert fetched.status_code == 200
+    assert fetched.json()["fingerprint"] == fingerprint
+
+    event = {
+        "event_id": "contract-event", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "contract-prediction", "occurred_at": "2026-12-11T10:00:00Z",
+        "prediction": 1, "evaluation_contract_id": "fraud-eval",
+        "evaluation_contract_version": "1",
+    }
+    assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
+    replay = client.post("/api/v1/predictions", json=event, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["inserted"] is False
+
+    changed = {**contract, "population": {
+        **contract["population"], "definition_fingerprint": "sha256:" + "6" * 64,
+    }}
+    conflict = client.post(
+        "/api/v1/evaluation-contracts/fraud-eval/versions/1",
+        json={"contract": changed}, headers=headers,
+    )
+    assert conflict.status_code == 409
+
+    unknown = {
+        **event, "event_id": "unknown-contract-event",
+        "prediction_id": "unknown-contract-prediction",
+    }
+    unknown.pop("evaluation_contract_id")
+    unknown.pop("evaluation_contract_version")
+    assert client.post("/api/v1/predictions", json=unknown, headers=headers).status_code == 200
+
+    missing = {
+        **event, "event_id": "missing-contract-event",
+        "prediction_id": "missing-contract-prediction",
+        "evaluation_contract_id": "does-not-exist",
+    }
+    assert client.post("/api/v1/predictions", json=missing, headers=headers).status_code == 409
