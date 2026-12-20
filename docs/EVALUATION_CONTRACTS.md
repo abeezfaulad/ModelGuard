@@ -71,3 +71,26 @@ Prediction ingestion may now include `evaluation_contract_id`. The store resolve
 Events submitted without an evaluation contract remain explicitly unknown (`contract_fingerprint = NULL`). A migration adds this nullable field to existing databases without inferring or backfilling contracts for historical events. This is intentional: historical contract identity cannot safely be reconstructed from predictions.
 
 This increment establishes registry and ingestion provenance only. Historical comparison still reports `population_comparability: unverified` until the next increment adds window-level contract coverage and fail-closed comparison gating.
+
+
+## Window-level comparability gate
+
+Historical comparison summarizes contract coverage independently for each
+window: prediction count, bound count, unbound count, invalid fingerprint
+count, coverage ratio and distinct fingerprints.
+
+The gate fails closed:
+
+- An empty window, any unbound legacy event, or an invalid stored fingerprint
+  yields `insufficient_evidence`.
+- Multiple declared contracts inside either pooled window, or different
+  fingerprints between windows, yields `incomparable`.
+- Exactly one matching fingerprint in each fully bound window yields
+  `declared_contract_match_execution_unverified`.
+
+The last state is deliberately not called `comparable`. A fingerprint proves
+that the caller declared matching contract metadata; it does not attest that
+the preprocessing, sampling or label pipeline actually executed as declared.
+The endpoint may return descriptive metric differences in this state, but
+`degradation_supported` remains null and no degradation decision is made.
+Legacy events are never backfilled or silently treated as comparable.
