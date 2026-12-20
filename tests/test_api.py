@@ -6,12 +6,12 @@ import pytest
 TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
 
 
-def _test_client(database, key=TEST_API_KEY):
+def _test_client(database, key=TEST_API_KEY, **app_options):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from modelguard.api import create_app
-    return TestClient(create_app(str(database), api_key=key))
+    return TestClient(create_app(str(database), api_key=key, **app_options))
 
 
 def _register_model(client, headers):
@@ -1210,7 +1210,9 @@ def _add_comparison_observations(client, headers, *, prefix, start_hour, count, 
 
 
 def test_historical_comparison_api_reports_accuracy_regression_without_claiming_population_comparability(tmp_path):
-    client = _test_client(tmp_path / "comparison.db")
+    # This integration test deliberately ingests 400+ events through the REST API.
+    # Raise only this test app's authenticated quota; production defaults stay intact.
+    client = _test_client(tmp_path / "comparison.db", rate_limit_requests=1000)
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
     _add_comparison_observations(
