@@ -820,7 +820,6 @@ def create_app(
                     len(current_labeled),
                     confidence=confidence,
                 )
-                higher_is_better = True
                 metric_name = "accuracy"
             else:
                 pairs = [
@@ -839,7 +838,6 @@ def create_app(
                     [abs(float(event["prediction"]) - float(event["label"])) for event in current_labeled],
                     confidence=confidence, resamples=resamples,
                 )
-                higher_is_better = False
                 metric_name = "mae"
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=f"invalid comparison parameters or evidence: {exc}") from exc
