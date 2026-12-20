@@ -1,6 +1,29 @@
 import pytest
 
-from test_api import TEST_API_KEY, _register_model, _test_client
+TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
+
+
+def _test_client(database):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+    return TestClient(create_app(str(database), api_key=TEST_API_KEY))
+
+
+def _register_model(client, headers):
+    model = client.post(
+        "/api/v1/models",
+        json={"model_id": "fraud", "display_name": "Fraud detector"},
+        headers=headers,
+    )
+    assert model.status_code == 201
+    version = client.post(
+        "/api/v1/models/fraud/versions",
+        json={"version": "1"},
+        headers=headers,
+    )
+    assert version.status_code == 201
 
 
 def _contract():
