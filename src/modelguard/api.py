@@ -802,9 +802,7 @@ def create_app(
             response["reason"] = "not_enough_labels_in_both_windows_as_of_evaluation_time"
             return response
 
-        from modelguard.monitoring.comparison import (
-            compare_accuracy, compare_mae, confirms_degradation,
-        )
+        from modelguard.monitoring.comparison import compare_accuracy, compare_mae
         try:
             if performance_kind == "classification":
                 observations = [
@@ -843,9 +841,6 @@ def create_app(
                 )
                 higher_is_better = False
                 metric_name = "mae"
-            supported = confirms_degradation(
-                comparison, tolerance=tolerance, higher_is_better=higher_is_better,
-            )
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=f"invalid comparison parameters or evidence: {exc}") from exc
 
