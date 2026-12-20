@@ -29,7 +29,9 @@ from modelguard.security import (
 )
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
-from modelguard.evaluation import (\n    assess_window_contract_comparability, summarize_evaluation_contract_coverage,\n)
+from modelguard.evaluation import (
+    assess_window_contract_comparability, summarize_evaluation_contract_coverage,
+)
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
