@@ -820,6 +820,14 @@ def create_app(
                     contract_comparability["status"] = "incomparable"
                     contract_comparability["reason"] = "evaluation_contract_task_does_not_match_requested_performance_kind"
         response["population_comparability"] = contract_comparability["status"]
+        if contract_comparability["status"] == "insufficient_evidence":
+            response["reason"] = contract_comparability["reason"]
+            return response
+        if contract_comparability["status"] == "incomparable":
+            response["status"] = "incomparable"
+            response["reason"] = contract_comparability["reason"]
+            response["interpretation"] = "windows_not_comparable_under_declared_evaluation_contracts"
+            return response
         if len(baseline_labeled) < min_samples or len(current_labeled) < min_samples:
             response["reason"] = "not_enough_labels_in_both_windows_as_of_evaluation_time"
             return response
