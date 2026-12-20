@@ -153,6 +153,7 @@ def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
             "model_version": "1", "prediction_id": f"pred-multi-{index}",
             "occurred_at": f"2026-12-11T10:0{index}:00Z",
             "prediction": prediction,
+            "evaluation_contract_id": "eval-v1",
         }
         assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
         observed = {
@@ -1180,6 +1181,37 @@ def test_monitoring_drift_rejects_malformed_aggregate_counts_as_client_error(tmp
     assert "invalid aggregate drift evidence" in response.json()["detail"]
 
 
+def _register_comparison_contract(client, headers):
+    contract = {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification",
+            "metric": "accuracy",
+            "label_definition": "label observed within 30 days",
+            "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1",
+            "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+    response = client.post(
+        "/api/v1/models/fraud/evaluation-contracts",
+        json={"contract_id": "eval-v1", "contract": contract},
+        headers=headers,
+    )
+    assert response.status_code == 201
+
+
 def _add_comparison_observations(client, headers, *, prefix, start_hour, count, correct, kind):
     for index in range(count):
         minute = index // 60
@@ -1215,6 +1247,7 @@ def test_historical_comparison_api_reports_accuracy_regression_without_claiming_
     client = _test_client(tmp_path / "comparison.db", rate_limit_requests=1000)
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
+    _register_comparison_contract(client, headers)
     _add_comparison_observations(
         client, headers, prefix="baseline", start_hour=0,
         count=100, correct=98, kind="classification",
@@ -1241,10 +1274,10 @@ def test_historical_comparison_api_reports_accuracy_regression_without_claiming_
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "measured"
-    assert body["degradation_supported"] is True
-    assert body["population_comparability"] == "unverified"
+    assert body["degradation_supported"] is None
+    assert body["population_comparability"] == "declared_contract_match_execution_unverified"
     assert body["interpretation"] == (
-        "statistical_regression_signal_population_comparability_unverified"
+        "descriptive_metric_difference_only_execution_provenance_unverified"
     )
     assert body["comparison"]["metric"] == "accuracy"
     assert body["comparison"]["difference_current_minus_baseline"] == pytest.approx(-0.43)
@@ -1256,6 +1289,7 @@ def test_historical_comparison_api_supports_regression_mae(tmp_path):
     client = _test_client(tmp_path / "comparison-regression.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, headers)
+    _register_comparison_contract(client, headers)
     _add_comparison_observations(
         client, headers, prefix="baseline", start_hour=0,
         count=20, correct=20, kind="regression",
@@ -1282,7 +1316,8 @@ def test_historical_comparison_api_supports_regression_mae(tmp_path):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "measured"
-    assert body["degradation_supported"] is True
+    assert body["degradation_supported"] is None
+    assert body["population_comparability"] == "declared_contract_match_execution_unverified"
     assert body["comparison"]["metric"] == "mae"
     assert body["comparison"]["current_value"] > body["comparison"]["baseline_value"]
 
@@ -1307,7 +1342,7 @@ def test_historical_comparison_api_fails_closed_for_insufficient_or_overlapping_
     assert response.json()["status"] == "insufficient_evidence"
     assert response.json()["degradation_supported"] is None
     assert response.json()["reason"] == (
-        "not_enough_labels_in_both_windows_as_of_evaluation_time"
+        "one_or_both_windows_have_no_predictions"
     )
 
     overlap = client.get(
