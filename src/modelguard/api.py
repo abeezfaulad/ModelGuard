@@ -29,6 +29,7 @@ from modelguard.security import (
 )
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
+from modelguard.evaluation import assess_window_contract_comparability
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
@@ -754,6 +755,9 @@ def create_app(
 
         baseline_events = windows["baseline"]
         current_events = windows["current"]
+        contract_comparability = assess_window_contract_comparability(
+            baseline_events, current_events,
+        )
         baseline_labeled = [event for event in baseline_events if event["label"] is not None]
         current_labeled = [event for event in current_events if event["label"] is not None]
         response: dict[str, Any] = {
@@ -780,11 +784,20 @@ def create_app(
             "tolerance": tolerance,
             "status": "insufficient_evidence",
             "reason": None,
-            "population_comparability": "unverified",
+            "population_comparability": contract_comparability["status"],
+            "contract_comparability": contract_comparability,
             "degradation_supported": None,
             "interpretation": "population_comparability_not_established",
             "comparison": None,
         }
+        if contract_comparability["status"] == "insufficient_evidence":
+            response["reason"] = contract_comparability["reason"]
+            return response
+        if contract_comparability["status"] == "incomparable":
+            response["status"] = "incomparable"
+            response["reason"] = contract_comparability["reason"]
+            response["interpretation"] = "windows_not_comparable_under_declared_evaluation_contracts"
+            return response
         if len(baseline_labeled) < min_samples or len(current_labeled) < min_samples:
             response["reason"] = "not_enough_labels_in_both_windows_as_of_evaluation_time"
             return response
@@ -837,11 +850,10 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"invalid comparison parameters or evidence: {exc}") from exc
 
         response["status"] = "measured"
-        response["degradation_supported"] = supported
-        response["interpretation"] = (
-            "statistical_regression_signal_population_comparability_unverified"
-            if supported else "no_regression_signal_confirmed_population_comparability_unverified"
-        )
+        # Matching fingerprints are caller-declared metadata, not execution
+        # attestation. Return descriptive metrics without a degradation decision.
+        response["degradation_supported"] = None
+        response["interpretation"] = "descriptive_metric_difference_only_execution_provenance_unverified"
         response["comparison"] = {
             "metric": metric_name,
             "baseline_value": comparison.baseline_value,
