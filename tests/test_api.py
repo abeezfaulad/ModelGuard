@@ -153,7 +153,6 @@ def test_monitoring_performance_fails_closed_on_multiclass_labels(tmp_path):
             "model_version": "1", "prediction_id": f"pred-multi-{index}",
             "occurred_at": f"2026-12-11T10:0{index}:00Z",
             "prediction": prediction,
-            "evaluation_contract_id": "eval-v1",
         }
         assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
         observed = {
@@ -1230,6 +1229,7 @@ def _add_comparison_observations(client, headers, *, prefix, start_hour, count, 
             "prediction_id": f"{prefix}-prediction-{index}",
             "occurred_at": occurred_at,
             "prediction": prediction,
+            "evaluation_contract_id": "eval-v1",
         }
         assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
         observed = {
