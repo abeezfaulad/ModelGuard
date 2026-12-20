@@ -902,6 +902,26 @@ class SQLiteEventStore:
             "created_by": row["created_by"],
         }
 
+    def get_evaluation_contract_by_fingerprint(
+        self, *, workspace_id: str, model_id: str, fingerprint: str,
+    ) -> dict[str, Any] | None:
+        """Resolve immutable declared task semantics for an event fingerprint."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT contract_id, fingerprint, canonical_json, created_at, created_by "
+                "FROM evaluation_contracts WHERE workspace_id = ? AND model_id = ? AND fingerprint = ?",
+                (workspace_id, model_id, fingerprint),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "contract_id": row["contract_id"],
+            "fingerprint": row["fingerprint"],
+            "contract": json.loads(row["canonical_json"]),
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+        }
+
     def register_model_version(
         self, *, model_id: str, version: str, created_at: str,
         metadata: dict[str, Any] | None = None,
