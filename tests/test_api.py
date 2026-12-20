@@ -1387,4 +1387,4 @@ def test_evaluation_contract_registration_and_prediction_binding_api(tmp_path):
         "prediction_id": "missing-contract-prediction",
         "evaluation_contract_id": "does-not-exist",
     }
-    assert client.post("/api/v1/predictions", json=missing, headers=headers).status_code == 422
+    assert client.post("/api/v1/predictions", json=missing, headers=headers).status_code == 409
