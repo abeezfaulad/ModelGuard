@@ -46,7 +46,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
-- [ ] Candidate-vs-incumbent evaluation with statistical uncertainty, guardrails and schema compatibility; server-recomputed runs now require matching immutable contracts, cohorts, evaluator versions/images and trusted signatures, but uncertainty intervals and richer statistical protocol checks are still not wired into candidate validation.
+- [ ] Candidate-vs-incumbent evaluation with complete statistical guardrails and schema compatibility. Trusted same-cohort accuracy/MAE runs now use paired percentile-bootstrap intervals; uncertainty overlapping the regression tolerance is inconclusive and confirmed regression is rejected. Temporal/block bootstrap, multiple-testing control, broader metric families and richer statistical protocol checks remain open.
 - [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; authorization now requires a matching workspace-trusted Ed25519-attested evaluation run, verified cohort identity, exact model/contract/window/label-cutoff/sample-count match, and metric cross-check. Explicit approval remains separate from authorization.
 - [x] Candidate validation with metric constraints and independent incumbent/candidate minimum-sample sufficiency; missing baseline sample counts fail closed, and passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
