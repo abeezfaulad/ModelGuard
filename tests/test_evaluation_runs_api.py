@@ -114,6 +114,16 @@ def test_evaluation_run_is_server_recomputed_immutable_and_idempotent(tmp_path):
     assert replay.status_code == 201
     assert replay.json()["inserted"] is False
     assert replay.json()["run"]["snapshot_fingerprint"] == run["snapshot_fingerprint"]
+
+    # A later eligible label revision changes the data snapshot; reusing the
+    # immutable run ID for the changed result must conflict.
+    revised = client.post("/api/v1/labels", headers=headers, json={
+        "model_id": "risk", "prediction_id": "incumbent-prediction-0",
+        "label": 0, "observed_at": "2026-12-12T12:30:00Z",
+    })
+    assert revised.status_code == 200
+    changed_replay = _create_run(client, headers, "incumbent-run")
+    assert changed_replay.status_code == 409
     assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
 
 
