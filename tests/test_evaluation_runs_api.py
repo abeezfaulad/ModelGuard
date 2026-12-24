@@ -171,7 +171,7 @@ def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohor
         "cohort_fingerprint": cohort_fingerprint,
         "evaluator_version": evaluator_version,
         "evaluator_image_digest": image_digest,
-        "model_artifact_sha256": artifact_digest,
+        "model_artifact_sha256": "sha256:" + artifact_digest,
     }
     if hasattr(monkeypatch, "_modelguard_private_key"):
         private_key = monkeypatch._modelguard_private_key
