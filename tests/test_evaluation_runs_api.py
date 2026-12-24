@@ -59,7 +59,10 @@ def _setup(client, headers):
     return registered.json()["fingerprint"]
 
 
-def _ingest_window(client, headers, *, version="incumbent", bound=True, predictions=None):
+def _ingest_window(
+    client, headers, *, version="incumbent", bound=True, predictions=None,
+    cohort_member_fingerprints=None,
+):
     predictions = predictions or [(1, 1), (0, 0), (1, 0), (0, 0)]
     for index, (prediction, label) in enumerate(predictions):
         event = {
@@ -71,6 +74,8 @@ def _ingest_window(client, headers, *, version="incumbent", bound=True, predicti
         }
         if bound:
             event["evaluation_contract_id"] = "eval-v1"
+        if cohort_member_fingerprints is not None:
+            event["cohort_member_fingerprint"] = cohort_member_fingerprints[index]
         assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
         assert client.post("/api/v1/labels", json={
             "model_id": "risk", "prediction_id": event["prediction_id"],
@@ -108,6 +113,8 @@ def test_evaluation_run_is_server_recomputed_immutable_and_idempotent(tmp_path):
     assert run["metrics"]["accuracy"] == pytest.approx(0.75)
     assert run["provenance"] == "server_recomputed_from_persisted_prediction_label_events"
     assert run["contract_execution_verified"] is False
+    assert run["cohort_fingerprint"] is None
+    assert run["cohort_identity_provenance"] == "missing"
     assert run["snapshot_fingerprint"].startswith("sha256:")
 
     replay = _create_run(client, headers, "incumbent-run")
@@ -173,10 +180,15 @@ def test_candidate_comparison_uses_persisted_runs_and_keeps_execution_gate(tmp_p
     client = _client(tmp_path / "candidate-runs.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _setup(client, headers)
-    _ingest_window(client, headers, version="incumbent")
+    cohort_ids = [f"sha256:{index + 1:064x}" for index in range(4)]
+    _ingest_window(
+        client, headers, version="incumbent",
+        cohort_member_fingerprints=cohort_ids,
+    )
     _ingest_window(
         client, headers, version="candidate",
         predictions=[(1, 1), (0, 0), (0, 0), (0, 0)],
+        cohort_member_fingerprints=cohort_ids,
     )
     assert _create_run(client, headers, "incumbent-run").status_code == 201
     assert _create_run(client, headers, "candidate-run", version="candidate").status_code == 201
@@ -196,8 +208,10 @@ def test_candidate_comparison_uses_persisted_runs_and_keeps_execution_gate(tmp_p
     assert validated.status_code == 201
     body = validated.json()
     assert body["status"] == "inconclusive"
-    assert "evaluation_runs_not_comparable" in body["reasons"]
-    assert body["comparisons"] == {}
+    assert "cohort_identity_caller_declared_unverified" in body["reasons"]
+    assert "evaluation_execution_provenance_unverified" in body["reasons"]
+    assert body["comparisons"]["accuracy"]["incumbent"] == pytest.approx(0.75)
+    assert body["comparisons"]["accuracy"]["candidate"] == pytest.approx(1.0)
     assert body["evaluation_run_ids"] == ["incumbent-run", "candidate-run"]
     assert body["deployment_authorized"] is False
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
