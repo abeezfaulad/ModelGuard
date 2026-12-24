@@ -1,3 +1,7 @@
+import base64
+import hashlib
+import json
+
 from modelguard.api import create_app
 
 
@@ -49,6 +53,85 @@ def setup_model(client):
         json={"contract_id": "eval-v1", "contract": _evaluation_contract()},
     ).status_code == 201
     return headers
+
+
+
+
+def _attest_evaluation_run(client, headers, run_id, window, monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from modelguard.attestation import canonical_attestation_message
+
+    start, end, labels_as_of = window
+    events = client.app.state.event_store.prediction_window(
+        model_id="risk", model_version="1", start=start, end=end,
+        labels_as_of=labels_as_of,
+    )
+    labeled = [event for event in events if event["label"] is not None]
+    snapshot = [
+        {
+            "event_id": event["event_id"],
+            "prediction_id": event["prediction_id"],
+            "occurred_at": event["occurred_at"],
+            "label_revision": event["label_revision"],
+            "label_observed_at": event["label_observed_at"],
+            "prediction": event["prediction"],
+            "label": event["label"],
+            "contract_fingerprint": event["contract_fingerprint"],
+            "cohort_member_fingerprint": event["cohort_member_fingerprint"],
+        }
+        for event in labeled
+    ]
+    snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    snapshot_fingerprint = "sha256:" + hashlib.sha256(snapshot_json.encode()).hexdigest()
+    cohort_members = [event["cohort_member_fingerprint"] for event in labeled]
+    cohort_json = json.dumps(sorted(cohort_members), separators=(",", ":"))
+    cohort_fingerprint = "sha256:" + hashlib.sha256(cohort_json.encode()).hexdigest()
+    contract = client.app.state.event_store.get_evaluation_contract(
+        workspace_id="default", model_id="risk", contract_id="eval-v1",
+    )
+    evaluator_version = "1.0.0"
+    image_digest = "sha256:" + "a" * 64
+    fields = {
+        "schema_version": 1, "workspace_id": "default", "model_id": "risk",
+        "model_version": "1", "run_id": run_id,
+        "contract_fingerprint": contract["fingerprint"],
+        "performance_kind": "classification",
+        "window_start": start, "window_end": end, "labels_as_of": labels_as_of,
+        "sample_count": len(labeled), "snapshot_fingerprint": snapshot_fingerprint,
+        "cohort_fingerprint": cohort_fingerprint,
+        "evaluator_version": evaluator_version,
+        "evaluator_image_digest": image_digest,
+    }
+    if hasattr(monkeypatch, "_lifecycle_evaluator_key"):
+        private_key = monkeypatch._lifecycle_evaluator_key
+    else:
+        private_key = Ed25519PrivateKey.generate()
+        public_key = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        monkeypatch.setenv("MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON", json.dumps({
+            "default": {"lifecycle-evaluator": base64.b64encode(public_key).decode("ascii")}
+        }))
+        monkeypatch.setattr(monkeypatch, "_lifecycle_evaluator_key", private_key, raising=False)
+    signature = base64.b64encode(
+        private_key.sign(canonical_attestation_message(fields))
+    ).decode("ascii")
+    return client.post(
+        "/api/v1/models/risk/evaluation-runs", headers=headers,
+        json={
+            "run_id": run_id, "model_version": "1", "contract_id": "eval-v1",
+            "performance_kind": "classification",
+            "window_start": start, "window_end": end, "labels_as_of": labels_as_of,
+            "minimum_sample_size": 4,
+            "execution_attestation": {
+                "key_id": "lifecycle-evaluator", "signature": signature,
+                "evaluator_version": evaluator_version,
+                "evaluator_image_digest": image_digest,
+            },
+        },
+    )
 
 
 def test_retention_api_enforces_expiry_and_preserves_audit(tmp_path):
