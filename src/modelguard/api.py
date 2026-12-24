@@ -8,6 +8,7 @@ import re
 import sqlite3
 import hashlib
 import tempfile
+import threading
 import time
 from math import ceil, isclose, isfinite
 from contextlib import asynccontextmanager
@@ -362,6 +363,23 @@ def create_app(
             if database == ":memory:" else f"{database}.deployments"
         )
     deployment_controller = DeploymentController(deployment_root)
+    deployment_controllers = {"default": deployment_controller}
+    deployment_controllers_lock = threading.RLock()
+
+    def deployment_controller_for(workspace_id: str) -> DeploymentController:
+        # Keep each workspace's artifacts, approvals, canaries, pointers and audit
+        # database physically isolated. Hash the opaque workspace ID before using
+        # it as a directory component; never interpolate caller input into a path.
+        with deployment_controllers_lock:
+            controller = deployment_controllers.get(workspace_id)
+            if controller is None:
+                workspace_digest = hashlib.sha256(workspace_id.encode("utf-8")).hexdigest()
+                controller = DeploymentController(
+                    os.path.join(deployment_root, "workspaces", workspace_digest)
+                )
+                deployment_controllers[workspace_id] = controller
+            return controller
+
     lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
     lifecycle_ledger = LifecycleLedger(lifecycle_database)
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
@@ -384,7 +402,9 @@ def create_app(
         yield
         lifecycle_ledger.close()
         notification_service.close()
-        deployment_controller.close()
+        with deployment_controllers_lock:
+            for controller in deployment_controllers.values():
+                controller.close()
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
@@ -2287,7 +2307,7 @@ def create_app(
                 validated_by=principal.credential_id, evidence_refs=evidence_refs,
             )
             if trusted_runs:
-                deployment_controller.record_candidate_validation_result(
+                deployment_controller_for(principal.workspace_id).record_candidate_validation_result(
                     payload.model_id, candidate_run["model_version"],
                     status=result.status, reasons=result.reasons,
                     comparisons=result.comparisons,
@@ -2337,13 +2357,13 @@ def create_app(
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(
+        principal = authorize(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
             model_id=payload.model_id,
         )
         try:
             content = base64.b64decode(payload.artifact_base64, validate=True)
-            digest = deployment_controller.register_artifact_bytes(
+            digest = deployment_controller_for(principal.workspace_id).register_artifact_bytes(
                 payload.model_id, payload.version, content, config=payload.config,
             )
         except (ValueError, DeploymentError) as exc:
@@ -2365,7 +2385,7 @@ def create_app(
             model_id=model_id,
         )
         try:
-            result = deployment_controller.record_canary(
+            result = deployment_controller_for(principal.workspace_id).record_canary(
                 model_id, version, deployment_id=payload.deployment_id,
                 checked_by=principal.credential_id, requests=payload.requests,
                 errors=payload.errors, p95_latency_ms=payload.p95_latency_ms,
@@ -2393,7 +2413,7 @@ def create_app(
             model_id=model_id,
         )
         try:
-            approval_id = deployment_controller.approve_candidate(
+            approval_id = deployment_controller_for(principal.workspace_id).approve_candidate(
                 model_id, version, canary_deployment_id=payload.canary_deployment_id,
                 approved_by=principal.credential_id, reason=payload.reason,
             )
@@ -2407,12 +2427,12 @@ def create_app(
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(
+        principal = authorize(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=model_id,
         )
         try:
-            result = deployment_controller.promote(
+            result = deployment_controller_for(principal.workspace_id).promote(
                 model_id, version, approval_id=payload.approval_id,
             )
         except (ValueError, DeploymentError) as exc:
@@ -2430,7 +2450,7 @@ def create_app(
             model_id=model_id,
         )
         try:
-            result = deployment_controller.rollback(
+            result = deployment_controller_for(principal.workspace_id).rollback(
                 model_id, approved_by=principal.credential_id, reason=payload.reason,
             )
         except (ValueError, DeploymentError) as exc:
@@ -2443,12 +2463,12 @@ def create_app(
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(
+        principal = authorize(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=model_id,
         )
         try:
-            result = deployment_controller.current(model_id)
+            result = deployment_controller_for(principal.workspace_id).current(model_id)
         except (ValueError, DeploymentError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if result is None:
