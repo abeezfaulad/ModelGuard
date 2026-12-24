@@ -204,6 +204,7 @@ class CandidateValidationIn(BaseModel):
     incumbent_metrics: dict[str, float]
     candidate_metrics: dict[str, float]
     constraints: dict[str, dict[str, Any]]
+    baseline_sample_size: int = Field(ge=0)
     candidate_sample_size: int = Field(ge=0)
     minimum_sample_size: int = Field(ge=1)
 
@@ -1881,6 +1882,7 @@ def create_app(
                 payload.incumbent_metrics, payload.candidate_metrics, constraints,
                 candidate_sample_size=payload.candidate_sample_size,
                 minimum_sample_size=payload.minimum_sample_size,
+                baseline_sample_size=payload.baseline_sample_size,
             )
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
