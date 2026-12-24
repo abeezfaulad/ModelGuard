@@ -27,12 +27,17 @@ def validate_candidate(
     *,
     candidate_sample_size: int,
     minimum_sample_size: int,
+    baseline_sample_size: int | None = None,
 ) -> ValidationResult:
     """Evaluate candidate eligibility only; never deploys a candidate."""
     if minimum_sample_size < 1 or candidate_sample_size < 0:
         raise ValueError("invalid sample sizes")
+    if baseline_sample_size is None or baseline_sample_size < 0:
+        return ValidationResult("inconclusive", ("baseline_sample_size_missing_or_invalid",), {})
+    if baseline_sample_size < minimum_sample_size:
+        return ValidationResult("inconclusive", ("insufficient_incumbent_validation_samples",), {})
     if candidate_sample_size < minimum_sample_size:
-        return ValidationResult("inconclusive", ("insufficient_validation_samples",), {})
+        return ValidationResult("inconclusive", ("insufficient_candidate_validation_samples",), {})
     reasons: list[str] = []
     comparisons: dict[str, dict[str, float]] = {}
     for name, rule in constraints.items():
