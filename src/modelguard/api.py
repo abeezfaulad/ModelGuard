@@ -2331,6 +2331,131 @@ def create_app(
                 "regression": result.regression,
                 "promotion_authorized": False}
 
+    @app.post("/api/v1/deployments/artifacts", status_code=201)
+    def register_deployment_artifact(
+        payload: DeploymentArtifactIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+            model_id=payload.model_id,
+        )
+        try:
+            content = base64.b64decode(payload.artifact_base64, validate=True)
+            digest = deployment_controller.register_artifact_bytes(
+                payload.model_id, payload.version, content, config=payload.config,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "registered": True, "model_id": payload.model_id,
+            "version": payload.version, "sha256": digest,
+            "deployment_mode": "local_artifact_store",
+        }
+
+    @app.post("/api/v1/deployments/{model_id}/{version}/canary", status_code=201)
+    def record_local_deployment_canary(
+        model_id: str, version: str, payload: DeploymentCanaryIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            result = deployment_controller.record_canary(
+                model_id, version, deployment_id=payload.deployment_id,
+                checked_by=principal.credential_id, requests=payload.requests,
+                errors=payload.errors, p95_latency_ms=payload.p95_latency_ms,
+                regression=payload.regression, minimum_requests=payload.minimum_requests,
+                maximum_error_rate=payload.maximum_error_rate,
+                maximum_p95_latency_ms=payload.maximum_p95_latency_ms,
+                maximum_regression=payload.maximum_regression,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            **result,
+            "telemetry_provenance": "operator_submitted_not_independently_probed",
+            "promotion_authorized": False,
+        }
+
+    @app.post("/api/v1/deployments/{model_id}/{version}/approve", status_code=201)
+    def approve_local_deployment(
+        model_id: str, version: str, payload: DeploymentApprovalIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            approval_id = deployment_controller.approve_candidate(
+                model_id, version, canary_deployment_id=payload.canary_deployment_id,
+                approved_by=principal.credential_id, reason=payload.reason,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"approved": True, "approval_id": approval_id, "version": version}
+
+    @app.post("/api/v1/deployments/{model_id}/{version}/promote", status_code=200)
+    def promote_local_deployment(
+        model_id: str, version: str, payload: DeploymentPromotionIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            result = deployment_controller.promote(
+                model_id, version, approval_id=payload.approval_id,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {**result, "deployment_mode": "local_pointer_only"}
+
+    @app.post("/api/v1/deployments/{model_id}/rollback", status_code=200)
+    def rollback_local_deployment(
+        model_id: str, payload: DeploymentRollbackIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            result = deployment_controller.rollback(
+                model_id, approved_by=principal.credential_id, reason=payload.reason,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {**result, "deployment_mode": "local_pointer_only"}
+
+    @app.get("/api/v1/deployments/{model_id}/current")
+    def get_local_deployment(
+        model_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            result = deployment_controller.current(model_id)
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="no local deployment is registered")
+        result.pop("artifact_path", None)
+        return {**result, "deployment_mode": "local_pointer_only"}
+
     @app.get("/api/v1/lifecycle/audit/verify")
     def verify_lifecycle_audit(
         authorization: str | None = Header(default=None),
