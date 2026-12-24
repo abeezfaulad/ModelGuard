@@ -1878,11 +1878,20 @@ def create_app(
                 name: MetricConstraint(**rule)
                 for name, rule in payload.constraints.items()
             }
+            # Aggregate metrics and sample counts are caller assertions, not
+            # server-attested evaluation executions. Until immutable run records
+            # bind both populations, contracts and metric outputs, this endpoint
+            # must never turn those assertions into candidate eligibility.
             result = validate_candidate(
                 payload.incumbent_metrics, payload.candidate_metrics, constraints,
                 candidate_sample_size=payload.candidate_sample_size,
                 minimum_sample_size=payload.minimum_sample_size,
                 baseline_sample_size=payload.baseline_sample_size,
+            )
+            result = type(result)(
+                "inconclusive",
+                tuple(dict.fromkeys((*result.reasons, "evaluation_execution_provenance_unverified"))),
+                result.comparisons,
             )
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
