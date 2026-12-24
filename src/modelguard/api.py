@@ -37,6 +37,7 @@ from modelguard.deployment import DeploymentController, DeploymentError
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
+from modelguard.monitoring.comparison import compare_paired_accuracy, compare_paired_mae
 
 
 def _now() -> str:
@@ -237,6 +238,8 @@ class CandidateValidationIn(BaseModel):
     baseline_sample_size: int | None = Field(default=None, ge=0)
     candidate_sample_size: int | None = Field(default=None, ge=0)
     minimum_sample_size: int = Field(default=30, ge=1)
+    confidence: float = Field(default=0.95, ge=0.5, le=0.999)
+    bootstrap_resamples: int = Field(default=2000, ge=200, le=100000)
 
 
 class CanaryCheckIn(BaseModel):
@@ -2280,6 +2283,136 @@ def create_app(
                     ))),
                     result.comparisons,
                 )
+            elif result.status == "approved":
+                metric_name = incumbent_run["metric_name"]
+                baseline_events = store.prediction_window(
+                    model_id=payload.model_id,
+                    model_version=incumbent_run["model_version"],
+                    start=incumbent_run["window_start"],
+                    end=incumbent_run["window_end"],
+                    labels_as_of=incumbent_run["labels_as_of"],
+                )
+                candidate_events = store.prediction_window(
+                    model_id=payload.model_id,
+                    model_version=candidate_run["model_version"],
+                    start=candidate_run["window_start"],
+                    end=candidate_run["window_end"],
+                    labels_as_of=candidate_run["labels_as_of"],
+                )
+
+                def index_cohort(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
+                    indexed: dict[str, dict[str, Any]] = {}
+                    for event in events:
+                        if event.get("label") is None:
+                            continue
+                        member = event.get("cohort_member_fingerprint")
+                        if (
+                            not isinstance(member, str) or not member.startswith("sha256:")
+                            or member in indexed
+                        ):
+                            return None
+                        indexed[member] = event
+                    return indexed
+
+                baseline_by_member = index_cohort(baseline_events)
+                candidate_by_member = index_cohort(candidate_events)
+                if (
+                    baseline_by_member is None or candidate_by_member is None
+                    or not baseline_by_member
+                    or set(baseline_by_member) != set(candidate_by_member)
+                    or len(baseline_by_member) < payload.minimum_sample_size
+                ):
+                    result = ValidationResult(
+                        "inconclusive",
+                        tuple(dict.fromkeys((
+                            *result.reasons,
+                            "paired_cohort_members_missing_duplicated_or_mismatched",
+                        ))),
+                        result.comparisons,
+                    )
+                else:
+                    members = sorted(baseline_by_member)
+                    seed = int.from_bytes(
+                        hashlib.sha256(
+                            (payload.incumbent_run_id + "\\0" + payload.candidate_run_id).encode()
+                        ).digest()[:8],
+                        "big",
+                    )
+                    if metric_name == "accuracy":
+                        baseline_values = [
+                            int(baseline_by_member[member]["prediction"] == baseline_by_member[member]["label"])
+                            for member in members
+                        ]
+                        candidate_values = [
+                            int(candidate_by_member[member]["prediction"] == candidate_by_member[member]["label"])
+                            for member in members
+                        ]
+                        paired = compare_paired_accuracy(
+                            baseline_values, candidate_values,
+                            confidence=payload.confidence,
+                            resamples=payload.bootstrap_resamples, seed=seed,
+                        )
+                        tolerance = constraints[metric_name].max_regression
+                        confirmed = paired.upper < -tolerance
+                        uncertain = paired.lower < -tolerance <= paired.upper
+                    else:
+                        baseline_values = []
+                        candidate_values = []
+                        invalid_pair = False
+                        for member in members:
+                            old_prediction = baseline_by_member[member]["prediction"]
+                            old_label = baseline_by_member[member]["label"]
+                            new_prediction = candidate_by_member[member]["prediction"]
+                            new_label = candidate_by_member[member]["label"]
+                            if any(
+                                isinstance(value, bool) or not isinstance(value, (int, float))
+                                or not isfinite(float(value))
+                                for value in (old_prediction, old_label, new_prediction, new_label)
+                            ):
+                                invalid_pair = True
+                                break
+                            baseline_values.append(abs(float(old_prediction) - float(old_label)))
+                            candidate_values.append(abs(float(new_prediction) - float(new_label)))
+                        if invalid_pair:
+                            result = ValidationResult(
+                                "inconclusive",
+                                tuple(dict.fromkeys((*result.reasons, "paired_regression_values_invalid"))),
+                                result.comparisons,
+                            )
+                            paired = None
+                        else:
+                            paired = compare_paired_mae(
+                                baseline_values, candidate_values,
+                                confidence=payload.confidence,
+                                resamples=payload.bootstrap_resamples, seed=seed,
+                            )
+                        tolerance = constraints[metric_name].max_regression
+                        confirmed = paired is not None and paired.lower > tolerance
+                        uncertain = paired is not None and paired.lower <= tolerance < paired.upper
+                    if paired is not None:
+                        paired_comparisons = {
+                            key: dict(value) for key, value in result.comparisons.items()
+                        }
+                        paired_comparisons[metric_name].update({
+                            "paired_difference": paired.difference,
+                            "confidence_lower": paired.lower,
+                            "confidence_upper": paired.upper,
+                            "confidence": paired.confidence,
+                            "paired_sample_count": float(len(members)),
+                            "bootstrap_resamples": float(payload.bootstrap_resamples),
+                            "method": paired.method,
+                        })
+                        reasons = list(result.reasons)
+                        status = result.status
+                        if confirmed:
+                            reasons.append(f"statistically_confirmed_regression:{metric_name}")
+                            status = "rejected"
+                        elif uncertain:
+                            reasons.append(f"statistical_uncertainty_overlaps_regression_tolerance:{metric_name}")
+                            status = "inconclusive"
+                        result = ValidationResult(
+                            status, tuple(dict.fromkeys(reasons)), paired_comparisons,
+                        )
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, status=result.status,
