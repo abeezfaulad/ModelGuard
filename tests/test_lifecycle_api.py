@@ -220,7 +220,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     )
     assert profile.status_code == 201
 
-    def add_window(window_id, start_date, end_date, labels, predictions):
+    def add_window(window_id, start_date, end_date, labels, predictions, bound=True):
         start = f"{start_date}T00:00:00Z"
         end = f"{end_date}T00:00:00Z"
         for index, (prediction, label) in enumerate(zip(predictions, labels)):
@@ -231,8 +231,10 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
                 "model_id": "risk", "model_version": "1",
                 "prediction_id": f"{window_id}-prediction-{index}",
                 "occurred_at": occurred, "prediction": prediction,
-                "confidence": 0.8, "evaluation_contract_id": "eval-v1",
+                "confidence": 0.8,
             }
+            if bound:
+                event["evaluation_contract_id"] = "eval-v1"
             accepted = client.post("/api/v1/predictions", headers=headers, json=event)
             assert accepted.status_code == 200
             attached = client.post("/api/v1/labels", headers=headers, json={
@@ -347,6 +349,18 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     denied_insufficient = authorize("inv-insufficient", "train-insufficient")
     assert denied_insufficient.status_code == 201
     assert denied_insufficient.json()["status"] == "denied"
+
+    # A fully labeled but unbound legacy window cannot support retraining.
+    unbound_window = add_window(
+        "unbound", "2026-12-15", "2026-12-16",
+        labels=[0, 1, 0, 1], predictions=[1, 0, 1, 0], bound=False,
+    )
+    unbound = evaluate("inv-unbound", unbound_window, baseline)
+    assert unbound["evidence"]["evaluation_contract"]["status"] == "coverage_missing_or_mixed"
+    assert unbound["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
+    denied_unbound = authorize("inv-unbound", "train-unbound")
+    assert denied_unbound.status_code == 422
+    assert "registered evaluation contract" in denied_unbound.json()["detail"]
 
     assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
