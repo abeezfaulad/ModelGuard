@@ -73,6 +73,17 @@ class EvaluationContractIn(BaseModel):
     contract: dict[str, Any]
 
 
+class EvaluationRunIn(BaseModel):
+    run_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    contract_id: str = Field(min_length=1, max_length=200)
+    performance_kind: str
+    window_start: str = Field(min_length=1, max_length=64)
+    window_end: str = Field(min_length=1, max_length=64)
+    labels_as_of: str = Field(min_length=1, max_length=64)
+    minimum_sample_size: int = Field(default=30, ge=1, le=100000)
+
+
 class PredictionIn(BaseModel):
     event_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
@@ -591,6 +602,112 @@ def create_app(
             "registered": True, "inserted": result["inserted"],
             "model_id": model_id, "contract_id": result["contract_id"],
             "fingerprint": result["fingerprint"],
+        }
+
+    @app.post("/api/v1/models/{model_id}/evaluation-runs", status_code=201)
+    def create_evaluation_run(
+        model_id: str, payload: EvaluationRunIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="monitor:write",
+            model_id=model_id,
+        )
+        try:
+            contract_record = store.get_evaluation_contract(
+                workspace_id=principal.workspace_id, model_id=model_id,
+                contract_id=payload.contract_id,
+            )
+            if contract_record is None:
+                raise HTTPException(status_code=404, detail="registered evaluation contract not found")
+            contract = contract_record["contract"]
+            expected_task = (
+                ("binary_classification", "accuracy")
+                if payload.performance_kind == "classification"
+                else ("regression", "mae")
+                if payload.performance_kind == "regression"
+                else None
+            )
+            declared_task = (contract["task"]["kind"], contract["task"]["metric"])
+            if expected_task is None or declared_task != expected_task:
+                raise HTTPException(status_code=422, detail="evaluation contract task does not match performance_kind")
+            events = store.prediction_window(
+                model_id=model_id, model_version=payload.model_version,
+                start=payload.window_start, end=payload.window_end,
+                labels_as_of=payload.labels_as_of,
+            )
+            if not events:
+                raise HTTPException(status_code=422, detail="evaluation window contains no predictions")
+            if any(event["contract_fingerprint"] != contract_record["fingerprint"] for event in events):
+                raise HTTPException(
+                    status_code=422,
+                    detail="evaluation window must be fully bound to exactly the registered contract",
+                )
+            labeled = [event for event in events if event["label"] is not None]
+            if len(labeled) < payload.minimum_sample_size:
+                raise HTTPException(status_code=422, detail="insufficient labeled samples for evaluation run")
+            if payload.performance_kind == "classification":
+                values = [event["label"] for event in labeled] + [event["prediction"] for event in labeled]
+                if any(type(value) is not int or value not in {0, 1} for value in values):
+                    raise HTTPException(status_code=422, detail="classification evaluation requires binary integer labels and predictions")
+                metric_name = "accuracy"
+                metrics = {"accuracy": sum(
+                    event["label"] == event["prediction"] for event in labeled
+                ) / len(labeled)}
+            else:
+                pairs = [(event["label"], event["prediction"]) for event in labeled]
+                if any(
+                    isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
+                    for pair in pairs for value in pair
+                ):
+                    raise HTTPException(status_code=422, detail="regression evaluation requires finite numeric labels and predictions")
+                from modelguard.monitoring.performance import regression_metrics
+                measured = regression_metrics(
+                    [event["label"] for event in labeled],
+                    [event["prediction"] for event in labeled],
+                )
+                metric_name = "mae"
+                metrics = {"mae": measured.mae}
+            snapshot = [
+                {
+                    "event_id": event["event_id"],
+                    "prediction_id": event["prediction_id"],
+                    "occurred_at": event["occurred_at"],
+                    "label_revision": event["label_revision"],
+                    "label_observed_at": event["label_observed_at"],
+                    "contract_fingerprint": event["contract_fingerprint"],
+                }
+                for event in labeled
+            ]
+            snapshot_json = json.dumps(
+                snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
+            snapshot_fingerprint = "sha256:" + hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
+            inserted = store.record_evaluation_run(
+                workspace_id=principal.workspace_id, run_id=payload.run_id,
+                model_id=model_id, model_version=payload.model_version,
+                contract_fingerprint=contract_record["fingerprint"],
+                performance_kind=payload.performance_kind, metric_name=metric_name,
+                window_start=payload.window_start, window_end=payload.window_end,
+                labels_as_of=payload.labels_as_of, sample_count=len(labeled),
+                metrics=metrics, snapshot_fingerprint=snapshot_fingerprint,
+                created_at=_now(), created_by=principal.credential_id,
+            )
+        except HTTPException:
+            raise
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        run = store.get_evaluation_run(
+            workspace_id=principal.workspace_id, run_id=payload.run_id,
+        )
+        return {
+            "created": True, "inserted": inserted,
+            "run": run,
         }
 
     @app.get("/api/v1/models")
