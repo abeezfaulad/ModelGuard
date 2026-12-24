@@ -163,6 +163,7 @@ class EvidenceInvestigationIn(BaseModel):
     policy_id: str = Field(min_length=1, max_length=100)
     policy_version: str = Field(min_length=1, max_length=100)
     profile_id: str = Field(min_length=1, max_length=200)
+    contract_id: str = Field(min_length=1, max_length=200)
     performance_kind: str
     window_start: str = Field(min_length=1, max_length=64)
     window_end: str = Field(min_length=1, max_length=64)
