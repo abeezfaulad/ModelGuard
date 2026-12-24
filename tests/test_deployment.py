@@ -127,3 +127,42 @@ def test_canary_evidence_is_immutable_after_recording(tmp_path):
             minimum_requests=100,maximum_error_rate=0.02,
             maximum_p95_latency_ms=200,maximum_regression=0.05,
         )
+
+def test_local_promotion_requires_signed_canary_and_trusted_run_ids(tmp_path):
+    artifact = tmp_path / "candidate.bin"
+    artifact.write_bytes(b"candidate")
+    controller = DeploymentController(tmp_path / "signed-deployment")
+    controller.register_artifact("workspace-model", "v2", artifact)
+    controller.record_verified_candidate_validation(
+        "workspace-model", "v2", status="approved", reasons=(),
+        comparisons={"accuracy": {"incumbent": 0.5, "candidate": 1.0}},
+        evidence_refs=("incumbent-run", "candidate-run"), validated_by="validator",
+    )
+    controller.record_canary(
+        "workspace-model", "v2", deployment_id="unsigned-canary", checked_by="monitor",
+        requests=200, errors=0, p95_latency_ms=50, regression=0,
+        minimum_requests=100, maximum_error_rate=0.02,
+        maximum_p95_latency_ms=200, maximum_regression=0.05,
+    )
+    with pytest.raises(DeploymentError, match="signed canary telemetry"):
+        controller.approve_candidate(
+            "workspace-model", "v2", canary_deployment_id="unsigned-canary",
+            approved_by="release-manager", reason="candidate reviewed",
+        )
+
+    controller.record_canary(
+        "workspace-model", "v2", deployment_id="signed-canary", checked_by="monitor",
+        requests=200, errors=0, p95_latency_ms=50, regression=0,
+        minimum_requests=100, maximum_error_rate=0.02,
+        maximum_p95_latency_ms=200, maximum_regression=0.05,
+        attestation_fingerprint="sha256:" + "c" * 64,
+        window_start="2026-12-11T00:00:00Z",
+        window_end="2026-12-11T01:00:00Z",
+    )
+    approval = controller.approve_candidate(
+        "workspace-model", "v2", canary_deployment_id="signed-canary",
+        approved_by="release-manager", reason="trusted evaluation and canary passed",
+    )
+    promoted = controller.promote("workspace-model", "v2", approval_id=approval)
+    assert promoted["current_version"] == "v2"
+    assert promoted["rollback_version"] is None
