@@ -2024,6 +2024,7 @@ def create_app(
                 comparable_fields = (
                     "model_id", "contract_fingerprint", "performance_kind", "metric_name",
                     "window_start", "window_end", "labels_as_of",
+                    "snapshot_fingerprint",
                 )
                 mismatched = (
                     incumbent_run["model_id"] != payload.model_id
@@ -2079,6 +2080,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
                 "reasons": result.reasons, "comparisons": result.comparisons,
+                "evaluation_run_ids": list(evidence_refs),
                 "deployment_authorized": False}
 
     @app.post("/api/v1/lifecycle/canary/check", status_code=201)
