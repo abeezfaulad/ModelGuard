@@ -1730,6 +1730,26 @@ class SQLiteEventStore:
                 raise
         return inserted, queued
 
+    def get_investigation(
+        self, *, investigation_id: str, model_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT investigation_id, created_at, window_start, window_end, status, "
+                "rationale, evidence_json FROM investigations "
+                "WHERE investigation_id=? AND model_id=?",
+                (investigation_id, model_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "investigation_id": row["investigation_id"],
+            "created_at": row["created_at"],
+            "window": {"start": row["window_start"], "end": row["window_end"]},
+            "status": row["status"], "rationale": row["rationale"],
+            "evidence": json.loads(row["evidence_json"]),
+        }
+
     def list_investigations(
         self, *, model_id: str, model_version: str,
     ) -> list[dict[str, Any]]:
