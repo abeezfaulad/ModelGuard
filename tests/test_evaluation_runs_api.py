@@ -89,16 +89,13 @@ def _ingest_window(
 
 def _create_run(client, headers, run_id, version="incumbent", execution_attestation=None):
     body = {
-        "/api/v1/models/risk/evaluation-runs",
-        headers=headers,
-        json={
-            "run_id": run_id, "model_version": version, "contract_id": "eval-v1",
-            "performance_kind": "classification",
-            "window_start": "2026-12-11T00:00:00Z",
-            "window_end": "2026-12-12T00:00:00Z",
-            "labels_as_of": "2026-12-13T00:00:00Z",
-            "minimum_sample_size": 4,
-        }
+        "run_id": run_id, "model_version": version, "contract_id": "eval-v1",
+        "performance_kind": "classification",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "labels_as_of": "2026-12-13T00:00:00Z",
+        "minimum_sample_size": 4,
+    }
     if execution_attestation is not None:
         body["execution_attestation"] = execution_attestation
     return client.post(
@@ -107,8 +104,7 @@ def _create_run(client, headers, run_id, version="incumbent", execution_attestat
         json=body,
     )
 
-
-def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohort_members):
+def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohort_members, monkeypatch):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from modelguard.attestation import canonical_attestation_message
@@ -161,10 +157,9 @@ def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohor
         encoding=serialization.Encoding.Raw,
         format=serialization.PublicFormat.Raw,
     )
-    import os
-    os.environ["MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON"] = json.dumps({
+    monkeypatch.setenv("MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON", json.dumps({
         "default": {"test-evaluator": base64.b64encode(public_key).decode("ascii")}
-    })
+    }))
     signature = base64.b64encode(
         private_key.sign(canonical_attestation_message(fields))
     ).decode("ascii")
@@ -337,7 +332,7 @@ def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path,
 
     incumbent_attestation = _trusted_attestation(
         client, contract_fingerprint=contract_fingerprint,
-        run_id="attested-incumbent", version="incumbent", cohort_members=members,
+        run_id="attested-incumbent", version="incumbent", cohort_members=members, monkeypatch=monkeypatch,
     )
     incumbent = _create_run(
         client, headers, "attested-incumbent", execution_attestation=incumbent_attestation,
@@ -348,7 +343,7 @@ def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path,
 
     candidate_attestation = _trusted_attestation(
         client, contract_fingerprint=contract_fingerprint,
-        run_id="attested-candidate", version="candidate", cohort_members=members,
+        run_id="attested-candidate", version="candidate", cohort_members=members, monkeypatch=monkeypatch,
     )
     candidate = _create_run(
         client, headers, "attested-candidate", version="candidate",
@@ -380,7 +375,7 @@ def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path,
     _ingest_window(client, headers, cohort_member_fingerprints=members)
     attestation = _trusted_attestation(
         client, contract_fingerprint=contract_fingerprint,
-        run_id="tampered-run", version="incumbent", cohort_members=members,
+        run_id="tampered-run", version="incumbent", cohort_members=members, monkeypatch=monkeypatch,
     )
     attestation["signature"] = base64.b64encode(b"x" * 64).decode("ascii")
     response = _create_run(
