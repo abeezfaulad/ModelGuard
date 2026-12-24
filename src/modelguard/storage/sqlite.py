@@ -950,6 +950,120 @@ class SQLiteEventStore:
             "created_by": row["created_by"],
         }
 
+    def record_evaluation_run(
+        self, *, workspace_id: str, run_id: str, model_id: str, model_version: str,
+        contract_fingerprint: str, performance_kind: str, metric_name: str,
+        window_start: str, window_end: str, labels_as_of: str, sample_count: int,
+        metrics: dict[str, Any], snapshot_fingerprint: str, created_at: str,
+        created_by: str,
+    ) -> bool:
+        """Persist an immutable evaluation result recomputed from stored prediction/label events."""
+        identity = (workspace_id, run_id, model_id, model_version, performance_kind,
+                    metric_name, created_by)
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 200
+               for value in identity):
+            raise ValueError("evaluation run identity fields must be non-empty bounded strings")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", run_id):
+            raise ValueError("run_id must be a safe opaque identifier")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", contract_fingerprint):
+            raise ValueError("invalid contract fingerprint")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", snapshot_fingerprint):
+            raise ValueError("invalid snapshot fingerprint")
+        if type(sample_count) is not int or sample_count < 1:
+            raise ValueError("sample_count must be a positive integer")
+        if performance_kind not in {"classification", "regression"}:
+            raise ValueError("unsupported performance_kind")
+        if metric_name != ("accuracy" if performance_kind == "classification" else "mae"):
+            raise ValueError("metric_name does not match performance_kind")
+        start_dt = self._parse_timestamp(window_start)
+        end_dt = self._parse_timestamp(window_end)
+        as_of_dt = self._parse_timestamp(labels_as_of)
+        self._parse_timestamp(created_at)
+        if start_dt >= end_dt or as_of_dt < end_dt:
+            raise ValueError("invalid evaluation run window or label cutoff")
+        metrics_json = self._json(metrics)
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            owner = self._connection.execute(
+                "SELECT workspace_id FROM models WHERE model_id = ?", (model_id,),
+            ).fetchone()
+            if owner is None or owner["workspace_id"] != workspace_id:
+                raise LookupError("model not found in workspace")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version not found")
+            contract = self._connection.execute(
+                "SELECT 1 FROM evaluation_contracts WHERE workspace_id = ? AND model_id = ? AND fingerprint = ?",
+                (workspace_id, model_id, contract_fingerprint),
+            ).fetchone()
+            if contract is None:
+                raise LookupError("registered evaluation contract not found")
+            values = (
+                model_id, model_version, contract_fingerprint, performance_kind,
+                metric_name, window_start, window_end, labels_as_of, sample_count,
+                metrics_json, snapshot_fingerprint, created_at, created_by,
+            )
+            existing = self._connection.execute(
+                "SELECT model_id, model_version, contract_fingerprint, performance_kind, "
+                "metric_name, window_start, window_end, labels_as_of, sample_count, "
+                "metrics_json, snapshot_fingerprint, created_at, created_by "
+                "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
+                (workspace_id, run_id),
+            ).fetchone()
+            if existing is not None:
+                if tuple(existing) == values:
+                    return False
+                raise RegistryConflictError("evaluation run identity is immutable and already exists")
+            self._connection.execute(
+                "INSERT INTO evaluation_runs "
+                "(workspace_id, run_id, model_id, model_version, contract_fingerprint, "
+                "performance_kind, metric_name, window_start, window_end, labels_as_of, "
+                "sample_count, metrics_json, snapshot_fingerprint, created_at, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (workspace_id, run_id, *values),
+            )
+            self._append_security_audit_event_locked(
+                workspace_id=workspace_id, occurred_at=created_at,
+                actor_credential_id=created_by, action="evaluation_run.recorded",
+                target_id=f"{model_id}:{run_id}",
+                details={
+                    "model_version": model_version,
+                    "contract_fingerprint": contract_fingerprint,
+                    "performance_kind": performance_kind,
+                    "metric_name": metric_name,
+                    "sample_count": sample_count,
+                    "snapshot_fingerprint": snapshot_fingerprint,
+                },
+            )
+        return True
+
+    def get_evaluation_run(
+        self, *, workspace_id: str, run_id: str,
+    ) -> dict[str, Any] | None:
+        """Fetch one immutable evaluation run from its owning workspace."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT run_id, model_id, model_version, contract_fingerprint, "
+                "performance_kind, metric_name, window_start, window_end, labels_as_of, "
+                "sample_count, metrics_json, snapshot_fingerprint, created_at, created_by "
+                "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
+                (workspace_id, run_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "run_id": row["run_id"], "model_id": row["model_id"],
+            "model_version": row["model_version"],
+            "contract_fingerprint": row["contract_fingerprint"],
+            "performance_kind": row["performance_kind"], "metric_name": row["metric_name"],
+            "window_start": row["window_start"], "window_end": row["window_end"],
+            "labels_as_of": row["labels_as_of"], "sample_count": row["sample_count"],
+            "metrics": json.loads(row["metrics_json"]),
+            "snapshot_fingerprint": row["snapshot_fingerprint"],
+            "created_at": row["created_at"], "created_by": row["created_by"],
+            "provenance": "server_recomputed_from_persisted_prediction_label_events",
+            "contract_execution_verified": False,
+        }
+
     def register_model_version(
         self, *, model_id: str, version: str, created_at: str,
         metadata: dict[str, Any] | None = None,
