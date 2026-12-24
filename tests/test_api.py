@@ -1088,7 +1088,8 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     common = {
         "model_id": "fraud", "model_version": "1",
         "policy_id": "conservative", "policy_version": "1",
-        "profile_id": "baseline", "performance_kind": "classification",
+        "profile_id": "baseline", "contract_id": "eval-v1",
+        "performance_kind": "classification",
         "window_start": "2026-12-11T00:00:00Z",
         "window_end": "2026-12-12T00:00:00Z",
         "labels_as_of": "2026-12-13T00:00:00Z",
