@@ -123,6 +123,34 @@ class SQLiteEventStore:
             CREATE TRIGGER IF NOT EXISTS evaluation_contracts_no_delete
                 BEFORE DELETE ON evaluation_contracts
                 BEGIN SELECT RAISE(ABORT, 'evaluation contracts are immutable'); END;
+            CREATE TABLE IF NOT EXISTS evaluation_runs (
+                workspace_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                contract_fingerprint TEXT NOT NULL,
+                performance_kind TEXT NOT NULL,
+                metric_name TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                labels_as_of TEXT NOT NULL,
+                sample_count INTEGER NOT NULL CHECK(sample_count > 0),
+                metrics_json TEXT NOT NULL,
+                snapshot_fingerprint TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                PRIMARY KEY(workspace_id, run_id),
+                FOREIGN KEY(workspace_id, model_id, contract_fingerprint)
+                    REFERENCES evaluation_contracts(workspace_id, model_id, fingerprint),
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
+            CREATE TRIGGER IF NOT EXISTS evaluation_runs_no_update
+                BEFORE UPDATE ON evaluation_runs
+                BEGIN SELECT RAISE(ABORT, 'evaluation runs are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS evaluation_runs_no_delete
+                BEFORE DELETE ON evaluation_runs
+                BEGIN SELECT RAISE(ABORT, 'evaluation runs are immutable'); END;
             CREATE TABLE IF NOT EXISTS prediction_events (
                 event_id TEXT PRIMARY KEY,
                 model_id TEXT NOT NULL,
