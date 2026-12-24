@@ -1,3 +1,4 @@
+import sqlite3
 import pytest
 
 from modelguard.storage.sqlite import EventConflictError, SQLiteEventStore
