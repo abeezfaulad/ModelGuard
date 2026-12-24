@@ -16,7 +16,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [ ] Feature schema registry and automated feature extraction from external adapters.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
-- [x] Historical prediction windows and delayed-label cutoffs; broader uncertainty calibration and multiple-window controls remain open.
+- [x] Historical prediction windows and delayed-label cutoffs; initial independent-window accuracy and MAE uncertainty comparison primitives are implemented, while API integration, temporal/cluster-aware inference, calibration and multiple-window controls remain open.
 - [x] Delayed-label association, revision/correction history, and as-of evaluation semantics.
 - [x] Binary classification and regression window metrics with delayed-label cutoffs.
 - [x] Predicted-class confidence reliability (ECE/Brier); positive-class probability-vector calibration remains open.
@@ -46,7 +46,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
-- [ ] Candidate-vs-incumbent evaluation on comparable populations with statistical uncertainty, guardrails and schema compatibility checks.
+- [ ] Candidate-vs-incumbent evaluation on comparable populations with statistical uncertainty, guardrails and schema compatibility checks; initial independent-window accuracy/MAE interval primitives exist but are not yet wired into candidate validation.
 - [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
 - [x] Candidate validation with metric constraints and minimum-sample sufficiency; passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
