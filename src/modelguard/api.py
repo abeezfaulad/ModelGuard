@@ -74,6 +74,13 @@ class EvaluationContractIn(BaseModel):
     contract: dict[str, Any]
 
 
+class ExecutionAttestationIn(BaseModel):
+    key_id: str = Field(min_length=1, max_length=128)
+    signature: str = Field(min_length=1, max_length=128)
+    evaluator_version: str = Field(min_length=1, max_length=128)
+    evaluator_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
 class EvaluationRunIn(BaseModel):
     run_id: str = Field(min_length=1, max_length=200)
     model_version: str = Field(min_length=1, max_length=100)
@@ -83,6 +90,7 @@ class EvaluationRunIn(BaseModel):
     window_end: str = Field(min_length=1, max_length=64)
     labels_as_of: str = Field(min_length=1, max_length=64)
     minimum_sample_size: int = Field(default=30, ge=1, le=100000)
+    execution_attestation: ExecutionAttestationIn | None = None
 
 
 class PredictionIn(BaseModel):
@@ -702,6 +710,39 @@ def create_app(
                 cohort_fingerprint = "sha256:" + hashlib.sha256(
                     cohort_json.encode("utf-8")
                 ).hexdigest()
+            attestation_key_id = None
+            attestation_fingerprint = None
+            if payload.execution_attestation is not None:
+                from modelguard.attestation import verify_evaluation_attestation
+                attestation = payload.execution_attestation
+                signed_fields = {
+                    "schema_version": 1,
+                    "workspace_id": principal.workspace_id,
+                    "model_id": model_id,
+                    "model_version": payload.model_version,
+                    "run_id": payload.run_id,
+                    "contract_fingerprint": contract_record["fingerprint"],
+                    "performance_kind": payload.performance_kind,
+                    "window_start": payload.window_start,
+                    "window_end": payload.window_end,
+                    "labels_as_of": payload.labels_as_of,
+                    "sample_count": len(labeled),
+                    "snapshot_fingerprint": snapshot_fingerprint,
+                    "cohort_fingerprint": cohort_fingerprint,
+                    "evaluator_version": attestation.evaluator_version,
+                    "evaluator_image_digest": attestation.evaluator_image_digest,
+                }
+                try:
+                    attestation_fingerprint = verify_evaluation_attestation(
+                        workspace_id=principal.workspace_id,
+                        key_id=attestation.key_id,
+                        signature=attestation.signature,
+                        fields=signed_fields,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                attestation_key_id = attestation.key_id
+
             inserted = store.record_evaluation_run(
                 workspace_id=principal.workspace_id, run_id=payload.run_id,
                 model_id=model_id, model_version=payload.model_version,
@@ -712,6 +753,8 @@ def create_app(
                 metrics=metrics, snapshot_fingerprint=snapshot_fingerprint,
                 created_at=_now(), created_by=principal.credential_id,
                 cohort_fingerprint=cohort_fingerprint,
+                attestation_key_id=attestation_key_id,
+                attestation_fingerprint=attestation_fingerprint,
             )
         except HTTPException:
             raise
@@ -2078,18 +2121,25 @@ def create_app(
                     minimum_sample_size=payload.minimum_sample_size,
                     baseline_sample_size=payload.baseline_sample_size,
                 )
-            # The persisted run path proves server-side metric recomputation and
-            # identical declared contracts/windows. It still cannot attest that
-            # client preprocessing actually executed as the contract declares.
-            result = ValidationResult(
-                "inconclusive",
-                tuple(dict.fromkeys((
-                    *result.reasons,
-                    "cohort_identity_caller_declared_unverified",
-                    "evaluation_execution_provenance_unverified",
-                ))),
-                result.comparisons,
-            )
+            # Candidate eligibility requires two independently signed execution
+            # attestations from operator-provisioned evaluator keys. Caller-supplied
+            # metric payloads and unsigned runs can never pass this trust gate.
+            trusted_runs = (
+                incumbent_run is not None and candidate_run is not None
+                and incumbent_run["execution_attestation_verified"] is True
+                and candidate_run["execution_attestation_verified"] is True
+                and incumbent_run["cohort_identity_verified"] is True
+                and candidate_run["cohort_identity_verified"] is True
+            ) if evidence_refs else False
+            if not trusted_runs:
+                result = ValidationResult(
+                    "inconclusive",
+                    tuple(dict.fromkeys((
+                        *result.reasons,
+                        "trusted_execution_attestation_required",
+                    ))),
+                    result.comparisons,
+                )
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, status=result.status,
