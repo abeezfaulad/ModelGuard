@@ -137,6 +137,7 @@ class SQLiteEventStore:
                 sample_count INTEGER NOT NULL CHECK(sample_count > 0),
                 metrics_json TEXT NOT NULL,
                 snapshot_fingerprint TEXT NOT NULL,
+                cohort_fingerprint TEXT,
                 created_at TEXT NOT NULL,
                 created_by TEXT NOT NULL,
                 PRIMARY KEY(workspace_id, run_id),
@@ -160,6 +161,7 @@ class SQLiteEventStore:
                 prediction_json TEXT NOT NULL,
                 confidence REAL,
                 contract_fingerprint TEXT,
+                cohort_member_fingerprint TEXT,
                 UNIQUE(model_id, prediction_id),
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
@@ -324,6 +326,17 @@ class SQLiteEventStore:
             if "contract_fingerprint" not in event_columns:
                 self._connection.execute(
                     "ALTER TABLE prediction_events ADD COLUMN contract_fingerprint TEXT"
+                )
+            if "cohort_member_fingerprint" not in event_columns:
+                self._connection.execute(
+                    "ALTER TABLE prediction_events ADD COLUMN cohort_member_fingerprint TEXT"
+                )
+            run_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(evaluation_runs)")
+            }
+            if "cohort_fingerprint" not in run_columns:
+                self._connection.execute(
+                    "ALTER TABLE evaluation_runs ADD COLUMN cohort_fingerprint TEXT"
                 )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
