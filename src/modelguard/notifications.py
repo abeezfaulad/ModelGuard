@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import socket
+import ssl
 import sqlite3
 import time
 import urllib.error
@@ -24,6 +25,31 @@ def now():
 
 class NotificationConfigurationError(ValueError):
     pass
+
+
+class WebhookResponseTooLargeError(RuntimeError):
+    """Raised when a webhook response exceeds the bounded read limit."""
+
+
+def safe_transport_error_category(error: BaseException) -> str:
+    """Return a bounded diagnostic code without serializing exception details."""
+    while isinstance(error, urllib.error.URLError) and error.reason is not None:
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return "dns_resolution_failed"
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "tls_verification_failed"
+    if isinstance(error, ssl.SSLError):
+        return "tls_handshake_failed"
+    if isinstance(error, ConnectionRefusedError):
+        return "connection_refused"
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return "connection_timeout"
+    if isinstance(error, WebhookResponseTooLargeError):
+        return "response_size_exceeded"
+    if isinstance(error, ConnectionError):
+        return "connection_failed"
+    return "internal_delivery_error"
 
 class NotificationService:
     def __init__(self, database, encryption_key=None, allowed_hosts=None):
@@ -81,8 +107,11 @@ class NotificationService:
 
     def validate_url(self, url):
         parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.port not in (None,443):
-            raise NotificationConfigurationError("endpoint must be HTTPS on port 443 without embedded credentials")
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or parsed.query or parsed.fragment):
+            raise NotificationConfigurationError(
+                "endpoint must be HTTPS on port 443 without embedded credentials, query, or fragment"
+            )
         host = parsed.hostname.lower().rstrip(".")
         if host not in self.allowed_hosts:
             raise NotificationConfigurationError("webhook host is not in MODELGUARD_WEBHOOK_ALLOWED_HOSTS")
@@ -125,7 +154,14 @@ class NotificationService:
             max_attempts,backoff_seconds,created_at,updated_at FROM notification_destinations
             WHERE workspace_id=? AND secret_ciphertext<>'' ORDER BY created_at""",
             (workspace_id,)).fetchall()
-        return [dict(x) for x in rows]
+        destinations = []
+        for row in rows:
+            item = dict(row)
+            parsed = urlsplit(item["endpoint_url"])
+            # Paths may contain provider tokens. Expose only the non-sensitive origin.
+            item["endpoint_url"] = f"{parsed.scheme}://{parsed.hostname}"
+            destinations.append(item)
+        return destinations
 
     def update_destination(self, workspace_id, destination_id, enabled, minimum_severity, max_attempts, backoff_seconds):
         if type(enabled) is not bool or minimum_severity not in ("warning","degraded"):
@@ -203,7 +239,7 @@ class NotificationService:
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
         try:
             with opener.open(req,timeout=8) as response:
-                if len(response.read(4097))>4096: raise RuntimeError("response size limit exceeded")
+                if len(response.read(4097))>4096: raise WebhookResponseTooLargeError("webhook response exceeded the configured limit")
                 return response.status,response.headers.get("X-Request-Id") or response.headers.get("X-Delivery-Id")
         except urllib.error.HTTPError as exc:
             return exc.code,None
@@ -248,9 +284,8 @@ class NotificationService:
                     counts["failed" if terminal else "retried"]+=1
             except Exception as exc:
                 terminal=row["attempt_count"]+1>=row["max_attempts"]
-                msg=str(exc)
-                safe=msg[:200] if "http" not in msg.lower() else "webhook delivery failed"
-                self._finish(row,False,None,None,safe,terminal)
+                # Persist only a bounded code; never stringify exception details.
+                self._finish(row,False,None,None,safe_transport_error_category(exc),terminal)
                 counts["failed" if terminal else "retried"]+=1
         return counts
 
