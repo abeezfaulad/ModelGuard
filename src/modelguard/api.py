@@ -2298,6 +2298,9 @@ def create_app(
         )
         if not store.has_model_version(model_id=model_id, version=model_version):
             raise HTTPException(status_code=404, detail="model version not found")
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/octet-stream":
+            raise HTTPException(status_code=415, detail="artifact uploads require application/octet-stream")
         declared_length = request.headers.get("content-length")
         if declared_length is not None:
             try:
