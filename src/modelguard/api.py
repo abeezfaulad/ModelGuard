@@ -2346,7 +2346,7 @@ def create_app(
             digest = deployment_controller.register_artifact_bytes(
                 payload.model_id, payload.version, content, config=payload.config,
             )
-        except (ValueError, DeploymentError) as exc:
+        except (TypeError, ValueError, DeploymentError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "registered": True, "model_id": payload.model_id,
