@@ -400,6 +400,13 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
     assert state.status_code == 200
     assert state.json()["current"]["version"] == "2"
     assert "artifact_path" not in state.json()["current"]
+    deployment_audit = client.get(
+        "/api/v1/lifecycle/deployments/risk/audit", headers=headers,
+    )
+    assert deployment_audit.status_code == 200
+    assert {event["action"] for event in deployment_audit.json()["events"]} >= {
+        "validate", "canary", "approve", "promote",
+    }
 
 
 def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path):
