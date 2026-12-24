@@ -402,6 +402,18 @@ class DeploymentController:
             self.db.execute("INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)", (model_id,"rollback",current,target,approved_by,reason))
         return {"model_id": model_id, "current_version": target, "rollback_version": current}
 
+    def list_audit(self, model_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        model_id = self._valid(model_id, "model_id")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("audit limit must be between 1 and 500")
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id,model_id,action,from_version,to_version,actor,reason "
+                "FROM deployment_audit WHERE model_id=? ORDER BY id DESC LIMIT ?",
+                (model_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def current(self, model_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
