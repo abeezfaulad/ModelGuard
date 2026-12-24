@@ -1157,6 +1157,7 @@ class SQLiteEventStore:
         confidence: float | None = None,
         workspace_id: str = "default",
         evaluation_contract_id: str | None = None,
+        cohort_member_fingerprint: str | None = None,
     ) -> bool:
         """Insert a registered model event; unbound legacy events remain unknown."""
         required = (event_id, model_id, model_version, prediction_id, occurred_at)
@@ -1164,6 +1165,11 @@ class SQLiteEventStore:
             raise ValueError("event and model identifiers and timestamp must be non-empty strings")
         if confidence is not None and not 0.0 <= confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
+        if cohort_member_fingerprint is not None and (
+            not isinstance(cohort_member_fingerprint, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", cohort_member_fingerprint)
+        ):
+            raise ValueError("cohort_member_fingerprint must be a lowercase sha256 digest")
         payload = self._json(prediction)
         contract_fingerprint = None
         with self._lock:
@@ -1182,7 +1188,7 @@ class SQLiteEventStore:
             contract_fingerprint = contract["fingerprint"]
         values = (
             model_id, model_version, prediction_id, occurred_at, payload,
-            confidence, contract_fingerprint,
+            confidence, contract_fingerprint, cohort_member_fingerprint,
         )
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -1192,7 +1198,8 @@ class SQLiteEventStore:
             if existing is not None:
                 old = tuple(existing[key] for key in (
                     "model_id", "model_version", "prediction_id", "occurred_at",
-                    "prediction_json", "confidence", "contract_fingerprint"
+                    "prediction_json", "confidence", "contract_fingerprint",
+                    "cohort_member_fingerprint",
                 ))
                 if old == values:
                     return False
@@ -1211,8 +1218,8 @@ class SQLiteEventStore:
             self._connection.execute(
                 "INSERT INTO prediction_events "
                 "(event_id, model_id, model_version, prediction_id, occurred_at, "
-                "prediction_json, confidence, contract_fingerprint) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "prediction_json, confidence, contract_fingerprint, cohort_member_fingerprint) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, *values),
             )
         return True
@@ -1298,7 +1305,8 @@ class SQLiteEventStore:
             raise ValueError("labels_as_of must be at or after the window end")
         with self._lock:
             rows = self._connection.execute(
-                "SELECT event_id, prediction_id, occurred_at, prediction_json, confidence, contract_fingerprint "
+                "SELECT event_id, prediction_id, occurred_at, prediction_json, confidence, "
+                "contract_fingerprint, cohort_member_fingerprint "
                 "FROM prediction_events WHERE model_id = ? AND model_version = ?",
                 (model_id, model_version),
             ).fetchall()
@@ -1331,6 +1339,7 @@ class SQLiteEventStore:
                     "prediction": json.loads(row["prediction_json"]),
                     "confidence": row["confidence"],
                     "contract_fingerprint": row["contract_fingerprint"],
+                    "cohort_member_fingerprint": row["cohort_member_fingerprint"],
                     "label": json.loads(latest["label_json"]) if latest else None,
                     "label_observed_at": latest["observed_at"] if latest else None,
                     "label_source": latest["source"] if latest else None,
