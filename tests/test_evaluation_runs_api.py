@@ -7,12 +7,15 @@ import pytest
 TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
 
 
-def _client(database):
+def _client(database, *, rate_limit_requests=300):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from modelguard.api import create_app
-    return TestClient(create_app(str(database), api_key=TEST_API_KEY))
+    return TestClient(create_app(
+        str(database), api_key=TEST_API_KEY,
+        rate_limit_requests=rate_limit_requests,
+    ))
 
 
 def _contract():
@@ -455,7 +458,7 @@ def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path,
     assert "signature is invalid" in response.json()["detail"]
 
 def test_historical_comparison_requires_attested_runs_for_degradation_conclusion(tmp_path, monkeypatch):
-    client = _client(tmp_path / "attested-historical-comparison.db")
+    client = _client(tmp_path / "attested-historical-comparison.db", rate_limit_requests=1000)
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _setup(client, headers)
     _upload_model_artifact(client, headers, "incumbent")
