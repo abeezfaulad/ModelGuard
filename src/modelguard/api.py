@@ -94,6 +94,9 @@ class PredictionIn(BaseModel):
     prediction: Any
     confidence: float | None = Field(default=None, ge=0, le=1)
     evaluation_contract_id: str | None = Field(default=None, min_length=1, max_length=200)
+    cohort_member_fingerprint: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$",
+    )
 
 
 class LabelIn(BaseModel):
@@ -684,6 +687,7 @@ def create_app(
                     "prediction": event["prediction"],
                     "label": event["label"],
                     "contract_fingerprint": event["contract_fingerprint"],
+                    "cohort_member_fingerprint": event["cohort_member_fingerprint"],
                 }
                 for event in labeled
             ]
@@ -691,6 +695,13 @@ def create_app(
                 snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False,
             )
             snapshot_fingerprint = "sha256:" + hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
+            cohort_members = [event["cohort_member_fingerprint"] for event in labeled]
+            cohort_fingerprint = None
+            if all(member is not None for member in cohort_members):
+                cohort_json = json.dumps(sorted(cohort_members), separators=(",", ":"))
+                cohort_fingerprint = "sha256:" + hashlib.sha256(
+                    cohort_json.encode("utf-8")
+                ).hexdigest()
             inserted = store.record_evaluation_run(
                 workspace_id=principal.workspace_id, run_id=payload.run_id,
                 model_id=model_id, model_version=payload.model_version,
@@ -700,6 +711,7 @@ def create_app(
                 labels_as_of=payload.labels_as_of, sample_count=len(labeled),
                 metrics=metrics, snapshot_fingerprint=snapshot_fingerprint,
                 created_at=_now(), created_by=principal.credential_id,
+                cohort_fingerprint=cohort_fingerprint,
             )
         except HTTPException:
             raise
@@ -2026,12 +2038,14 @@ def create_app(
                 comparable_fields = (
                     "model_id", "contract_fingerprint", "performance_kind", "metric_name",
                     "window_start", "window_end", "labels_as_of",
-                    "snapshot_fingerprint",
+                    "cohort_fingerprint",
                 )
                 mismatched = (
                     incumbent_run["model_id"] != payload.model_id
                     or candidate_run["model_id"] != payload.model_id
                     or incumbent_run["model_version"] == candidate_run["model_version"]
+                    or incumbent_run["cohort_fingerprint"] is None
+                    or candidate_run["cohort_fingerprint"] is None
                     or any(incumbent_run[field] != candidate_run[field] for field in comparable_fields)
                 )
                 if mismatched:
@@ -2069,7 +2083,11 @@ def create_app(
             # client preprocessing actually executed as the contract declares.
             result = ValidationResult(
                 "inconclusive",
-                tuple(dict.fromkeys((*result.reasons, "evaluation_execution_provenance_unverified"))),
+                tuple(dict.fromkeys((
+                    *result.reasons,
+                    "cohort_identity_caller_declared_unverified",
+                    "evaluation_execution_provenance_unverified",
+                ))),
                 result.comparisons,
             )
             lifecycle_ledger.record_candidate_validation(
