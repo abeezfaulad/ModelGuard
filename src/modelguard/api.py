@@ -24,7 +24,7 @@ from modelguard.storage import SQLiteEventStore
 from modelguard.lifecycle import (
     CanaryPolicy, LifecycleLedger, LifecyclePolicyError, RetrainingPolicy,
 )
-from modelguard.validation import MetricConstraint, validate_candidate
+from modelguard.validation import MetricConstraint, ValidationResult, validate_candidate
 from modelguard.security import (
     Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
 )
@@ -213,12 +213,14 @@ class LifecycleApprovalIn(BaseModel):
 class CandidateValidationIn(BaseModel):
     candidate_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
-    incumbent_metrics: dict[str, float]
-    candidate_metrics: dict[str, float]
+    incumbent_run_id: str | None = Field(default=None, min_length=1, max_length=200)
+    candidate_run_id: str | None = Field(default=None, min_length=1, max_length=200)
+    incumbent_metrics: dict[str, float] | None = None
+    candidate_metrics: dict[str, float] | None = None
     constraints: dict[str, dict[str, Any]]
-    baseline_sample_size: int = Field(ge=0)
-    candidate_sample_size: int = Field(ge=0)
-    minimum_sample_size: int = Field(ge=1)
+    baseline_sample_size: int | None = Field(default=None, ge=0)
+    candidate_sample_size: int | None = Field(default=None, ge=0)
+    minimum_sample_size: int = Field(default=30, ge=1)
 
 
 class CanaryCheckIn(BaseModel):
@@ -1998,17 +2000,71 @@ def create_app(
                 name: MetricConstraint(**rule)
                 for name, rule in payload.constraints.items()
             }
-            # Aggregate metrics and sample counts are caller assertions, not
-            # server-attested evaluation executions. Until immutable run records
-            # bind both populations, contracts and metric outputs, this endpoint
-            # must never turn those assertions into candidate eligibility.
-            result = validate_candidate(
-                payload.incumbent_metrics, payload.candidate_metrics, constraints,
-                candidate_sample_size=payload.candidate_sample_size,
-                minimum_sample_size=payload.minimum_sample_size,
-                baseline_sample_size=payload.baseline_sample_size,
-            )
-            result = type(result)(
+            evidence_refs: tuple[str, ...] = ()
+            if payload.incumbent_run_id or payload.candidate_run_id:
+                if not payload.incumbent_run_id or not payload.candidate_run_id:
+                    raise HTTPException(status_code=422, detail="both evaluation run IDs are required")
+                if any(value is not None for value in (
+                    payload.incumbent_metrics, payload.candidate_metrics,
+                    payload.baseline_sample_size, payload.candidate_sample_size,
+                )):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="do not mix evaluation run IDs with caller-supplied metrics or sample counts",
+                    )
+                incumbent_run = store.get_evaluation_run(
+                    workspace_id=principal.workspace_id, run_id=payload.incumbent_run_id,
+                )
+                candidate_run = store.get_evaluation_run(
+                    workspace_id=principal.workspace_id, run_id=payload.candidate_run_id,
+                )
+                if incumbent_run is None or candidate_run is None:
+                    raise HTTPException(status_code=404, detail="evaluation run not found in workspace")
+                evidence_refs = (payload.incumbent_run_id, payload.candidate_run_id)
+                comparable_fields = (
+                    "model_id", "contract_fingerprint", "performance_kind", "metric_name",
+                    "window_start", "window_end", "labels_as_of",
+                )
+                mismatched = (
+                    incumbent_run["model_id"] != payload.model_id
+                    or candidate_run["model_id"] != payload.model_id
+                    or incumbent_run["model_version"] == candidate_run["model_version"]
+                    or any(incumbent_run[field] != candidate_run[field] for field in comparable_fields)
+                )
+                if mismatched:
+                    result = ValidationResult(
+                        "inconclusive", ("evaluation_runs_not_comparable",), {},
+                    )
+                elif set(constraints) != {incumbent_run["metric_name"]}:
+                    result = ValidationResult(
+                        "inconclusive", ("constraints_do_not_match_evaluation_run_metric",), {},
+                    )
+                else:
+                    result = validate_candidate(
+                        incumbent_run["metrics"], candidate_run["metrics"], constraints,
+                        candidate_sample_size=candidate_run["sample_count"],
+                        minimum_sample_size=payload.minimum_sample_size,
+                        baseline_sample_size=incumbent_run["sample_count"],
+                    )
+            else:
+                if any(value is None for value in (
+                    payload.incumbent_metrics, payload.candidate_metrics,
+                    payload.baseline_sample_size, payload.candidate_sample_size,
+                )):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="provide both evaluation run IDs or all legacy metrics and sample counts",
+                    )
+                result = validate_candidate(
+                    payload.incumbent_metrics, payload.candidate_metrics, constraints,
+                    candidate_sample_size=payload.candidate_sample_size,
+                    minimum_sample_size=payload.minimum_sample_size,
+                    baseline_sample_size=payload.baseline_sample_size,
+                )
+            # The persisted run path proves server-side metric recomputation and
+            # identical declared contracts/windows. It still cannot attest that
+            # client preprocessing actually executed as the contract declares.
+            result = ValidationResult(
                 "inconclusive",
                 tuple(dict.fromkeys((*result.reasons, "evaluation_execution_provenance_unverified"))),
                 result.comparisons,
@@ -2017,7 +2073,7 @@ def create_app(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, status=result.status,
                 reasons=result.reasons, comparisons=result.comparisons,
-                validated_by=principal.credential_id,
+                validated_by=principal.credential_id, evidence_refs=evidence_refs,
             )
         except (ValueError, TypeError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
