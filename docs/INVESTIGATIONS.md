@@ -80,9 +80,17 @@ The returned confidence field is explicitly `not_statistically_calibrated`; this
 
 ## Audit history
 
-Policy creation and newly persisted recomputed investigations append audit events. Each event includes the authenticated principal's credential identifier, action, model/version, entity reference, structured details, previous hash and SHA-256 entry hash. OIDC actors use a stable digest-derived identifier rather than storing the raw issuer/subject pair in the model audit event. SQLite triggers reject row updates and deletes, and `GET /api/v1/audit/verify` recomputes the chain.
+Policy creation and newly persisted investigations append audit events. Each event includes the authenticated principal's credential identifier, action, model/version, entity reference, structured details, previous hash and SHA-256 entry hash. OIDC actors use a stable digest-derived identifier rather than storing the raw issuer/subject pair in the model audit event. SQLite triggers reject row updates and deletes, and `GET /api/v1/audit/verify` recomputes the chain.
 
 Credential-level attribution is not a human-readable identity directory: a shared bootstrap credential remains attributable only to that credential, and a service credential does not identify the individual operator behind it. Per-user identity mapping and signed, externally anchored audit export remain separate requirements. Hash chaining detects row tampering while the schema and chain remain intact; it is not a signed, externally anchored audit log and cannot protect against a privileged administrator replacing the database or dropping triggers.
+
+## Persistence and notification atomicity
+
+For file-backed SQLite deployments, investigation creation/evaluation uses one transaction on the event-store connection to persist the investigation, its warning/degraded alert, its hash-linked audit event, and notification outbox rows selected for currently enabled destinations in the same workspace. The notification service uses a separate connection to the same database file, but the API no longer performs a second-connection enqueue after committing the investigation. SQLite serializes competing writers around this transaction.
+
+An identical replay is idempotent: it does not create a second investigation, alert, audit event, or outbox delivery. It can repair a missing audit append and uses deterministic delivery IDs plus the outbox uniqueness constraint to avoid duplicate notification intent. Reusing an investigation ID with different content remains a conflict. If any write in the bundle fails, the transaction rolls back as a unit.
+
+This is **atomic persistence of notification intent**, not exactly-once webhook delivery. Remote delivery remains at-least-once; receivers should deduplicate using the stable delivery ID. Destination deletion/disablement after enqueue prevents future delivery through the existing destination safeguards. This transactional guarantee applies to file-backed databases where the event store and notification service share the same SQLite file. Separate in-memory SQLite connections do not share state and are not a supported multi-connection notification durability configuration.
 
 ## Operational safeguards
 

@@ -725,6 +725,88 @@ def test_investigation_warning_creates_alert_and_alert_can_be_acknowledged(tmp_p
     assert any(event["action"] == "alert.acknowledged" for event in audit.json()["events"])
 
 
+def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path, monkeypatch):
+    import base64
+    import os
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    pytest.importorskip("cryptography")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    app = create_app(str(tmp_path / "atomic-investigation.db"), api_key=TEST_API_KEY)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+        service = client.app.state.notification_service
+        monkeypatch.setattr(service, "validate_url", lambda url: "hooks.example.com")
+        destination = client.post(
+            "/api/v1/notifications/destinations",
+            headers=headers,
+            json={
+                "destination_id": "atomic-ops", "name": "Atomic operations",
+                "endpoint_url": "https://hooks.example.com/ingest",
+                "secret": "test-secret-material-that-is-long-enough",
+                "enabled": True, "minimum_severity": "warning",
+                "max_attempts": 3, "backoff_seconds": 10,
+            },
+        )
+        assert destination.status_code == 201
+        _register_model(client, headers)
+        store = client.app.state.event_store
+        store._connection.execute(
+            "CREATE TRIGGER reject_outbox_insert BEFORE INSERT ON notification_outbox "
+            "BEGIN SELECT RAISE(ABORT, 'injected outbox persistence failure'); END"
+        )
+        store._connection.commit()
+        investigation = {
+            "investigation_id": "atomic-rollback-1",
+            "model_id": "fraud",
+            "model_version": "1",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "signals": {
+                "performance": "healthy",
+                "drift": "drift_detected",
+                "operations": "healthy",
+            },
+            "evidence_refs": ["profile:baseline-1"],
+        }
+        failed = client.post("/api/v1/investigations", json=investigation, headers=headers)
+        assert failed.status_code == 500
+        assert store.list_investigations(model_id="fraud", model_version="1") == []
+        assert store.list_alerts(model_id="fraud", model_version="1") == []
+        assert store.list_audit_events(model_id="fraud", model_version="1") == []
+        assert client.get("/api/v1/notifications/deliveries", headers=headers).json()["deliveries"] == []
+
+        store._connection.execute("DROP TRIGGER reject_outbox_insert")
+        store._connection.commit()
+        recovered = client.post("/api/v1/investigations", json=investigation, headers=headers)
+        assert recovered.status_code == 201
+        assert recovered.json()["inserted"] is True
+        assert recovered.json()["notification_deliveries_queued"] == 1
+        audit = store.list_audit_events(model_id="fraud", model_version="1")
+        assert sum(event["action"] == "investigation.created" for event in audit) == 1
+
+    # Reopen the same database through a fresh application process boundary.
+    reopened_app = create_app(str(tmp_path / "atomic-investigation.db"), api_key=TEST_API_KEY)
+    with TestClient(reopened_app, raise_server_exceptions=False) as reopened:
+        reopened_store = reopened.app.state.event_store
+        persisted = reopened_store.list_investigations(model_id="fraud", model_version="1")
+        assert [item["investigation_id"] for item in persisted] == ["atomic-rollback-1"]
+        assert len(reopened_store.list_alerts(model_id="fraud", model_version="1")) == 1
+        reopened_audit = reopened_store.list_audit_events(model_id="fraud", model_version="1")
+        assert sum(event["action"] == "investigation.created" for event in reopened_audit) == 1
+        deliveries = reopened.get(
+            "/api/v1/notifications/deliveries", headers=headers,
+        )
+        assert deliveries.status_code == 200
+        assert len(deliveries.json()["deliveries"]) == 1
+
+
 def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     client = _test_client(tmp_path / "alerts.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
@@ -790,26 +872,23 @@ def test_notification_destinations_are_encrypted_workspace_scoped_and_auto_enque
         },
         "evidence_refs": [],
     }
-    enqueue_attempts = []
-    original_enqueue = service.enqueue_alert
-
-    def track_enqueue(*args, **kwargs):
-        enqueue_attempts.append((args, kwargs))
-        return original_enqueue(*args, **kwargs)
-
-    monkeypatch.setattr(service, "enqueue_alert", track_enqueue)
     response = client.post("/api/v1/investigations", json=investigation, headers=headers)
     assert response.status_code == 201
     assert response.json()["notification_deliveries_queued"] == 1
-    assert len(enqueue_attempts) == 1
 
-    # Replaying an already-persisted investigation retries the enqueue path.
-    # The outbox uniqueness constraint prevents a duplicate delivery.
+    # Investigation, audit append and outbox intent are committed together.
+    # Replaying the same immutable decision does not duplicate any side effect.
     replayed = client.post("/api/v1/investigations", json=investigation, headers=headers)
     assert replayed.status_code == 201
     assert replayed.json()["inserted"] is False
     assert replayed.json()["notification_deliveries_queued"] == 0
-    assert len(enqueue_attempts) == 2
+    audit = client.get("/api/v1/models/fraud/versions/1/audit", headers=headers)
+    assert audit.status_code == 200
+    assert sum(
+        event["action"] == "investigation.created"
+        and event["entity_id"] == "notification-auto-enqueue"
+        for event in audit.json()["events"]
+    ) == 1
 
     deliveries = client.get("/api/v1/notifications/deliveries", headers=headers)
     assert deliveries.status_code == 200

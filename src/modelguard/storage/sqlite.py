@@ -9,6 +9,8 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
+import uuid
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -1184,6 +1186,142 @@ class SQLiteEventStore:
                      status, rationale, payload),
                 )
         return True
+
+    def record_investigation_bundle(
+        self, *, investigation_id: str, model_id: str, model_version: str,
+        created_at: str, window_start: str, window_end: str,
+        status: str, rationale: str, evidence: dict[str, Any],
+        workspace_id: str, actor: str, audit_action: str,
+        audit_details: dict[str, Any],
+    ) -> tuple[bool, int]:
+        """Atomically persist an investigation, its audit event and webhook outbox intent.
+
+        The notification service uses a separate SQLite connection to this same
+        database file. Writing the outbox rows through this event-store connection
+        keeps all decision-side effects in one SQLite transaction.
+        """
+        if status not in {"healthy", "warning", "degraded", "insufficient_evidence"}:
+            raise ValueError("invalid investigation status")
+        start_dt = self._parse_timestamp(window_start)
+        end_dt = self._parse_timestamp(window_end)
+        self._parse_timestamp(created_at)
+        if start_dt >= end_dt:
+            raise ValueError("investigation window_start must be earlier than window_end")
+        if not isinstance(evidence, dict) or not isinstance(audit_details, dict):
+            raise ValueError("evidence and audit_details must be objects")
+        strings = (workspace_id, actor, audit_action)
+        if any(not isinstance(value, str) or not value.strip() for value in strings):
+            raise ValueError("workspace and audit identity fields must be non-empty strings")
+        payload = self._json(evidence)
+        details_json = self._json(audit_details)
+        queued = 0
+        inserted = False
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                if not self.has_model_version(model_id=model_id, version=model_version):
+                    raise LookupError("model version is not registered")
+                existing = self._connection.execute(
+                    "SELECT model_id, model_version, window_start, window_end, status, rationale, evidence_json "
+                    "FROM investigations WHERE investigation_id = ?", (investigation_id,),
+                ).fetchone()
+                values = (model_id, model_version, window_start, window_end, status, rationale, payload)
+                if existing is not None:
+                    if tuple(existing) != values:
+                        raise EventConflictError("investigation_id already exists with different content")
+                else:
+                    self._connection.execute(
+                        "INSERT INTO investigations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (investigation_id, model_id, model_version, created_at,
+                         window_start, window_end, status, rationale, payload),
+                    )
+                    inserted = True
+                    if status in {"warning", "degraded"}:
+                        alert_id = "alert-" + hashlib.sha256(investigation_id.encode("utf-8")).hexdigest()[:32]
+                        self._connection.execute(
+                            "INSERT INTO alert_events "
+                            "(alert_id, investigation_id, model_id, model_version, created_at, "
+                            "severity, status, rationale, evidence_json) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+                            (alert_id, investigation_id, model_id, model_version, created_at,
+                             status, rationale, payload),
+                        )
+
+                # Repair a missing audit append on an idempotent replay, but never
+                # append a second audit record for the same logical investigation.
+                audit_exists = self._connection.execute(
+                    "SELECT 1 FROM audit_events WHERE action=? AND entity_type='investigation' "
+                    "AND entity_id=? AND model_id=? AND model_version=? LIMIT 1",
+                    (audit_action, investigation_id, model_id, model_version),
+                ).fetchone()
+                if audit_exists is None:
+                    previous = self._connection.execute(
+                        "SELECT entry_hash FROM audit_events ORDER BY audit_id DESC LIMIT 1"
+                    ).fetchone()
+                    previous_hash = previous["entry_hash"] if previous else "0" * 64
+                    canonical = self._json({
+                        "occurred_at": created_at, "actor": actor, "action": audit_action,
+                        "model_id": model_id, "model_version": model_version,
+                        "entity_type": "investigation", "entity_id": investigation_id,
+                        "details": json.loads(details_json), "previous_hash": previous_hash,
+                    })
+                    entry_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                    self._connection.execute(
+                        "INSERT INTO audit_events "
+                        "(occurred_at, actor, action, model_id, model_version, entity_type, entity_id, "
+                        "details_json, previous_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (created_at, actor, audit_action, model_id, model_version,
+                         "investigation", investigation_id, details_json, previous_hash, entry_hash),
+                    )
+
+                if status in {"warning", "degraded"}:
+                    alert_id = "alert-" + hashlib.sha256(investigation_id.encode("utf-8")).hexdigest()[:32]
+                    alert_row = self._connection.execute(
+                        "SELECT alert_id, created_at, severity, status, rationale FROM alert_events "
+                        "WHERE alert_id=? AND model_id=? AND model_version=?",
+                        (alert_id, model_id, model_version),
+                    ).fetchone()
+                    # In-memory test stores may use a separate in-memory notification
+                    # connection; file-backed deployments share this database schema.
+                    outbox_table = self._connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notification_outbox'"
+                    ).fetchone()
+                    if alert_row is not None and outbox_table is not None:
+                        alert = {
+                            "alert_id": alert_row["alert_id"], "model_id": model_id,
+                            "model_version": model_version, "severity": alert_row["severity"],
+                            "created_at": alert_row["created_at"], "rationale": alert_row["rationale"],
+                            "status": alert_row["status"],
+                        }
+                        alert_json = json.dumps(alert, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                        destinations = self._connection.execute(
+                            "SELECT destination_id, minimum_severity, max_attempts, backoff_seconds "
+                            "FROM notification_destinations WHERE workspace_id=? AND enabled=1 "
+                            "AND secret_ciphertext<>''",
+                            (workspace_id,),
+                        ).fetchall()
+                        for destination in destinations:
+                            if destination["minimum_severity"] == "degraded" and status != "degraded":
+                                continue
+                            delivery_id = str(uuid.uuid5(
+                                uuid.NAMESPACE_URL,
+                                f"modelguard:{workspace_id}:{destination['destination_id']}:{alert_id}",
+                            ))
+                            cursor = self._connection.execute(
+                                "INSERT OR IGNORE INTO notification_outbox "
+                                "(delivery_id,workspace_id,destination_id,alert_id,payload_json,status,"
+                                "attempt_count,max_attempts,backoff_seconds,available_at,created_at,updated_at) "
+                                "VALUES (?,?,?,?,?,'pending',0,?,?,?,?,?)",
+                                (delivery_id, workspace_id, destination["destination_id"], alert_id,
+                                 alert_json, destination["max_attempts"], destination["backoff_seconds"],
+                                 time.time(), created_at, created_at),
+                            )
+                            queued += cursor.rowcount
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+        return inserted, queued
 
     def list_investigations(
         self, *, model_id: str, model_version: str,

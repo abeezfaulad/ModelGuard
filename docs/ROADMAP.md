@@ -1,6 +1,6 @@
 # ModelGuard development roadmap
 
-This is a target plan, not a claim that every capability exists.
+This is a target plan, not a claim that every capability exists. The product acceptance standard is [the three-question reliability contract](THREE_QUESTION_ACCEPTANCE.md): prove deterioration, explain it with traceable evidence, and justify/validate/deploy a replacement safely.
 
 ## Stage 0 — Repository foundation
 - [x] Initialize package metadata and source layout.
@@ -34,7 +34,8 @@ This is a target plan, not a claim that every capability exists.
 - [x] Immutable model/version-scoped policy versions with task-specific performance thresholds and operational/drift limits.
 - [x] Append-only, hash-linked audit events for policy creation and computed investigations, with chain verification.
 - [ ] Signed external audit export, per-user actor identity, and independent evidence provenance for externally supplied aggregate counts.
-- [ ] Separate measured facts from hypotheses.
+- [ ] Separate measured facts from hypotheses, preserve per-signal provenance, and prevent correlated signals from being presented as causal root causes.
+- [ ] Make investigation persistence, audit append, alert creation and notification intent atomic or deterministically recoverable across crash/restart.
 - [x] Monitoring endpoints distinguish measured, warning/shift and insufficient-evidence states.
 - [x] Persisted immutable model/version policies and explicit warning/degraded/healthy/insufficient-evidence decision rules.
 - [ ] Workspace-scoped policy inheritance, policy approval workflow and policy change authorization.
@@ -44,8 +45,8 @@ This is a target plan, not a claim that every capability exists.
 - [x] Workspace-scoped HTTPS webhook destinations, encrypted credentials, persistent outbox, bounded retry/backoff, delivery receipts and failure tracking; KMS integration and delivery SLOs remain open.
 
 ## Stage 4 — Lifecycle safety
-- [ ] Isolated reproducible retraining and dataset construction.
-- [ ] Candidate-vs-incumbent evaluation with statistical uncertainty.
+- [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
+- [ ] Candidate-vs-incumbent evaluation on comparable populations with statistical uncertainty, guardrails and schema compatibility checks.
 - [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
 - [x] Candidate validation with metric constraints and minimum-sample sufficiency; passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
