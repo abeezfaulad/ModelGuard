@@ -363,7 +363,7 @@ def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path,
         },
     )
     assert validated.status_code == 201, validated.text
-    assert validated.json()["status"] == "passed"
+    assert validated.json()["status"] == "approved"
     assert validated.json()["deployment_authorized"] is False
 
 
