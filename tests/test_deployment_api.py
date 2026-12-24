@@ -51,6 +51,34 @@ def test_local_deployment_api_requires_validation_canary_and_one_use_approval(tm
     assert len(candidate.json()["sha256"]) == 64
     assert "artifact_path" not in candidate.json()
 
+    # Establish the incumbent as the currently deployed version first.
+    controller = client.app.state.deployment_controller
+    controller.record_candidate_validation_result(
+        "risk", "incumbent", status="approved", reasons=(),
+        comparisons={}, validated_by="initial-release-operator",
+    )
+    incumbent_canary = client.post(
+        "/api/v1/deployments/risk/incumbent/canary", headers=headers,
+        json={
+            "deployment_id": "risk-incumbent-canary",
+            "minimum_requests": 10, "maximum_error_rate": 0.05,
+            "maximum_p95_latency_ms": 200, "maximum_regression": 0.05,
+            "requests": 20, "errors": 0, "p95_latency_ms": 40, "regression": 0,
+        },
+    )
+    assert incumbent_canary.status_code == 201
+    incumbent_approval = client.post(
+        "/api/v1/deployments/risk/incumbent/approve", headers=headers,
+        json={"canary_deployment_id": "risk-incumbent-canary", "reason": "initial incumbent release"},
+    )
+    assert incumbent_approval.status_code == 201, incumbent_approval.text
+    incumbent_promotion = client.post(
+        "/api/v1/deployments/risk/incumbent/promote", headers=headers,
+        json={"approval_id": incumbent_approval.json()["approval_id"]},
+    )
+    assert incumbent_promotion.status_code == 200, incumbent_promotion.text
+    assert incumbent_promotion.json()["current_version"] == "incumbent"
+
     # Approval is blocked until the lifecycle API has persisted an approved,
     # trusted evaluation-run comparison for this exact model version.
     canary = client.post(
