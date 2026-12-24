@@ -100,3 +100,22 @@ Legacy events are never backfilled or silently treated as comparable. The regist
 The candidate-validation API currently accepts aggregate metric values and sample counts in its request. These values are caller assertions; the API does not independently attest that the incumbent and candidate were executed against the declared populations, with the registered preprocessing and label protocol. Accordingly, the API records the metric comparison only as **inconclusive** and includes `evaluation_execution_provenance_unverified`. It never emits candidate eligibility from this request shape. The pure comparison helper remains available for deterministic local calculations, but its result is not a server-verified evaluation. The local `DeploymentController` applies the same fail-closed rule: caller-supplied aggregate metrics cannot produce an approvable validation record, even when a canary passes. This intentionally blocks promotion until immutable evaluation-run attestation is implemented.
 
 A future trusted path must persist immutable evaluation-run records that bind model/version, registered contract fingerprint, population/cohort snapshot identity, input and label window boundaries, sample counts, metric outputs, evaluator identity/version and execution provenance. Both incumbent and candidate runs must be present and satisfy the same declared protocol before a server-side candidate decision can be considered. Contract fingerprints alone do not attest execution.
+
+
+## Server-recomputed evaluation runs
+
+The API endpoint `POST /api/v1/models/{model_id}/evaluation-runs` creates an immutable evaluation run from one registered model version and a bounded prediction window. It:
+
+- resolves the registered contract inside the authenticated workspace;
+- requires every prediction in the window to carry that exact contract fingerprint;
+- selects the latest label revision known at the supplied `labels_as_of` cutoff;
+- enforces a minimum labeled sample count and task/metric compatibility;
+- recomputes accuracy or MAE from persisted predictions and labels;
+- fingerprints the event and label-revision snapshot; and
+- persists the result and an audit event atomically.
+
+Run IDs are immutable and exact replays are idempotent. Reusing a run ID with different content is rejected. Run records retain aggregate metrics and opaque event/revision references only; they do not copy raw feature rows or labels.
+
+Candidate validation may reference an incumbent run and a candidate run. The API rejects mismatched model, contract, task, time-window, label-cutoff or snapshot identities and stores both run IDs in the lifecycle audit. Importantly, distinct run snapshots are not assumed to represent the same cohort merely because their declared contract fingerprints match. Until stable, independently trustworthy cohort identity and preprocessing execution attestation exist, the candidate result remains `inconclusive` with `evaluation_execution_provenance_unverified`. A passing aggregate comparison or canary cannot bypass that gate.
+
+This is server-recomputed evidence from persisted prediction/label events, not cryptographic proof that the model or preprocessing pipeline executed exactly as declared. It does not authorize deployment.
