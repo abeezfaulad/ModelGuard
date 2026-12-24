@@ -121,3 +121,33 @@ Prediction ingestion may optionally include a `cohort_member_fingerprint`: a low
 Candidate validation may reference an incumbent run and a candidate run. The API rejects mismatched model, contract, task, time-window, label-cutoff or cohort identities and stores both run IDs in the lifecycle audit. A matching cohort fingerprint is still caller-declared, not independently verified. Candidate results therefore remain `inconclusive` with `cohort_identity_caller_declared_unverified` and `evaluation_execution_provenance_unverified` until trusted cohort identity and preprocessing execution attestation exist. A passing aggregate comparison or canary cannot bypass that gate.
 
 This is server-recomputed evidence from persisted prediction/label events, not cryptographic proof that the model or preprocessing pipeline executed exactly as declared. It does not authorize deployment.
+
+## Trusted evaluator execution attestations
+
+Server-side metric recomputation proves which persisted prediction/label snapshot ModelGuard measured. It does not, by itself, prove that the declared preprocessing and evaluation runtime actually produced those predictions. Candidate qualification therefore requires an additional Ed25519 execution attestation from an evaluator whose public key is provisioned by the deployment operator.
+
+Provision trusted raw Ed25519 public keys out of band using the environment variable `MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON`. Its JSON shape is workspace-scoped:
+
+```json
+{
+  "default": {
+    "evaluator-prod-2026": "<base64-encoded 32-byte Ed25519 public key>"
+  },
+  "team-a": {
+    "evaluator-team-a": "<base64-encoded 32-byte Ed25519 public key>"
+  }
+}
+```
+
+Never accept a public key supplied by the request as a trust root. Keep private signing keys in the evaluator's secret manager or hardware-backed key store; never place them in ModelGuard configuration or prediction metadata.
+
+The `execution_attestation` object on evaluation-run creation contains `key_id`, base64 `signature`, `evaluator_version`, and a SHA-256 evaluator image digest. The evaluator signs the UTF-8 bytes of canonical JSON (sorted keys, compact separators, UTF-8, no NaN) containing:
+
+- `schema_version` = 1, `workspace_id`, `model_id`, `model_version`, `run_id`;
+- `contract_fingerprint`, `performance_kind`, `window_start`, `window_end`, `labels_as_of`;
+- `sample_count`, `snapshot_fingerprint`, `cohort_fingerprint`;
+- `evaluator_version`, `evaluator_image_digest`.
+
+The server independently recomputes the snapshot and cohort fingerprints, verifies the signature against the workspace's configured trusted key, and persists the key ID and signed-message fingerprint in the immutable evaluation run and audit event. Exact run replays remain idempotent; a different signature identity or changed snapshot cannot reuse the run ID.
+
+A verified signature means that a configured trusted evaluator key signed the exact evidence identity. It is not a mathematical proof that the evaluator's software was bug-free or that an external data provider was truthful. Trust still depends on secure key custody, evaluator deployment controls, reproducible images, and operator governance. Unsigned runs remain useful for monitoring but candidate validation stays inconclusive; legacy and caller-supplied metric payloads cannot satisfy the trust gate.
