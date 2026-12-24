@@ -166,3 +166,20 @@ The journey must be tested across supported Python versions and self-hosted depl
 - Every material decision is reproducible from versioned inputs, policy and persisted evidence.
 - Every state transition is attributable and recoverable.
 - The system remains model-agnostic and does not require users to replace their serving stack.
+
+## Current qualification boundary (2026-12-25)
+
+The following implementation evidence is present in the current draft PR stack and must still be integrated through the repository's normal merge/release process:
+
+- Historical comparison can remain descriptive-only without signed evaluation runs; an attested path checks exact windows, labels-as-of, contract, cohort, evaluator identity and model artifact identity before it can support a degradation conclusion.
+- Candidate validation uses immutable server-recomputed runs and requires trusted evaluator attestations, matching cohort/contract/task/window/cutoff and artifact-bound run evidence.
+- Investigation, alert, audit and outbox intent share one file-backed SQLite transaction. Failure injection covers all four insert boundaries; restart, idempotent replay and concurrent independent-connection replay are tested.
+- Local deployment APIs verify immutable artifact digests, signed canary telemetry, explicit approval, one-use promotion and checksum-verified rollback.
+
+The following are deliberately **not** claimed as complete by these tests:
+
+- The local deployment controller changes a local artifact pointer only. A live inference serving adapter, traffic splitting, multi-replica rollout and automatic post-promotion health-triggered rollback are not implemented or qualified.
+- ModelGuard authorizes retraining from persisted evidence but does not itself execute a framework-specific training job. Dataset snapshot acquisition, training orchestration and candidate artifact production remain external integrations.
+- Production backup/restore and disaster-recovery drills must be executed against the actual deployment storage and secret-management environment before production release.
+
+A release candidate must preserve these boundaries in its UI and documentation; no endpoint or dashboard may imply live traffic has changed when only a local artifact pointer was updated.
