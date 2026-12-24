@@ -16,12 +16,38 @@ def client_for(path, *, retraining_policy_enabled=True):
     ))
 
 
+def _evaluation_contract():
+    return {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "ground-truth binary outcome", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1", "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+
+
 def setup_model(client):
     headers = {"Authorization": f"Bearer {API_KEY}"}
     assert client.post("/api/v1/models", headers=headers,
                        json={"model_id": "risk", "display_name": "Risk"}).status_code == 201
     assert client.post("/api/v1/models/risk/versions", headers=headers,
                        json={"version": "1"}).status_code == 201
+    assert client.post(
+        "/api/v1/models/risk/evaluation-contracts", headers=headers,
+        json={"contract_id": "eval-v1", "contract": _evaluation_contract()},
+    ).status_code == 201
     return headers
 
 
@@ -62,7 +88,8 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
         status="degraded", rationale="persisted server evaluation",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "degraded", "labeled_count": 200},
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "degraded", "labeled_count": 200, "contract_bound": True},
         },
     )
     request = {
@@ -90,7 +117,8 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
         rationale="drift without performance regression",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "healthy", "labeled_count": 200},
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "healthy", "labeled_count": 200, "contract_bound": True},
         },
     )
     drift_only = dict(request, request_id="train-drift-only", investigation_id="inv-drift")
@@ -115,7 +143,8 @@ def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
         rationale="persisted server evaluation",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "degraded", "labeled_count": 500},
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "degraded", "labeled_count": 500, "contract_bound": True},
         },
     )
     response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
@@ -202,7 +231,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
                 "model_id": "risk", "model_version": "1",
                 "prediction_id": f"{window_id}-prediction-{index}",
                 "occurred_at": occurred, "prediction": prediction,
-                "confidence": 0.8,
+                "confidence": 0.8, "evaluation_contract_id": "eval-v1",
             }
             accepted = client.post("/api/v1/predictions", headers=headers, json=event)
             assert accepted.status_code == 200
@@ -229,7 +258,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
             "investigation_id": investigation_id,
             "model_id": "risk", "model_version": "1",
             "policy_id": "production", "policy_version": "v1",
-            "profile_id": "baseline-v1",
+            "profile_id": "baseline-v1", "contract_id": "eval-v1",
             "performance_kind": "classification",
             "window_start": start, "window_end": end,
             "labels_as_of": labels_as_of,
