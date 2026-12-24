@@ -127,11 +127,12 @@ def test_evaluation_run_rejects_unbound_or_insufficient_window_evidence(tmp_path
     assert unbound.status_code == 422
     assert "fully bound" in unbound.json()["detail"]
 
+    _ingest_window(client, headers, version="candidate", bound=True)
     insufficient = client.post(
         "/api/v1/models/risk/evaluation-runs",
         headers=headers,
         json={
-            "run_id": "insufficient-run", "model_version": "incumbent",
+            "run_id": "insufficient-run", "model_version": "candidate",
             "contract_id": "eval-v1", "performance_kind": "classification",
             "window_start": "2026-12-11T00:00:00Z",
             "window_end": "2026-12-12T00:00:00Z",
