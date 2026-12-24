@@ -237,6 +237,19 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
         "/api/v1/models/risk/versions", headers=headers, json={"version": "2"},
     ).status_code == 201
 
+    artifact_digests = {}
+    for version, artifact_bytes in (
+        ("1", b"trusted-incumbent-artifact-v1"),
+        ("2", b"trusted-candidate-artifact-v2"),
+    ):
+        uploaded_artifact = client.post(
+            f"/api/v1/models/risk/versions/{version}/artifact",
+            headers={**headers, "Content-Type": "application/octet-stream"},
+            content=artifact_bytes,
+        )
+        assert uploaded_artifact.status_code == 201, uploaded_artifact.text
+        artifact_digests[version] = uploaded_artifact.json()["sha256"]
+
     evaluation_key = Ed25519PrivateKey.generate()
     evaluation_public = evaluation_key.public_key().public_bytes(
         encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw,
@@ -303,6 +316,7 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
             "sample_count": len(labeled_events),
             "snapshot_fingerprint": snapshot_fingerprint,
             "cohort_fingerprint": cohort_fingerprint,
+            "model_artifact_sha256": artifact_digests[version],
             "evaluator_version": evaluator_version,
             "evaluator_image_digest": evaluator_image_digest,
         }
@@ -339,13 +353,7 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
     assert validation.status_code == 201, validation.text
     assert validation.json()["status"] == "approved"
 
-    uploaded = client.post(
-        "/api/v1/models/risk/versions/2/artifact",
-        headers={**headers, "Content-Type": "application/octet-stream"},
-        content=b"trusted-candidate-artifact-v2",
-    )
-    assert uploaded.status_code == 201, uploaded.text
-    artifact_digest = uploaded.json()["sha256"]
+    artifact_digest = artifact_digests["2"]
 
     canary_key = Ed25519PrivateKey.generate()
     canary_public = canary_key.public_key().public_bytes(
