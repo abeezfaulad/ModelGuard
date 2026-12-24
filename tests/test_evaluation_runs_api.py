@@ -65,15 +65,20 @@ def _setup(client, headers):
 
 def _ingest_window(
     client, headers, *, version="incumbent", bound=True, predictions=None,
-    cohort_member_fingerprints=None,
+    cohort_member_fingerprints=None, window_tag=None,
+    window_start="2026-12-11T00:00:00Z",
+    window_end="2026-12-12T00:00:00Z",
 ):
     predictions = predictions or [(1, 1), (0, 0), (1, 0), (0, 0)]
+    tag = window_tag or version
+    start_day = window_start[:10]
+    end_day = window_end[:10]
     for index, (prediction, label) in enumerate(predictions):
         event = {
-            "event_id": f"{version}-event-{index}",
+            "event_id": f"{tag}-event-{index}",
             "model_id": "risk", "model_version": version,
-            "prediction_id": f"{version}-prediction-{index}",
-            "occurred_at": f"2026-12-11T10:{index:02d}:00Z",
+            "prediction_id": f"{tag}-prediction-{index}",
+            "occurred_at": f"{start_day}T10:{index:02d}:00Z",
             "prediction": prediction,
         }
         if bound:
@@ -83,18 +88,24 @@ def _ingest_window(
         assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
         assert client.post("/api/v1/labels", json={
             "model_id": "risk", "prediction_id": event["prediction_id"],
-            "label": label, "observed_at": f"2026-12-12T10:{index:02d}:00Z",
+            "label": label, "observed_at": f"{end_day}T10:{index:02d}:00Z",
         }, headers=headers).status_code == 200
 
 
-def _create_run(client, headers, run_id, version="incumbent", execution_attestation=None):
+def _create_run(
+    client, headers, run_id, version="incumbent", execution_attestation=None, *,
+    window_start="2026-12-11T00:00:00Z",
+    window_end="2026-12-12T00:00:00Z",
+    labels_as_of="2026-12-13T00:00:00Z",
+    minimum_sample_size=4,
+):
     body = {
         "run_id": run_id, "model_version": version, "contract_id": "eval-v1",
         "performance_kind": "classification",
-        "window_start": "2026-12-11T00:00:00Z",
-        "window_end": "2026-12-12T00:00:00Z",
-        "labels_as_of": "2026-12-13T00:00:00Z",
-        "minimum_sample_size": 4,
+        "window_start": window_start,
+        "window_end": window_end,
+        "labels_as_of": labels_as_of,
+        "minimum_sample_size": minimum_sample_size,
     }
     if execution_attestation is not None:
         body["execution_attestation"] = execution_attestation
@@ -120,15 +131,20 @@ def _upload_model_artifact(client, headers, version):
     return response.json()["sha256"]
 
 
-def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohort_members, monkeypatch):
+def _trusted_attestation(
+    client, *, contract_fingerprint, run_id, version, cohort_members, monkeypatch,
+    window_start="2026-12-11T00:00:00Z",
+    window_end="2026-12-12T00:00:00Z",
+    labels_as_of="2026-12-13T00:00:00Z",
+):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from modelguard.attestation import canonical_attestation_message
 
     events = client.app.state.event_store.prediction_window(
         model_id="risk", model_version=version,
-        start="2026-12-11T00:00:00Z", end="2026-12-12T00:00:00Z",
-        labels_as_of="2026-12-13T00:00:00Z",
+        start=window_start, end=window_end,
+        labels_as_of=labels_as_of,
     )
     labeled = [event for event in events if event["label"] is not None]
     snapshot = [
@@ -163,9 +179,9 @@ def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohor
         "run_id": run_id,
         "contract_fingerprint": contract_fingerprint,
         "performance_kind": "classification",
-        "window_start": "2026-12-11T00:00:00Z",
-        "window_end": "2026-12-12T00:00:00Z",
-        "labels_as_of": "2026-12-13T00:00:00Z",
+        "window_start": window_start,
+        "window_end": window_end,
+        "labels_as_of": labels_as_of,
         "sample_count": len(labeled),
         "snapshot_fingerprint": snapshot_fingerprint,
         "cohort_fingerprint": cohort_fingerprint,
