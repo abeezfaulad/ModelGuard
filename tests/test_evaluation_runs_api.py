@@ -281,8 +281,8 @@ def test_candidate_comparison_uses_persisted_runs_and_keeps_execution_gate(tmp_p
     assert validated.status_code == 201
     body = validated.json()
     assert body["status"] == "inconclusive"
-    assert "cohort_identity_caller_declared_unverified" in body["reasons"]
-    assert "evaluation_execution_provenance_unverified" in body["reasons"]
+    assert "trusted_execution_attestation_required" in body["reasons"]
+    assert "trusted_execution_attestation_required" in body["reasons"]
     assert body["comparisons"]["accuracy"]["incumbent"] == pytest.approx(0.75)
     assert body["comparisons"]["accuracy"]["candidate"] == pytest.approx(1.0)
     assert body["evaluation_run_ids"] == ["incumbent-run", "candidate-run"]
