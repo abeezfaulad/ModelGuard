@@ -100,3 +100,54 @@ Legacy events are never backfilled or silently treated as comparable. The regist
 The candidate-validation API currently accepts aggregate metric values and sample counts in its request. These values are caller assertions; the API does not independently attest that the incumbent and candidate were executed against the declared populations, with the registered preprocessing and label protocol. Accordingly, the API records the metric comparison only as **inconclusive** and includes `evaluation_execution_provenance_unverified`. It never emits candidate eligibility from this request shape. The pure comparison helper remains available for deterministic local calculations, but its result is not a server-verified evaluation. The local `DeploymentController` applies the same fail-closed rule: caller-supplied aggregate metrics cannot produce an approvable validation record, even when a canary passes. This intentionally blocks promotion until immutable evaluation-run attestation is implemented.
 
 A future trusted path must persist immutable evaluation-run records that bind model/version, registered contract fingerprint, population/cohort snapshot identity, input and label window boundaries, sample counts, metric outputs, evaluator identity/version and execution provenance. Both incumbent and candidate runs must be present and satisfy the same declared protocol before a server-side candidate decision can be considered. Contract fingerprints alone do not attest execution.
+
+
+## Server-recomputed evaluation runs
+
+The API endpoint `POST /api/v1/models/{model_id}/evaluation-runs` creates an immutable evaluation run from one registered model version and a bounded prediction window. It:
+
+- resolves the registered contract inside the authenticated workspace;
+- requires every prediction in the window to carry that exact contract fingerprint;
+- selects the latest label revision known at the supplied `labels_as_of` cutoff;
+- enforces a minimum labeled sample count and task/metric compatibility;
+- recomputes accuracy or MAE from persisted predictions and labels;
+- fingerprints the event and label-revision snapshot; and
+- persists the result and an audit event atomically.
+
+Run IDs are immutable and exact replays are idempotent. Reusing a run ID with different content is rejected. Run records retain aggregate metrics and opaque event/revision references only; they do not copy raw feature rows or labels.
+
+Prediction ingestion may optionally include a `cohort_member_fingerprint`: a lowercase SHA-256 digest of a stable opaque sample identifier, shared by the same sample across model versions. The API stores no raw sample identifier. A run derives a cohort fingerprint from the sorted member fingerprints only when every labeled event supplies one. This permits the service to compare declared cohort membership without assuming that different event IDs represent the same population.
+
+Candidate validation may reference an incumbent run and a candidate run. The API rejects mismatched model, contract, task, time-window, label-cutoff or cohort identities and stores both run IDs in the lifecycle audit. A matching cohort fingerprint is still caller-declared, not independently verified. Candidate results therefore remain `inconclusive` with `cohort_identity_caller_declared_unverified` and `evaluation_execution_provenance_unverified` until trusted cohort identity and preprocessing execution attestation exist. A passing aggregate comparison or canary cannot bypass that gate.
+
+This is server-recomputed evidence from persisted prediction/label events, not cryptographic proof that the model or preprocessing pipeline executed exactly as declared. It does not authorize deployment.
+
+## Trusted evaluator execution attestations
+
+Server-side metric recomputation proves which persisted prediction/label snapshot ModelGuard measured. It does not, by itself, prove that the declared preprocessing and evaluation runtime actually produced those predictions. Candidate qualification therefore requires an additional Ed25519 execution attestation from an evaluator whose public key is provisioned by the deployment operator.
+
+Provision trusted raw Ed25519 public keys out of band using the environment variable `MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON`. Its JSON shape is workspace-scoped:
+
+```json
+{
+  "default": {
+    "evaluator-prod-2026": "<base64-encoded 32-byte Ed25519 public key>"
+  },
+  "team-a": {
+    "evaluator-team-a": "<base64-encoded 32-byte Ed25519 public key>"
+  }
+}
+```
+
+Never accept a public key supplied by the request as a trust root. Keep private signing keys in the evaluator's secret manager or hardware-backed key store; never place them in ModelGuard configuration or prediction metadata.
+
+The `execution_attestation` object on evaluation-run creation contains `key_id`, base64 `signature`, `evaluator_version`, and a SHA-256 evaluator image digest. The evaluator signs the UTF-8 bytes of canonical JSON (sorted keys, compact separators, UTF-8, no NaN) containing:
+
+- `schema_version` = 1, `workspace_id`, `model_id`, `model_version`, `run_id`;
+- `contract_fingerprint`, `performance_kind`, `window_start`, `window_end`, `labels_as_of`;
+- `sample_count`, `snapshot_fingerprint`, `cohort_fingerprint`;
+- `evaluator_version`, `evaluator_image_digest`.
+
+The server independently recomputes the snapshot and cohort fingerprints, verifies the signature against the workspace's configured trusted key, and persists the key ID and signed-message fingerprint in the immutable evaluation run and audit event. Exact run replays remain idempotent; a different signature identity or changed snapshot cannot reuse the run ID.
+
+Candidate runs must also carry the same evaluator version and immutable image digest; otherwise the pair is incomparable. A verified signature means that a configured trusted evaluator key signed the exact evidence identity. It is not a mathematical proof that the evaluator's software was bug-free or that an external data provider was truthful. Trust still depends on secure key custody, evaluator deployment controls, reproducible images, and operator governance. Unsigned runs remain useful for monitoring but candidate validation stays inconclusive; legacy and caller-supplied metric payloads cannot satisfy the trust gate.

@@ -1,6 +1,7 @@
 """Optional FastAPI registry and ingestion app; install modelguard[api] to use it."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -23,7 +24,7 @@ from modelguard.storage import SQLiteEventStore
 from modelguard.lifecycle import (
     CanaryPolicy, LifecycleLedger, LifecyclePolicyError, RetrainingPolicy,
 )
-from modelguard.validation import MetricConstraint, validate_candidate
+from modelguard.validation import MetricConstraint, ValidationResult, validate_candidate
 from modelguard.security import (
     Principal, ROLE_PERMISSIONS, api_key_id, hash_api_key, issue_api_key, require_role,
 )
@@ -73,6 +74,25 @@ class EvaluationContractIn(BaseModel):
     contract: dict[str, Any]
 
 
+class ExecutionAttestationIn(BaseModel):
+    key_id: str = Field(min_length=1, max_length=128)
+    signature: str = Field(min_length=1, max_length=128)
+    evaluator_version: str = Field(min_length=1, max_length=128)
+    evaluator_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+class EvaluationRunIn(BaseModel):
+    run_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    contract_id: str = Field(min_length=1, max_length=200)
+    performance_kind: str
+    window_start: str = Field(min_length=1, max_length=64)
+    window_end: str = Field(min_length=1, max_length=64)
+    labels_as_of: str = Field(min_length=1, max_length=64)
+    minimum_sample_size: int = Field(default=30, ge=1, le=100000)
+    execution_attestation: ExecutionAttestationIn | None = None
+
+
 class PredictionIn(BaseModel):
     event_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
@@ -82,6 +102,9 @@ class PredictionIn(BaseModel):
     prediction: Any
     confidence: float | None = Field(default=None, ge=0, le=1)
     evaluation_contract_id: str | None = Field(default=None, min_length=1, max_length=200)
+    cohort_member_fingerprint: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$",
+    )
 
 
 class LabelIn(BaseModel):
@@ -201,12 +224,14 @@ class LifecycleApprovalIn(BaseModel):
 class CandidateValidationIn(BaseModel):
     candidate_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
-    incumbent_metrics: dict[str, float]
-    candidate_metrics: dict[str, float]
+    incumbent_run_id: str | None = Field(default=None, min_length=1, max_length=200)
+    candidate_run_id: str | None = Field(default=None, min_length=1, max_length=200)
+    incumbent_metrics: dict[str, float] | None = None
+    candidate_metrics: dict[str, float] | None = None
     constraints: dict[str, dict[str, Any]]
-    baseline_sample_size: int = Field(ge=0)
-    candidate_sample_size: int = Field(ge=0)
-    minimum_sample_size: int = Field(ge=1)
+    baseline_sample_size: int | None = Field(default=None, ge=0)
+    candidate_sample_size: int | None = Field(default=None, ge=0)
+    minimum_sample_size: int = Field(default=30, ge=1)
 
 
 class CanaryCheckIn(BaseModel):
@@ -591,6 +616,166 @@ def create_app(
             "registered": True, "inserted": result["inserted"],
             "model_id": model_id, "contract_id": result["contract_id"],
             "fingerprint": result["fingerprint"],
+        }
+
+    @app.post("/api/v1/models/{model_id}/evaluation-runs", status_code=201)
+    def create_evaluation_run(
+        model_id: str, payload: EvaluationRunIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="investigation:write",
+            model_id=model_id,
+        )
+        try:
+            if not store.has_model_version(model_id=model_id, version=payload.model_version):
+                raise HTTPException(status_code=404, detail="model version not found")
+            contract_record = store.get_evaluation_contract(
+                workspace_id=principal.workspace_id, model_id=model_id,
+                contract_id=payload.contract_id,
+            )
+            if contract_record is None:
+                raise HTTPException(status_code=404, detail="registered evaluation contract not found")
+            contract = contract_record["contract"]
+            expected_task = (
+                ("binary_classification", "accuracy")
+                if payload.performance_kind == "classification"
+                else ("regression", "mae")
+                if payload.performance_kind == "regression"
+                else None
+            )
+            declared_task = (contract["task"]["kind"], contract["task"]["metric"])
+            if expected_task is None or declared_task != expected_task:
+                raise HTTPException(status_code=422, detail="evaluation contract task does not match performance_kind")
+            events = store.prediction_window(
+                model_id=model_id, model_version=payload.model_version,
+                start=payload.window_start, end=payload.window_end,
+                labels_as_of=payload.labels_as_of,
+            )
+            if not events:
+                raise HTTPException(status_code=422, detail="evaluation window contains no predictions")
+            if any(event["contract_fingerprint"] != contract_record["fingerprint"] for event in events):
+                raise HTTPException(
+                    status_code=422,
+                    detail="evaluation window must be fully bound to exactly the registered contract",
+                )
+            labeled = [event for event in events if event["label"] is not None]
+            if len(labeled) < payload.minimum_sample_size:
+                raise HTTPException(status_code=422, detail="insufficient labeled samples for evaluation run")
+            if payload.performance_kind == "classification":
+                values = [event["label"] for event in labeled] + [event["prediction"] for event in labeled]
+                if any(type(value) is not int or value not in {0, 1} for value in values):
+                    raise HTTPException(status_code=422, detail="classification evaluation requires binary integer labels and predictions")
+                metric_name = "accuracy"
+                metrics = {"accuracy": sum(
+                    event["label"] == event["prediction"] for event in labeled
+                ) / len(labeled)}
+            else:
+                pairs = [(event["label"], event["prediction"]) for event in labeled]
+                if any(
+                    isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
+                    for pair in pairs for value in pair
+                ):
+                    raise HTTPException(status_code=422, detail="regression evaluation requires finite numeric labels and predictions")
+                from modelguard.monitoring.performance import regression_metrics
+                measured = regression_metrics(
+                    [event["label"] for event in labeled],
+                    [event["prediction"] for event in labeled],
+                )
+                metric_name = "mae"
+                metrics = {"mae": measured.mae}
+            snapshot = [
+                {
+                    "event_id": event["event_id"],
+                    "prediction_id": event["prediction_id"],
+                    "occurred_at": event["occurred_at"],
+                    "label_revision": event["label_revision"],
+                    "label_observed_at": event["label_observed_at"],
+                    "prediction": event["prediction"],
+                    "label": event["label"],
+                    "contract_fingerprint": event["contract_fingerprint"],
+                    "cohort_member_fingerprint": event["cohort_member_fingerprint"],
+                }
+                for event in labeled
+            ]
+            snapshot_json = json.dumps(
+                snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
+            snapshot_fingerprint = "sha256:" + hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
+            cohort_members = [event["cohort_member_fingerprint"] for event in labeled]
+            cohort_fingerprint = None
+            if all(member is not None for member in cohort_members):
+                cohort_json = json.dumps(sorted(cohort_members), separators=(",", ":"))
+                cohort_fingerprint = "sha256:" + hashlib.sha256(
+                    cohort_json.encode("utf-8")
+                ).hexdigest()
+            attestation_key_id = None
+            attestation_fingerprint = None
+            evaluator_version = None
+            evaluator_image_digest = None
+            if payload.execution_attestation is not None:
+                from modelguard.attestation import verify_evaluation_attestation
+                attestation = payload.execution_attestation
+                signed_fields = {
+                    "schema_version": 1,
+                    "workspace_id": principal.workspace_id,
+                    "model_id": model_id,
+                    "model_version": payload.model_version,
+                    "run_id": payload.run_id,
+                    "contract_fingerprint": contract_record["fingerprint"],
+                    "performance_kind": payload.performance_kind,
+                    "window_start": payload.window_start,
+                    "window_end": payload.window_end,
+                    "labels_as_of": payload.labels_as_of,
+                    "sample_count": len(labeled),
+                    "snapshot_fingerprint": snapshot_fingerprint,
+                    "cohort_fingerprint": cohort_fingerprint,
+                    "evaluator_version": attestation.evaluator_version,
+                    "evaluator_image_digest": attestation.evaluator_image_digest,
+                }
+                try:
+                    attestation_fingerprint = verify_evaluation_attestation(
+                        workspace_id=principal.workspace_id,
+                        key_id=attestation.key_id,
+                        signature=attestation.signature,
+                        fields=signed_fields,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                attestation_key_id = attestation.key_id
+                evaluator_version = attestation.evaluator_version
+                evaluator_image_digest = attestation.evaluator_image_digest
+
+            inserted = store.record_evaluation_run(
+                workspace_id=principal.workspace_id, run_id=payload.run_id,
+                model_id=model_id, model_version=payload.model_version,
+                contract_fingerprint=contract_record["fingerprint"],
+                performance_kind=payload.performance_kind, metric_name=metric_name,
+                window_start=payload.window_start, window_end=payload.window_end,
+                labels_as_of=payload.labels_as_of, sample_count=len(labeled),
+                metrics=metrics, snapshot_fingerprint=snapshot_fingerprint,
+                created_at=_now(), created_by=principal.credential_id,
+                cohort_fingerprint=cohort_fingerprint,
+                attestation_key_id=attestation_key_id,
+                attestation_fingerprint=attestation_fingerprint,
+                evaluator_version=evaluator_version,
+                evaluator_image_digest=evaluator_image_digest,
+            )
+        except HTTPException:
+            raise
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        run = store.get_evaluation_run(
+            workspace_id=principal.workspace_id, run_id=payload.run_id,
+        )
+        return {
+            "created": True, "inserted": inserted,
+            "run": run,
         }
 
     @app.get("/api/v1/models")
@@ -1878,31 +2063,100 @@ def create_app(
                 name: MetricConstraint(**rule)
                 for name, rule in payload.constraints.items()
             }
-            # Aggregate metrics and sample counts are caller assertions, not
-            # server-attested evaluation executions. Until immutable run records
-            # bind both populations, contracts and metric outputs, this endpoint
-            # must never turn those assertions into candidate eligibility.
-            result = validate_candidate(
-                payload.incumbent_metrics, payload.candidate_metrics, constraints,
-                candidate_sample_size=payload.candidate_sample_size,
-                minimum_sample_size=payload.minimum_sample_size,
-                baseline_sample_size=payload.baseline_sample_size,
-            )
-            result = type(result)(
-                "inconclusive",
-                tuple(dict.fromkeys((*result.reasons, "evaluation_execution_provenance_unverified"))),
-                result.comparisons,
-            )
+            evidence_refs: tuple[str, ...] = ()
+            if payload.incumbent_run_id or payload.candidate_run_id:
+                if not payload.incumbent_run_id or not payload.candidate_run_id:
+                    raise HTTPException(status_code=422, detail="both evaluation run IDs are required")
+                if any(value is not None for value in (
+                    payload.incumbent_metrics, payload.candidate_metrics,
+                    payload.baseline_sample_size, payload.candidate_sample_size,
+                )):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="do not mix evaluation run IDs with caller-supplied metrics or sample counts",
+                    )
+                incumbent_run = store.get_evaluation_run(
+                    workspace_id=principal.workspace_id, run_id=payload.incumbent_run_id,
+                )
+                candidate_run = store.get_evaluation_run(
+                    workspace_id=principal.workspace_id, run_id=payload.candidate_run_id,
+                )
+                if incumbent_run is None or candidate_run is None:
+                    raise HTTPException(status_code=404, detail="evaluation run not found in workspace")
+                evidence_refs = (payload.incumbent_run_id, payload.candidate_run_id)
+                comparable_fields = (
+                    "model_id", "contract_fingerprint", "performance_kind", "metric_name",
+                    "window_start", "window_end", "labels_as_of",
+                    "cohort_fingerprint", "evaluator_version", "evaluator_image_digest",
+                )
+                mismatched = (
+                    incumbent_run["model_id"] != payload.model_id
+                    or candidate_run["model_id"] != payload.model_id
+                    or incumbent_run["model_version"] == candidate_run["model_version"]
+                    or incumbent_run["cohort_fingerprint"] is None
+                    or candidate_run["cohort_fingerprint"] is None
+                    or any(incumbent_run[field] != candidate_run[field] for field in comparable_fields)
+                )
+                if mismatched:
+                    result = ValidationResult(
+                        "inconclusive", ("evaluation_runs_not_comparable",), {},
+                    )
+                elif set(constraints) != {incumbent_run["metric_name"]}:
+                    result = ValidationResult(
+                        "inconclusive", ("constraints_do_not_match_evaluation_run_metric",), {},
+                    )
+                else:
+                    result = validate_candidate(
+                        incumbent_run["metrics"], candidate_run["metrics"], constraints,
+                        candidate_sample_size=candidate_run["sample_count"],
+                        minimum_sample_size=payload.minimum_sample_size,
+                        baseline_sample_size=incumbent_run["sample_count"],
+                    )
+            else:
+                if any(value is None for value in (
+                    payload.incumbent_metrics, payload.candidate_metrics,
+                    payload.baseline_sample_size, payload.candidate_sample_size,
+                )):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="provide both evaluation run IDs or all legacy metrics and sample counts",
+                    )
+                result = validate_candidate(
+                    payload.incumbent_metrics, payload.candidate_metrics, constraints,
+                    candidate_sample_size=payload.candidate_sample_size,
+                    minimum_sample_size=payload.minimum_sample_size,
+                    baseline_sample_size=payload.baseline_sample_size,
+                )
+            # Candidate eligibility requires two independently signed execution
+            # attestations from operator-provisioned evaluator keys. Caller-supplied
+            # metric payloads and unsigned runs can never pass this trust gate.
+            trusted_runs = (
+                incumbent_run is not None and candidate_run is not None
+                and incumbent_run["execution_attestation_verified"] is True
+                and candidate_run["execution_attestation_verified"] is True
+                and incumbent_run["cohort_identity_verified"] is True
+                and candidate_run["cohort_identity_verified"] is True
+            ) if evidence_refs else False
+            if not trusted_runs:
+                result = ValidationResult(
+                    "inconclusive",
+                    tuple(dict.fromkeys((
+                        *result.reasons,
+                        "trusted_execution_attestation_required",
+                    ))),
+                    result.comparisons,
+                )
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, status=result.status,
                 reasons=result.reasons, comparisons=result.comparisons,
-                validated_by=principal.credential_id,
+                validated_by=principal.credential_id, evidence_refs=evidence_refs,
             )
         except (ValueError, TypeError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
                 "reasons": result.reasons, "comparisons": result.comparisons,
+                "evaluation_run_ids": list(evidence_refs),
                 "deployment_authorized": False}
 
     @app.post("/api/v1/lifecycle/canary/check", status_code=201)

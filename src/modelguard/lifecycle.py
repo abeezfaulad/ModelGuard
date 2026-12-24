@@ -148,6 +148,14 @@ class LifecycleLedger:
                 PRIMARY KEY(workspace_id, candidate_id)
             );
         """)
+        columns = {
+            row["name"] for row in self.db.execute("PRAGMA table_info(candidate_validations)")
+        }
+        if "evidence_refs_json" not in columns:
+            self.db.execute(
+                "ALTER TABLE candidate_validations "
+                "ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '[]'"
+            )
 
     @_serialized
     def _append(self, *, actor: str, action: str, subject_id: str,
@@ -263,34 +271,50 @@ class LifecycleLedger:
         self, *, candidate_id: str, workspace_id: str, model_id: str,
         status: str, reasons: tuple[str, ...],
         comparisons: Mapping[str, Mapping[str, float]], validated_by: str,
+        evidence_refs: tuple[str, ...] = (),
     ) -> None:
         if status not in {"approved", "rejected", "inconclusive"}:
             raise LifecyclePolicyError("unsupported candidate validation status")
         validated_at = datetime.now(timezone.utc).isoformat()
+        if (
+            not isinstance(evidence_refs, tuple)
+            or any(not isinstance(value, str) or not value.strip() or len(value) > 200
+                   for value in evidence_refs)
+            or len(set(evidence_refs)) != len(evidence_refs)
+        ):
+            raise LifecyclePolicyError("evidence_refs must be unique bounded identifiers")
         reasons_json = json.dumps(reasons)
         comparisons_json = json.dumps(comparisons, sort_keys=True, allow_nan=False)
+        evidence_refs_json = json.dumps(evidence_refs)
         self.db.execute("BEGIN IMMEDIATE")
         try:
             existing = self.db.execute(
-                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
+                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json,evidence_refs_json "
+                "FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
                 (candidate_id, workspace_id),
             ).fetchone()
-            values = (workspace_id, model_id, status, reasons_json, comparisons_json)
+            values = (
+                workspace_id, model_id, status, reasons_json,
+                comparisons_json, evidence_refs_json,
+            )
             if existing is not None:
                 if tuple(existing) != values:
                     raise LifecyclePolicyError("candidate validation record is immutable")
                 self.db.execute("COMMIT")
                 return
             self.db.execute(
-                "INSERT INTO candidate_validations VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO candidate_validations "
+                "(candidate_id,workspace_id,model_id,status,reasons_json,comparisons_json,"
+                "evidence_refs_json,validated_by,validated_at) VALUES(?,?,?,?,?,?,?,?,?)",
                 (candidate_id, workspace_id, model_id, status, reasons_json,
-                 comparisons_json, validated_by, validated_at),
+                 comparisons_json, evidence_refs_json, validated_by, validated_at),
             )
             self._append(actor=validated_by, action="candidate.validation_completed",
                          subject_id=candidate_id,
                          details={"workspace_id": workspace_id, "model_id": model_id,
                                   "status": status, "reasons": reasons,
-                                  "comparisons": comparisons})
+                                  "comparisons": comparisons,
+                                  "evidence_refs": evidence_refs})
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
