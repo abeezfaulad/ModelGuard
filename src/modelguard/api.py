@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import hashlib
+import tempfile
 import time
 from math import ceil, isclose, isfinite
 from contextlib import asynccontextmanager
@@ -31,6 +32,7 @@ from modelguard.security import (
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
 from modelguard.evaluation import assess_window_contract_comparability
+from modelguard.deployment import DeploymentController, DeploymentError
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
@@ -248,6 +250,37 @@ class CanaryCheckIn(BaseModel):
     p95_latency_ms: float = Field(ge=0)
     regression: float = Field(ge=0, le=1)
 
+class DeploymentArtifactIn(BaseModel):
+    model_id: str = Field(min_length=1, max_length=128)
+    version: str = Field(min_length=1, max_length=128)
+    artifact_base64: str = Field(min_length=4, max_length=22369624)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeploymentCanaryIn(BaseModel):
+    deployment_id: str = Field(min_length=1, max_length=200)
+    minimum_requests: int = Field(ge=1)
+    maximum_error_rate: float = Field(ge=0, le=1)
+    maximum_p95_latency_ms: float = Field(ge=0)
+    maximum_regression: float = Field(default=0, ge=0, le=1)
+    requests: int = Field(ge=0)
+    errors: int = Field(ge=0)
+    p95_latency_ms: float = Field(ge=0)
+    regression: float = Field(ge=0, le=1)
+
+
+class DeploymentApprovalIn(BaseModel):
+    canary_deployment_id: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class DeploymentPromotionIn(BaseModel):
+    approval_id: str = Field(min_length=1, max_length=100)
+
+
+class DeploymentRollbackIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
 
 def create_app(
     database: str = "modelguard.db",
@@ -321,6 +354,13 @@ def create_app(
     database = os.environ.get("MODELGUARD_DATABASE", database)
     store = SQLiteEventStore(database)
     notification_service = NotificationService(database)
+    deployment_root = os.environ.get("MODELGUARD_DEPLOYMENT_DIR")
+    if deployment_root is None:
+        deployment_root = (
+            tempfile.mkdtemp(prefix="modelguard-deployments-")
+            if database == ":memory:" else f"{database}.deployments"
+        )
+    deployment_controller = DeploymentController(deployment_root)
     lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
     lifecycle_ledger = LifecycleLedger(lifecycle_database)
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
@@ -343,12 +383,14 @@ def create_app(
         yield
         lifecycle_ledger.close()
         notification_service.close()
+        deployment_controller.close()
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
     app.state.notification_service = notification_service
+    app.state.deployment_controller = deployment_controller
 
     def authenticate_bearer(
         supplied: str, selected_workspace: str | None,
