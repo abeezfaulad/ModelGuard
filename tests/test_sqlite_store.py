@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from modelguard.storage.sqlite import EventConflictError, SQLiteEventStore
@@ -316,5 +318,35 @@ def test_backup_refuses_to_overwrite_live_database(tmp_path):
     try:
         with pytest.raises(ValueError, match="differ from the live database"):
             store.backup_to(database)
+    finally:
+        store.close()
+
+def test_legacy_evaluation_runs_migrate_model_artifact_digest_column(tmp_path):
+    database = tmp_path / "legacy-evaluation-runs.db"
+    connection = sqlite3.connect(database)
+    connection.execute("""
+        CREATE TABLE evaluation_runs (
+            workspace_id TEXT NOT NULL, run_id TEXT NOT NULL,
+            model_id TEXT NOT NULL, model_version TEXT NOT NULL,
+            contract_fingerprint TEXT NOT NULL, performance_kind TEXT NOT NULL,
+            metric_name TEXT NOT NULL, window_start TEXT NOT NULL,
+            window_end TEXT NOT NULL, labels_as_of TEXT NOT NULL,
+            sample_count INTEGER NOT NULL, metrics_json TEXT NOT NULL,
+            snapshot_fingerprint TEXT NOT NULL, cohort_fingerprint TEXT,
+            attestation_key_id TEXT, attestation_fingerprint TEXT,
+            evaluator_version TEXT, evaluator_image_digest TEXT,
+            created_at TEXT NOT NULL, created_by TEXT NOT NULL,
+            PRIMARY KEY(workspace_id, run_id)
+        )
+    """)
+    connection.commit()
+    connection.close()
+
+    store = SQLiteEventStore(database)
+    try:
+        columns = {
+            row["name"] for row in store._connection.execute("PRAGMA table_info(evaluation_runs)")
+        }
+        assert "model_artifact_sha256" in columns
     finally:
         store.close()
