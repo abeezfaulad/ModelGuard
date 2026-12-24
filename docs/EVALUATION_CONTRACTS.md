@@ -151,3 +151,9 @@ The `execution_attestation` object on evaluation-run creation contains `key_id`,
 The server independently recomputes the snapshot and cohort fingerprints, verifies the signature against the workspace's configured trusted key, and persists the key ID and signed-message fingerprint in the immutable evaluation run and audit event. Exact run replays remain idempotent; a different signature identity or changed snapshot cannot reuse the run ID.
 
 Candidate runs must also carry the same evaluator version and immutable image digest; otherwise the pair is incomparable. A verified signature means that a configured trusted evaluator key signed the exact evidence identity. It is not a mathematical proof that the evaluator's software was bug-free or that an external data provider was truthful. Trust still depends on secure key custody, evaluator deployment controls, reproducible images, and operator governance. Unsigned runs remain useful for monitoring but candidate validation stays inconclusive; legacy and caller-supplied metric payloads cannot satisfy the trust gate.
+
+## Investigation and retraining evidence binding
+
+`POST /api/v1/investigations/evaluate` requires a registered `contract_id`. The registered contract's task kind and metric must match the selected performance evaluator, and every prediction in the evaluation window must be bound to that exact contract fingerprint before performance metrics can influence the investigation decision. Missing, legacy-unbound or mixed-contract windows remain insufficient performance evidence.
+
+The persisted evidence bundle records the contract ID/fingerprint and whether the full window was bound. Retraining authorization checks that persisted contract-binding result again; it rejects investigations whose performance evidence was computed from unbound or mixed-contract events. Contract binding is a declared ingestion relationship, not cryptographic proof that preprocessing executed as declared.
