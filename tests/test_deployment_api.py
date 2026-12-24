@@ -1,11 +1,10 @@
-import pytest
-
-from modelguard.deployment import DeploymentError
 import base64
 
+import pytest
 from fastapi.testclient import TestClient
 
 from modelguard.api import create_app
+from modelguard.deployment import DeploymentError
 
 
 API_KEY = "deployment-api-test-key-with-at-least-32-characters"
