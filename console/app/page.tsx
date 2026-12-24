@@ -65,7 +65,7 @@ export default function Home() {
   const [investigationPayload, setInvestigationPayload] = useState(JSON.stringify({
     investigation_id: "investigation-001", model_id: "risk", model_version: "1",
     policy_id: "production", policy_version: "1", profile_id: "production-reference",
-    performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
+    contract_id: "eval-v1", performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
     window_end: "2026-12-08T00:00:00Z", labels_as_of: "2026-12-15T00:00:00Z",
     current_features: {}
   }, null, 2));
