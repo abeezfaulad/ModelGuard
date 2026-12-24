@@ -2274,22 +2274,27 @@ def create_app(
             # Candidate eligibility requires two independently signed execution
             # attestations from operator-provisioned evaluator keys. Caller-supplied
             # metric payloads and unsigned runs can never pass this trust gate.
-            trusted_runs = (
+            trusted_execution = (
                 incumbent_run is not None and candidate_run is not None
                 and incumbent_run["execution_attestation_verified"] is True
                 and candidate_run["execution_attestation_verified"] is True
                 and incumbent_run["cohort_identity_verified"] is True
                 and candidate_run["cohort_identity_verified"] is True
+            ) if evidence_refs else False
+            artifact_bound = (
+                incumbent_run is not None and candidate_run is not None
                 and incumbent_run["model_artifact_sha256"] is not None
                 and candidate_run["model_artifact_sha256"] is not None
             ) if evidence_refs else False
-            if not trusted_runs:
+            trust_reasons = []
+            if not trusted_execution:
+                trust_reasons.append("trusted_execution_attestation_required")
+            if not artifact_bound:
+                trust_reasons.append("model_artifact_binding_required")
+            if trust_reasons:
                 result = ValidationResult(
                     "inconclusive",
-                    tuple(dict.fromkeys((
-                        *result.reasons,
-                        "trusted_execution_attestation_required",
-                    ))),
+                    tuple(dict.fromkeys((*result.reasons, *trust_reasons))),
                     result.comparisons,
                 )
             lifecycle_ledger.record_candidate_validation(
