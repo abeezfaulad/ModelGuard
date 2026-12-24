@@ -2352,6 +2352,16 @@ def create_app(
             end = datetime.fromisoformat(payload.window_end.replace("Z", "+00:00"))
             if start.tzinfo is None or end.tzinfo is None or start >= end:
                 raise ValueError("canary telemetry window must be timezone-aware and ordered")
+            max_age_seconds = int(os.environ.get("MODELGUARD_CANARY_MAX_AGE_SECONDS", "86400"))
+            if max_age_seconds < 1:
+                raise ValueError("MODELGUARD_CANARY_MAX_AGE_SECONDS must be positive")
+            now_utc = datetime.now(timezone.utc)
+            age_seconds = (now_utc - end.astimezone(timezone.utc)).total_seconds()
+            duration_seconds = (end - start).total_seconds()
+            if age_seconds > max_age_seconds or age_seconds < -300:
+                raise ValueError("canary telemetry window is stale or future-dated")
+            if duration_seconds > max_age_seconds:
+                raise ValueError("canary telemetry window exceeds the configured maximum age")
             if not all(isfinite(value) for value in (
                 payload.maximum_error_rate, payload.maximum_p95_latency_ms,
                 payload.maximum_regression, payload.p95_latency_ms, payload.regression,
