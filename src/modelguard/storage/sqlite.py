@@ -140,6 +140,8 @@ class SQLiteEventStore:
                 cohort_fingerprint TEXT,
                 attestation_key_id TEXT,
                 attestation_fingerprint TEXT,
+                evaluator_version TEXT,
+                evaluator_image_digest TEXT,
                 created_at TEXT NOT NULL,
                 created_by TEXT NOT NULL,
                 PRIMARY KEY(workspace_id, run_id),
@@ -347,6 +349,14 @@ class SQLiteEventStore:
             if "attestation_fingerprint" not in run_columns:
                 self._connection.execute(
                     "ALTER TABLE evaluation_runs ADD COLUMN attestation_fingerprint TEXT"
+                )
+            if "evaluator_version" not in run_columns:
+                self._connection.execute(
+                    "ALTER TABLE evaluation_runs ADD COLUMN evaluator_version TEXT"
+                )
+            if "evaluator_image_digest" not in run_columns:
+                self._connection.execute(
+                    "ALTER TABLE evaluation_runs ADD COLUMN evaluator_image_digest TEXT"
                 )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
@@ -982,6 +992,8 @@ class SQLiteEventStore:
         cohort_fingerprint: str | None = None,
         attestation_key_id: str | None = None,
         attestation_fingerprint: str | None = None,
+        evaluator_version: str | None = None,
+        evaluator_image_digest: str | None = None,
     ) -> bool:
         """Persist an immutable evaluation result recomputed from stored prediction/label events."""
         identity = (workspace_id, run_id, model_id, model_version, performance_kind,
@@ -1006,6 +1018,15 @@ class SQLiteEventStore:
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", attestation_fingerprint or "")
         ):
             raise ValueError("invalid evaluator attestation metadata")
+        if attestation_key_id is None:
+            if evaluator_version is not None or evaluator_image_digest is not None:
+                raise ValueError("evaluator identity requires a verified attestation")
+        elif (
+            not isinstance(evaluator_version, str)
+            or not evaluator_version.strip() or len(evaluator_version) > 128
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", evaluator_image_digest or "")
+        ):
+            raise ValueError("invalid evaluator runtime identity")
         if type(sample_count) is not int or sample_count < 1:
             raise ValueError("sample_count must be a positive integer")
         if performance_kind not in {"classification", "regression"}:
@@ -1038,13 +1059,15 @@ class SQLiteEventStore:
                 model_id, model_version, contract_fingerprint, performance_kind,
                 metric_name, window_start, window_end, labels_as_of, sample_count,
                 metrics_json, snapshot_fingerprint, cohort_fingerprint,
-                attestation_key_id, attestation_fingerprint, created_by,
+                attestation_key_id, attestation_fingerprint,
+                evaluator_version, evaluator_image_digest, created_by,
             )
             existing = self._connection.execute(
                 "SELECT model_id, model_version, contract_fingerprint, performance_kind, "
                 "metric_name, window_start, window_end, labels_as_of, sample_count, "
                 "metrics_json, snapshot_fingerprint, cohort_fingerprint, "
-                "attestation_key_id, attestation_fingerprint, created_by "
+                "attestation_key_id, attestation_fingerprint, "
+                "evaluator_version, evaluator_image_digest, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1057,13 +1080,14 @@ class SQLiteEventStore:
                 "(workspace_id, run_id, model_id, model_version, contract_fingerprint, "
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
                 "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, "
-                "attestation_key_id, attestation_fingerprint, created_at, created_by) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "attestation_key_id, attestation_fingerprint, evaluator_version, evaluator_image_digest, "
+                "created_at, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     workspace_id, run_id, model_id, model_version, contract_fingerprint,
                     performance_kind, metric_name, window_start, window_end, labels_as_of,
                     sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint,
-                    attestation_key_id, attestation_fingerprint, created_at, created_by,
+                    attestation_key_id, attestation_fingerprint, evaluator_version, evaluator_image_digest, created_at, created_by,
                 ),
             )
             self._append_security_audit_event_locked(
@@ -1080,6 +1104,8 @@ class SQLiteEventStore:
                     "cohort_fingerprint": cohort_fingerprint,
                     "attestation_key_id": attestation_key_id,
                     "attestation_fingerprint": attestation_fingerprint,
+                    "evaluator_version": evaluator_version,
+                    "evaluator_image_digest": evaluator_image_digest,
                 },
             )
         return True
@@ -1093,7 +1119,8 @@ class SQLiteEventStore:
                 "SELECT run_id, model_id, model_version, contract_fingerprint, "
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
                 "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, "
-                "attestation_key_id, attestation_fingerprint, created_at, created_by "
+                "attestation_key_id, attestation_fingerprint, "
+                "evaluator_version, evaluator_image_digest, created_at, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1115,6 +1142,8 @@ class SQLiteEventStore:
             ),
             "attestation_key_id": row["attestation_key_id"],
             "attestation_fingerprint": row["attestation_fingerprint"],
+            "evaluator_version": row["evaluator_version"],
+            "evaluator_image_digest": row["evaluator_image_digest"],
             "execution_attestation_verified": row["attestation_fingerprint"] is not None,
             "cohort_identity_verified": (
                 row["attestation_fingerprint"] is not None
