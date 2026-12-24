@@ -154,6 +154,10 @@ def test_local_deployment_api_requires_validation_canary_and_one_use_approval(tm
     assert rollback.status_code == 200, rollback.text
     assert rollback.json()["current_version"] == "incumbent"
     assert rollback.json()["rollback_version"] == "candidate"
+    audit = client.get("/api/v1/deployments/risk/audit", headers=headers)
+    assert audit.status_code == 200, audit.text
+    actions = {event["action"] for event in audit.json()["events"]}
+    assert {"register_artifact", "validate", "canary", "approve", "promote", "rollback"} <= actions
 
 
 def test_local_deployment_api_rejects_bad_artifacts_and_failed_canaries(tmp_path):
