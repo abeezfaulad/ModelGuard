@@ -55,3 +55,27 @@ def verify_evaluation_attestation(
     except Exception as exc:
         raise ValueError("evaluation execution attestation signature is invalid") from exc
     return "sha256:" + hashlib.sha256(message).hexdigest()
+
+def sign_evaluation_attestation(
+    *, key_id: str, private_key_pem: bytes, fields: Mapping[str, Any],
+) -> dict[str, str]:
+    """Sign canonical evidence fields with an Ed25519 evaluator private key.
+
+    This helper belongs in the trusted evaluator process. Keep the PEM in that
+    process's secret manager; never send it to the ModelGuard API.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", key_id):
+        raise ValueError("invalid evaluator key_id")
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        private_key = serialization.load_pem_private_key(private_key_pem, password=None)
+    except (ImportError, ValueError, TypeError) as exc:
+        raise ValueError("invalid Ed25519 evaluator private key PEM") from exc
+    if not isinstance(private_key, Ed25519PrivateKey):
+        raise ValueError("evaluator private key must use Ed25519")
+    signature = private_key.sign(canonical_attestation_message(fields))
+    return {
+        "key_id": key_id,
+        "signature": base64.b64encode(signature).decode("ascii"),
+    }
