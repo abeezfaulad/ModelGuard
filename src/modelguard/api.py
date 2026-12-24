@@ -7,7 +7,7 @@ import re
 import sqlite3
 import hashlib
 import time
-from math import ceil, isfinite
+from math import ceil, isclose, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -2069,6 +2069,15 @@ def create_app(
                 or evaluation_run.get("window_end") != window.get("end_exclusive")
                 or evaluation_run.get("labels_as_of") != window.get("labels_as_of")
                 or evaluation_run.get("sample_count") != evidence.get("performance", {}).get("labeled_count")
+                or not isclose(
+                    evaluation_run.get("metrics", {}).get(
+                        "accuracy" if contract_evidence.get("performance_kind") == "classification" else "mae"
+                    ),
+                    evidence.get("performance", {}).get("metrics", {}).get(
+                        "accuracy" if contract_evidence.get("performance_kind") == "classification" else "mae"
+                    ),
+                    rel_tol=1e-12, abs_tol=1e-12,
+                )
             ):
                 raise LifecyclePolicyError(
                     "retraining requires a trusted evaluator-attested run matching the investigation snapshot"
