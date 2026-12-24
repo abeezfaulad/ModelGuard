@@ -391,6 +391,29 @@ class DeploymentController:
             self.db.execute("INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)", (model_id,"rollback",current,target,approved_by,reason))
         return {"model_id": model_id, "current_version": target, "rollback_version": current}
 
+    def has_artifact(self, model_id: str, version: str) -> bool:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        row = self.db.execute(
+            "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
+            (model_id, version),
+        ).fetchone()
+        return bool(
+            row is not None and Path(row["path"]).is_file()
+            and self._digest(Path(row["path"])) == row["sha256"]
+        )
+
+    def list_audit(self, model_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        model_id = self._valid(model_id, "model_id")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        rows = self.db.execute(
+            "SELECT action,from_version,to_version,actor,reason "
+            "FROM deployment_audit WHERE model_id=? ORDER BY id DESC LIMIT ?",
+            (model_id, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def current(self, model_id: str) -> dict[str, Any] | None:
         row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
         if row is None:
