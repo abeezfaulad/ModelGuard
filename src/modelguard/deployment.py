@@ -68,6 +68,12 @@ class DeploymentController:
                 comparisons_json TEXT NOT NULL, validated_by TEXT NOT NULL,
                 PRIMARY KEY(model_id, version)
             );
+            CREATE TRIGGER IF NOT EXISTS deployment_audit_no_update
+            BEFORE UPDATE ON deployment_audit
+            BEGIN SELECT RAISE(ABORT, 'deployment audit is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS deployment_audit_no_delete
+            BEFORE DELETE ON deployment_audit
+            BEGIN SELECT RAISE(ABORT, 'deployment audit is append-only'); END;
         """)
 
     @staticmethod
