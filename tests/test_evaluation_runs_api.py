@@ -369,6 +369,11 @@ def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path,
     assert validated.status_code == 201, validated.text
     assert validated.json()["status"] == "approved"
     assert validated.json()["deployment_authorized"] is False
+    deployment_validation = client.app.state.deployment_controller.db.execute(
+        "SELECT status FROM candidate_validations WHERE model_id=? AND version=?",
+        ("risk", "candidate"),
+    ).fetchone()
+    assert deployment_validation["status"] == "approved"
 
 
 def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path, monkeypatch):

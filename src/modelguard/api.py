@@ -1,11 +1,13 @@
 """Optional FastAPI registry and ingestion app; install modelguard[api] to use it."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import sqlite3
 import hashlib
+import tempfile
 import time
 from math import ceil, isclose, isfinite
 from contextlib import asynccontextmanager
@@ -31,6 +33,7 @@ from modelguard.security import (
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
 from modelguard.evaluation import assess_window_contract_comparability
+from modelguard.deployment import DeploymentController, DeploymentError
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
@@ -248,6 +251,37 @@ class CanaryCheckIn(BaseModel):
     p95_latency_ms: float = Field(ge=0)
     regression: float = Field(ge=0, le=1)
 
+class DeploymentArtifactIn(BaseModel):
+    model_id: str = Field(min_length=1, max_length=128)
+    version: str = Field(min_length=1, max_length=128)
+    artifact_base64: str = Field(min_length=4, max_length=22369624)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeploymentCanaryIn(BaseModel):
+    deployment_id: str = Field(min_length=1, max_length=200)
+    minimum_requests: int = Field(ge=1)
+    maximum_error_rate: float = Field(ge=0, le=1)
+    maximum_p95_latency_ms: float = Field(ge=0)
+    maximum_regression: float = Field(default=0, ge=0, le=1)
+    requests: int = Field(ge=0)
+    errors: int = Field(ge=0)
+    p95_latency_ms: float = Field(ge=0)
+    regression: float = Field(ge=0, le=1)
+
+
+class DeploymentApprovalIn(BaseModel):
+    canary_deployment_id: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class DeploymentPromotionIn(BaseModel):
+    approval_id: str = Field(min_length=1, max_length=100)
+
+
+class DeploymentRollbackIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
 
 def create_app(
     database: str = "modelguard.db",
@@ -321,6 +355,13 @@ def create_app(
     database = os.environ.get("MODELGUARD_DATABASE", database)
     store = SQLiteEventStore(database)
     notification_service = NotificationService(database)
+    deployment_root = os.environ.get("MODELGUARD_DEPLOYMENT_DIR")
+    if deployment_root is None:
+        deployment_root = (
+            tempfile.mkdtemp(prefix="modelguard-deployments-")
+            if database == ":memory:" else f"{database}.deployments"
+        )
+    deployment_controller = DeploymentController(deployment_root)
     lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
     lifecycle_ledger = LifecycleLedger(lifecycle_database)
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
@@ -343,12 +384,14 @@ def create_app(
         yield
         lifecycle_ledger.close()
         notification_service.close()
+        deployment_controller.close()
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
     app.state.notification_service = notification_service
+    app.state.deployment_controller = deployment_controller
 
     def authenticate_bearer(
         supplied: str, selected_workspace: str | None,
@@ -2243,7 +2286,14 @@ def create_app(
                 reasons=result.reasons, comparisons=result.comparisons,
                 validated_by=principal.credential_id, evidence_refs=evidence_refs,
             )
-        except (ValueError, TypeError, LifecyclePolicyError) as exc:
+            if trusted_runs:
+                deployment_controller.record_candidate_validation_result(
+                    payload.model_id, candidate_run["model_version"],
+                    status=result.status, reasons=result.reasons,
+                    comparisons=result.comparisons,
+                    validated_by=principal.credential_id,
+                )
+        except (ValueError, TypeError, LifecyclePolicyError, DeploymentError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
                 "reasons": result.reasons, "comparisons": result.comparisons,
@@ -2280,6 +2330,156 @@ def create_app(
                 "error_rate": result.error_rate, "p95_latency_ms": result.p95_latency_ms,
                 "regression": result.regression,
                 "promotion_authorized": False}
+
+    @app.post("/api/v1/deployments/artifacts", status_code=201)
+    def register_deployment_artifact(
+        payload: DeploymentArtifactIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+            model_id=payload.model_id,
+        )
+        if not store.has_model_version(model_id=payload.model_id, version=payload.version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        try:
+            content = base64.b64decode(payload.artifact_base64, validate=True)
+            digest = deployment_controller.register_artifact_bytes(
+                payload.model_id, payload.version, content, config=payload.config,
+                registered_by=principal.credential_id,
+            )
+        except (TypeError, ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "registered": True, "model_id": payload.model_id,
+            "version": payload.version, "sha256": digest,
+            "deployment_mode": "local_artifact_store",
+        }
+
+    @app.post("/api/v1/deployments/{model_id}/{version}/canary", status_code=201)
+    def record_local_deployment_canary(
+        model_id: str, version: str, payload: DeploymentCanaryIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        if not store.has_model_version(model_id=model_id, version=version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        try:
+            result = deployment_controller.record_canary(
+                model_id, version, deployment_id=payload.deployment_id,
+                checked_by=principal.credential_id, requests=payload.requests,
+                errors=payload.errors, p95_latency_ms=payload.p95_latency_ms,
+                regression=payload.regression, minimum_requests=payload.minimum_requests,
+                maximum_error_rate=payload.maximum_error_rate,
+                maximum_p95_latency_ms=payload.maximum_p95_latency_ms,
+                maximum_regression=payload.maximum_regression,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            **result,
+            "telemetry_provenance": "operator_submitted_not_independently_probed",
+            "promotion_authorized": False,
+        }
+
+    @app.post("/api/v1/deployments/{model_id}/{version}/approve", status_code=201)
+    def approve_local_deployment(
+        model_id: str, version: str, payload: DeploymentApprovalIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        if not store.has_model_version(model_id=model_id, version=version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        try:
+            approval_id = deployment_controller.approve_candidate(
+                model_id, version, canary_deployment_id=payload.canary_deployment_id,
+                approved_by=principal.credential_id, reason=payload.reason,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"approved": True, "approval_id": approval_id, "version": version}
+
+    @app.post("/api/v1/deployments/{model_id}/{version}/promote", status_code=200)
+    def promote_local_deployment(
+        model_id: str, version: str, payload: DeploymentPromotionIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        if not store.has_model_version(model_id=model_id, version=version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        try:
+            result = deployment_controller.promote(
+                model_id, version, approval_id=payload.approval_id,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {**result, "deployment_mode": "local_pointer_only"}
+
+    @app.post("/api/v1/deployments/{model_id}/rollback", status_code=200)
+    def rollback_local_deployment(
+        model_id: str, payload: DeploymentRollbackIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            result = deployment_controller.rollback(
+                model_id, approved_by=principal.credential_id, reason=payload.reason,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {**result, "deployment_mode": "local_pointer_only"}
+
+    @app.get("/api/v1/deployments/{model_id}/audit")
+    def list_local_deployment_audit(
+        model_id: str, limit: int = 100,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            events = deployment_controller.list_audit(model_id, limit=limit)
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"model_id": model_id, "events": events, "limit": limit}
+
+    @app.get("/api/v1/deployments/{model_id}/current")
+    def get_local_deployment(
+        model_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            result = deployment_controller.current(model_id)
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="no local deployment is registered")
+        result.pop("artifact_path", None)
+        return {**result, "deployment_mode": "local_pointer_only"}
 
     @app.get("/api/v1/lifecycle/audit/verify")
     def verify_lifecycle_audit(

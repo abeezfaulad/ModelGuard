@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import uuid
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from modelguard.validation import MetricConstraint, validate_candidate as evaluate_candidate
@@ -29,7 +30,11 @@ class DeploymentController:
         self.root = Path(root).resolve()
         self.artifacts = self.root / "artifacts"
         self.artifacts.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(self.root / "deployments.sqlite3"), timeout=5.0)
+        self._lock = RLock()
+        self.db = sqlite3.connect(
+            str(self.root / "deployments.sqlite3"), timeout=5.0,
+            check_same_thread=False,
+        )
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
@@ -63,6 +68,12 @@ class DeploymentController:
                 comparisons_json TEXT NOT NULL, validated_by TEXT NOT NULL,
                 PRIMARY KEY(model_id, version)
             );
+            CREATE TRIGGER IF NOT EXISTS deployment_audit_no_update
+            BEFORE UPDATE ON deployment_audit
+            BEGIN SELECT RAISE(ABORT, 'deployment audit is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS deployment_audit_no_delete
+            BEFORE DELETE ON deployment_audit
+            BEGIN SELECT RAISE(ABORT, 'deployment audit is append-only'); END;
         """)
 
     @staticmethod
@@ -79,10 +90,78 @@ class DeploymentController:
                 h.update(chunk)
         return h.hexdigest()
 
-    def register_artifact(self, model_id: str, version: str, source: str | Path,
-                          *, config: dict[str, Any] | None = None) -> str:
+    def register_artifact_bytes(
+        self, model_id: str, version: str, content: bytes,
+        *, config: dict[str, Any] | None = None,
+        registered_by: str = "local_process",
+    ) -> str:
+        """Register bounded artifact bytes without accepting a caller filesystem path."""
+        if not isinstance(content, bytes) or not content:
+            raise ValueError("artifact content must be non-empty bytes")
+        if len(content) > 16 * 1024 * 1024:
+            raise ValueError("artifact exceeds the 16 MiB local API upload limit")
+        incoming = self.root / ".incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(dir=incoming, prefix="artifact-", delete=False)
+        temporary_path = Path(handle.name)
+        try:
+            with handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return self.register_artifact(
+                model_id, version, temporary_path, config=config,
+                registered_by=registered_by,
+            )
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def record_candidate_validation_result(
+        self, model_id: str, version: str, *, status: str,
+        reasons: tuple[str, ...], comparisons: dict[str, Any], validated_by: str,
+    ) -> None:
+        """Persist a lifecycle-API validation result for the local deployment gate."""
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
+        if status not in {"approved", "rejected", "inconclusive"}:
+            raise ValueError("invalid candidate validation status")
+        if not isinstance(validated_by, str) or not validated_by.strip():
+            raise ValueError("validated_by is required")
+        reasons_json = json.dumps(list(reasons), separators=(",", ":"))
+        comparisons_json = json.dumps(
+            comparisons, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute(
+                "SELECT status,reasons_json,comparisons_json,validated_by "
+                "FROM candidate_validations WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            expected = (status, reasons_json, comparisons_json, validated_by)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise DeploymentError("candidate validation is immutable for this artifact version")
+                return
+            self.db.execute(
+                "INSERT INTO candidate_validations VALUES(?,?,?,?,?,?)",
+                (model_id, version, status, reasons_json, comparisons_json, validated_by),
+            )
+            self.db.execute(
+                "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                "VALUES(?,?,?,?,?,?)",
+                (model_id, "validate", None, version, validated_by,
+                 status + ":" + ",".join(reasons)),
+            )
+
+    def register_artifact(
+        self, model_id: str, version: str, source: str | Path, *,
+        config: dict[str, Any] | None = None, registered_by: str = "local_process",
+    ) -> str:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        if not isinstance(registered_by, str) or not registered_by.strip():
+            raise ValueError("registered_by is required")
         source_path = Path(source).resolve(strict=True)
         if not source_path.is_file():
             raise ValueError("artifact source must be a regular file")
@@ -90,13 +169,16 @@ class DeploymentController:
         destination_dir = self.artifacts / model_id / version
         destination_dir.mkdir(parents=True, exist_ok=True)
         destination = destination_dir / "model.artifact"
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            existing = self.db.execute("SELECT sha256 FROM artifacts WHERE model_id=? AND version=?", (model_id, version)).fetchone()
+            existing = self.db.execute(
+                "SELECT sha256,config_json FROM artifacts WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
             digest = self._digest(source_path)
             if existing:
-                if existing["sha256"] != digest:
-                    raise DeploymentError("artifact version is immutable and already has different content")
+                if existing["sha256"] != digest or existing["config_json"] != config_json:
+                    raise DeploymentError("artifact version is immutable and already has different content or config")
                 return digest
             fd, temporary = tempfile.mkstemp(dir=destination_dir, prefix=".incoming-")
             os.close(fd)
@@ -108,6 +190,11 @@ class DeploymentController:
                 os.replace(copied, destination)
                 self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?)",
                                 (model_id, version, str(destination), digest, config_json))
+                self.db.execute(
+                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (model_id, "register_artifact", None, version, registered_by, digest),
+                )
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
@@ -150,7 +237,7 @@ class DeploymentController:
                    "reasons": reasons}
         metrics_json = json.dumps(metrics, allow_nan=False, sort_keys=True)
         checked_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute(
                 "SELECT model_id,version,status,metrics_json,checked_by FROM deployment_canaries WHERE deployment_id=?",
@@ -166,6 +253,11 @@ class DeploymentController:
                     (deployment_id, model_id, version, status, metrics_json,
                      checked_by, checked_at),
                 )
+                self.db.execute(
+                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (model_id, "canary", None, version, checked_by, status + ":" + metrics_json),
+                )
         return {"deployment_id": deployment_id, "status": status,
                 "reasons": reasons, **metrics}
 
@@ -179,10 +271,11 @@ class DeploymentController:
         version = self._valid(version, "version")
         if not validated_by.strip():
             raise ValueError("validated_by is required")
-        artifact = self.db.execute(
-            "SELECT sha256 FROM artifacts WHERE model_id=? AND version=?",
-            (model_id, version),
-        ).fetchone()
+        with self._lock:
+            artifact = self.db.execute(
+                "SELECT sha256 FROM artifacts WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
         if artifact is None:
             raise DeploymentError("candidate artifact is not registered")
         result = evaluate_candidate(
@@ -200,7 +293,7 @@ class DeploymentController:
         )
         reasons_json = json.dumps(result.reasons)
         comparisons_json = json.dumps(result.comparisons, sort_keys=True, allow_nan=False)
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute(
                 "SELECT status,reasons_json,comparisons_json,validated_by FROM candidate_validations "
@@ -233,7 +326,7 @@ class DeploymentController:
         version = self._valid(version, "version")
         if not approved_by.strip() or not reason.strip():
             raise ValueError("approver and reason are required")
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             artifact = self.db.execute(
                 "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
@@ -267,7 +360,7 @@ class DeploymentController:
     def promote(self, model_id: str, version: str, *, approval_id: str) -> dict[str, str | None]:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             approval = self.db.execute(
                 "SELECT approved_by,reason FROM deployment_approvals "
@@ -307,7 +400,7 @@ class DeploymentController:
         model_id = self._valid(model_id, "model_id")
         if not approved_by.strip():
             raise ValueError("approved_by is required")
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute("SELECT current_version,rollback_version FROM deployments WHERE model_id=?", (model_id,)).fetchone()
             if row is None or row["rollback_version"] is None:
@@ -320,8 +413,21 @@ class DeploymentController:
             self.db.execute("INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)", (model_id,"rollback",current,target,approved_by,reason))
         return {"model_id": model_id, "current_version": target, "rollback_version": current}
 
+    def list_audit(self, model_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        model_id = self._valid(model_id, "model_id")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("audit limit must be between 1 and 500")
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id,model_id,action,from_version,to_version,actor,reason "
+                "FROM deployment_audit WHERE model_id=? ORDER BY id DESC LIMIT ?",
+                (model_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def current(self, model_id: str) -> dict[str, Any] | None:
-        row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
+        with self._lock:
+            row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
         if row is None:
             return None
         path = Path(row["path"])
@@ -330,4 +436,5 @@ class DeploymentController:
         return {"model_id": model_id, "version": row["current_version"], "artifact_path": str(path), "sha256": row["sha256"], "config": json.loads(row["config_json"])}
 
     def close(self) -> None:
-        self.db.close()
+        with self._lock:
+            self.db.close()
