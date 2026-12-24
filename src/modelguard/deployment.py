@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import uuid
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from modelguard.validation import MetricConstraint, validate_candidate as evaluate_candidate
@@ -29,7 +30,11 @@ class DeploymentController:
         self.root = Path(root).resolve()
         self.artifacts = self.root / "artifacts"
         self.artifacts.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(self.root / "deployments.sqlite3"), timeout=5.0)
+        self._lock = RLock()
+        self.db = sqlite3.connect(
+            str(self.root / "deployments.sqlite3"), timeout=5.0,
+            check_same_thread=False,
+        )
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
@@ -116,7 +121,7 @@ class DeploymentController:
         comparisons_json = json.dumps(
             comparisons, sort_keys=True, separators=(",", ":"), allow_nan=False,
         )
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute(
                 "SELECT status,reasons_json,comparisons_json,validated_by "
@@ -150,7 +155,7 @@ class DeploymentController:
         destination_dir = self.artifacts / model_id / version
         destination_dir.mkdir(parents=True, exist_ok=True)
         destination = destination_dir / "model.artifact"
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute("SELECT sha256 FROM artifacts WHERE model_id=? AND version=?", (model_id, version)).fetchone()
             digest = self._digest(source_path)
@@ -210,7 +215,7 @@ class DeploymentController:
                    "reasons": reasons}
         metrics_json = json.dumps(metrics, allow_nan=False, sort_keys=True)
         checked_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute(
                 "SELECT model_id,version,status,metrics_json,checked_by FROM deployment_canaries WHERE deployment_id=?",
@@ -239,10 +244,11 @@ class DeploymentController:
         version = self._valid(version, "version")
         if not validated_by.strip():
             raise ValueError("validated_by is required")
-        artifact = self.db.execute(
-            "SELECT sha256 FROM artifacts WHERE model_id=? AND version=?",
-            (model_id, version),
-        ).fetchone()
+        with self._lock:
+            artifact = self.db.execute(
+                "SELECT sha256 FROM artifacts WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
         if artifact is None:
             raise DeploymentError("candidate artifact is not registered")
         result = evaluate_candidate(
@@ -260,7 +266,7 @@ class DeploymentController:
         )
         reasons_json = json.dumps(result.reasons)
         comparisons_json = json.dumps(result.comparisons, sort_keys=True, allow_nan=False)
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute(
                 "SELECT status,reasons_json,comparisons_json,validated_by FROM candidate_validations "
@@ -293,7 +299,7 @@ class DeploymentController:
         version = self._valid(version, "version")
         if not approved_by.strip() or not reason.strip():
             raise ValueError("approver and reason are required")
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             artifact = self.db.execute(
                 "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
@@ -327,7 +333,7 @@ class DeploymentController:
     def promote(self, model_id: str, version: str, *, approval_id: str) -> dict[str, str | None]:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             approval = self.db.execute(
                 "SELECT approved_by,reason FROM deployment_approvals "
@@ -367,7 +373,7 @@ class DeploymentController:
         model_id = self._valid(model_id, "model_id")
         if not approved_by.strip():
             raise ValueError("approved_by is required")
-        with self.db:
+        with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute("SELECT current_version,rollback_version FROM deployments WHERE model_id=?", (model_id,)).fetchone()
             if row is None or row["rollback_version"] is None:
@@ -381,7 +387,8 @@ class DeploymentController:
         return {"model_id": model_id, "current_version": target, "rollback_version": current}
 
     def current(self, model_id: str) -> dict[str, Any] | None:
-        row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
+        with self._lock:
+            row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
         if row is None:
             return None
         path = Path(row["path"])
@@ -390,4 +397,5 @@ class DeploymentController:
         return {"model_id": model_id, "version": row["current_version"], "artifact_path": str(path), "sha256": row["sha256"], "config": json.loads(row["config_json"])}
 
     def close(self) -> None:
-        self.db.close()
+        with self._lock:
+            self.db.close()
