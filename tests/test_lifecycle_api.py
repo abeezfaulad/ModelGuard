@@ -130,6 +130,44 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
 
 
 
+def test_retraining_approval_rechecks_contract_bound_evidence(tmp_path):
+    from modelguard.lifecycle import RetrainingPolicy
+
+    client = client_for(tmp_path / "approval-revalidation.db")
+    headers = setup_model(client)
+    client.app.state.event_store.record_investigation(
+        investigation_id="legacy-unbound-approval", model_id="risk", model_version="1",
+        created_at="2026-12-14T12:00:00Z",
+        window_start="2026-12-13T00:00:00Z",
+        window_end="2026-12-14T00:00:00Z",
+        status="degraded", rationale="legacy persisted evidence",
+        evidence={
+            "provenance": "server_recomputed_from_persisted_event_store_snapshot",
+            "performance": {"decision_state": "degraded", "labeled_count": 200},
+        },
+    )
+    decision = client.app.state.lifecycle_ledger.authorize_retraining(
+        request_id="legacy-unbound-request", workspace_id="default",
+        model_id="risk", investigation_id="legacy-unbound-approval",
+        requested_by="bootstrap",
+        policy=RetrainingPolicy("test-policy", "1", True, 4, cooldown_seconds=0),
+        investigation_status="degraded", performance_status="degraded",
+        labeled_samples=200,
+    )
+    assert decision.status == "eligible_for_approval"
+
+    approval = client.post(
+        "/api/v1/lifecycle/retraining/legacy-unbound-request/approve",
+        headers=headers, json={"reason": "attempt legacy approval"},
+    )
+    assert approval.status_code == 409
+    assert "bound to one registered evaluation contract" in approval.json()["detail"]
+    request = client.app.state.lifecycle_ledger.get_retraining_request(
+        "legacy-unbound-request", workspace_id="default",
+    )
+    assert request["status"] == "eligible_for_approval"
+
+
 def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
     client = client_for(
         tmp_path / "lifecycle-disabled.db", retraining_policy_enabled=False,
