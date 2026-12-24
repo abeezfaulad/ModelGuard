@@ -7,7 +7,7 @@ import re
 import sqlite3
 import hashlib
 import time
-from math import ceil, isfinite
+from math import ceil, isclose, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -171,6 +171,7 @@ class EvidenceInvestigationIn(BaseModel):
     policy_id: str = Field(min_length=1, max_length=100)
     policy_version: str = Field(min_length=1, max_length=100)
     profile_id: str = Field(min_length=1, max_length=200)
+    contract_id: str = Field(min_length=1, max_length=200)
     performance_kind: str
     window_start: str = Field(min_length=1, max_length=64)
     window_end: str = Field(min_length=1, max_length=64)
@@ -215,6 +216,7 @@ class RetrainingAuthorizationIn(BaseModel):
     model_id: str = Field(min_length=1, max_length=200)
     model_version: str = Field(min_length=1, max_length=100)
     investigation_id: str = Field(min_length=1, max_length=200)
+    evaluation_run_id: str = Field(min_length=1, max_length=200)
 
 
 class LifecycleApprovalIn(BaseModel):
@@ -1411,19 +1413,45 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        contract_record = store.get_evaluation_contract(
+            workspace_id=principal.workspace_id, model_id=payload.model_id,
+            contract_id=payload.contract_id,
+        )
+        if contract_record is None:
+            raise HTTPException(status_code=404, detail="registered evaluation contract not found")
+        expected_task = (
+            ("binary_classification", "accuracy")
+            if payload.performance_kind == "classification"
+            else ("regression", "mae")
+        )
+        contract = contract_record["contract"]
+        if (contract["task"]["kind"], contract["task"]["metric"]) != expected_task:
+            raise HTTPException(
+                status_code=422,
+                detail="evaluation contract task does not match performance_kind",
+            )
+
         policy = inputs["policy"]["policy"]
         predictions = inputs["predictions"]
         labeled = [event for event in predictions if event["label"] is not None]
+        bound_count = sum(
+            event["contract_fingerprint"] == contract_record["fingerprint"]
+            for event in predictions
+        )
+        contract_bound = bool(predictions) and bound_count == len(predictions)
         performance: dict[str, Any] = {
             "status": "insufficient_evidence",
             "prediction_count": len(predictions),
             "labeled_count": len(labeled),
             "minimum_labeled_samples": policy["min_labeled_samples"],
+            "contract_bound": contract_bound,
             "metrics": None,
             "reason": None,
         }
         performance_state = "insufficient_evidence"
-        if len(labeled) < policy["min_labeled_samples"]:
+        if not contract_bound:
+            performance["reason"] = "evaluation_contract_coverage_missing_or_mixed"
+        elif len(labeled) < policy["min_labeled_samples"]:
             performance["reason"] = "not_enough_labels_available_as_of_evaluation_time"
         elif payload.performance_kind == "classification":
             values = [event["label"] for event in labeled] + [event["prediction"] for event in labeled]
@@ -1562,6 +1590,13 @@ def create_app(
                 "start": payload.window_start, "end_exclusive": payload.window_end,
                 "labels_as_of": payload.labels_as_of,
             },
+            "evaluation_contract": {
+                "contract_id": payload.contract_id,
+                "fingerprint": contract_record["fingerprint"],
+                "status": "bound" if contract_bound else "coverage_missing_or_mixed",
+                "contract_execution_verified": False,
+                "performance_kind": payload.performance_kind,
+            },
             "performance": {**performance, "decision_state": performance_state},
             "drift": drift,
             "operations": operations,
@@ -1572,6 +1607,7 @@ def create_app(
                 "limitations": [
                     "Aggregate drift is a distribution-shift signal, not proof of model degradation.",
                     "Performance decisions use the explicit task-specific threshold in the selected immutable policy.",
+                    "Evaluation contract binding is declared by the ingestion client; preprocessing execution is not cryptographically verified.",
                     "Operational health reflects submitted telemetry, not independently probed infrastructure.",
                     "This evaluation does not authorize retraining, validation, promotion or deployment.",
                 ],
@@ -2009,6 +2045,61 @@ def create_app(
             evidence = investigation.get("evidence", {})
             if evidence.get("provenance") != "server_recomputed_from_persisted_event_store_snapshot":
                 raise LifecyclePolicyError("investigation evidence is not server-recomputed")
+            if not retraining_policy.enabled:
+                disabled_performance = evidence.get("performance", {})
+                disabled_result = lifecycle_ledger.authorize_retraining(
+                    request_id=payload.request_id, workspace_id=principal.workspace_id,
+                    model_id=payload.model_id, investigation_id=payload.investigation_id,
+                    requested_by=principal.credential_id, policy=retraining_policy,
+                    investigation_status=investigation["status"],
+                    performance_status=disabled_performance.get("decision_state", "unknown"),
+                    labeled_samples=disabled_performance.get("labeled_count", 0),
+                    last_retraining_at=lifecycle_ledger.last_approved_retraining_at(
+                        workspace_id=principal.workspace_id, model_id=payload.model_id,
+                    ),
+                )
+                return {
+                    "request_id": payload.request_id, "status": disabled_result.status,
+                    "reasons": disabled_result.reasons, "policy_id": disabled_result.policy_id,
+                    "policy_version": disabled_result.policy_version,
+                }
+            contract_evidence = evidence.get("evaluation_contract", {})
+            if (
+                contract_evidence.get("status") != "bound"
+                or evidence.get("performance", {}).get("contract_bound") is not True
+            ):
+                raise LifecyclePolicyError(
+                    "retraining requires performance evidence bound to one registered evaluation contract"
+                )
+            evaluation_run = store.get_evaluation_run(
+                workspace_id=principal.workspace_id, run_id=payload.evaluation_run_id,
+            )
+            window = evidence.get("window", {})
+            if (
+                evaluation_run is None
+                or evaluation_run.get("execution_attestation_verified") is not True
+                or evaluation_run.get("cohort_identity_verified") is not True
+                or evaluation_run.get("model_id") != payload.model_id
+                or evaluation_run.get("model_version") != payload.model_version
+                or evaluation_run.get("contract_fingerprint") != contract_evidence.get("fingerprint")
+                or evaluation_run.get("performance_kind") != contract_evidence.get("performance_kind")
+                or evaluation_run.get("window_start") != window.get("start")
+                or evaluation_run.get("window_end") != window.get("end_exclusive")
+                or evaluation_run.get("labels_as_of") != window.get("labels_as_of")
+                or evaluation_run.get("sample_count") != evidence.get("performance", {}).get("labeled_count")
+                or not isclose(
+                    evaluation_run.get("metrics", {}).get(
+                        "accuracy" if contract_evidence.get("performance_kind") == "classification" else "mae"
+                    ),
+                    evidence.get("performance", {}).get("metrics", {}).get(
+                        "accuracy" if contract_evidence.get("performance_kind") == "classification" else "mae"
+                    ),
+                    rel_tol=1e-12, abs_tol=1e-12,
+                )
+            ):
+                raise LifecyclePolicyError(
+                    "retraining requires a trusted evaluator-attested run matching the investigation snapshot"
+                )
             performance = evidence.get("performance", {})
             performance_state = performance.get("decision_state", "unknown")
             labeled_samples = performance.get("labeled_count", 0)

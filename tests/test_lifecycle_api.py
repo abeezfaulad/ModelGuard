@@ -1,3 +1,7 @@
+import base64
+import hashlib
+import json
+
 from modelguard.api import create_app
 
 
@@ -16,13 +20,118 @@ def client_for(path, *, retraining_policy_enabled=True):
     ))
 
 
+def _evaluation_contract():
+    return {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "ground-truth binary outcome", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1", "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+
+
 def setup_model(client):
     headers = {"Authorization": f"Bearer {API_KEY}"}
     assert client.post("/api/v1/models", headers=headers,
                        json={"model_id": "risk", "display_name": "Risk"}).status_code == 201
     assert client.post("/api/v1/models/risk/versions", headers=headers,
                        json={"version": "1"}).status_code == 201
+    assert client.post(
+        "/api/v1/models/risk/evaluation-contracts", headers=headers,
+        json={"contract_id": "eval-v1", "contract": _evaluation_contract()},
+    ).status_code == 201
     return headers
+
+
+
+
+def _attest_evaluation_run(client, headers, run_id, window, monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from modelguard.attestation import canonical_attestation_message
+
+    start, end, labels_as_of = window
+    events = client.app.state.event_store.prediction_window(
+        model_id="risk", model_version="1", start=start, end=end,
+        labels_as_of=labels_as_of,
+    )
+    labeled = [event for event in events if event["label"] is not None]
+    snapshot = [
+        {
+            "event_id": event["event_id"],
+            "prediction_id": event["prediction_id"],
+            "occurred_at": event["occurred_at"],
+            "label_revision": event["label_revision"],
+            "label_observed_at": event["label_observed_at"],
+            "prediction": event["prediction"],
+            "label": event["label"],
+            "contract_fingerprint": event["contract_fingerprint"],
+            "cohort_member_fingerprint": event["cohort_member_fingerprint"],
+        }
+        for event in labeled
+    ]
+    snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    snapshot_fingerprint = "sha256:" + hashlib.sha256(snapshot_json.encode()).hexdigest()
+    cohort_members = [event["cohort_member_fingerprint"] for event in labeled]
+    cohort_json = json.dumps(sorted(cohort_members), separators=(",", ":"))
+    cohort_fingerprint = "sha256:" + hashlib.sha256(cohort_json.encode()).hexdigest()
+    contract = client.app.state.event_store.get_evaluation_contract(
+        workspace_id="default", model_id="risk", contract_id="eval-v1",
+    )
+    evaluator_version = "1.0.0"
+    image_digest = "sha256:" + "a" * 64
+    fields = {
+        "schema_version": 1, "workspace_id": "default", "model_id": "risk",
+        "model_version": "1", "run_id": run_id,
+        "contract_fingerprint": contract["fingerprint"],
+        "performance_kind": "classification",
+        "window_start": start, "window_end": end, "labels_as_of": labels_as_of,
+        "sample_count": len(labeled), "snapshot_fingerprint": snapshot_fingerprint,
+        "cohort_fingerprint": cohort_fingerprint,
+        "evaluator_version": evaluator_version,
+        "evaluator_image_digest": image_digest,
+    }
+    if hasattr(monkeypatch, "_lifecycle_evaluator_key"):
+        private_key = monkeypatch._lifecycle_evaluator_key
+    else:
+        private_key = Ed25519PrivateKey.generate()
+        public_key = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        monkeypatch.setenv("MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON", json.dumps({
+            "default": {"lifecycle-evaluator": base64.b64encode(public_key).decode("ascii")}
+        }))
+        monkeypatch.setattr(monkeypatch, "_lifecycle_evaluator_key", private_key, raising=False)
+    signature = base64.b64encode(
+        private_key.sign(canonical_attestation_message(fields))
+    ).decode("ascii")
+    return client.post(
+        "/api/v1/models/risk/evaluation-runs", headers=headers,
+        json={
+            "run_id": run_id, "model_version": "1", "contract_id": "eval-v1",
+            "performance_kind": "classification",
+            "window_start": start, "window_end": end, "labels_as_of": labels_as_of,
+            "minimum_sample_size": 4,
+            "execution_attestation": {
+                "key_id": "lifecycle-evaluator", "signature": signature,
+                "evaluator_version": evaluator_version,
+                "evaluator_image_digest": image_digest,
+            },
+        },
+    )
 
 
 def test_retention_api_enforces_expiry_and_preserves_audit(tmp_path):
@@ -51,55 +160,42 @@ def test_retention_api_enforces_expiry_and_preserves_audit(tmp_path):
     assert client.get("/api/v1/security/audit/verify", headers=headers).json()["valid"] is True
 
 
-def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_path):
+def test_retraining_authorization_rejects_unattested_manual_evidence(tmp_path):
     client = client_for(tmp_path / "lifecycle-api.db")
     headers = setup_model(client)
+    contract_record = client.app.state.event_store.get_evaluation_contract(
+        workspace_id="default", model_id="risk", contract_id="eval-v1",
+    )
     client.app.state.event_store.record_investigation(
         investigation_id="inv-1", model_id="risk", model_version="1",
         created_at="2026-12-14T12:00:00Z",
         window_start="2026-12-13T00:00:00Z",
         window_end="2026-12-14T00:00:00Z",
-        status="degraded", rationale="persisted server evaluation",
+        status="degraded", rationale="manually supplied evidence fixture",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "degraded", "labeled_count": 200},
+            "evaluation_contract": {
+                "status": "bound", "contract_id": "eval-v1",
+                "fingerprint": contract_record["fingerprint"],
+                "performance_kind": "classification",
+            },
+            "window": {
+                "start": "2026-12-13T00:00:00Z",
+                "end_exclusive": "2026-12-14T00:00:00Z",
+                "labels_as_of": "2026-12-15T00:00:00Z",
+            },
+            "performance": {
+                "decision_state": "degraded", "labeled_count": 200,
+                "contract_bound": True, "metrics": {"accuracy": 0.1},
+            },
         },
     )
-    request = {
+    response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
         "request_id": "train-1", "model_id": "risk", "model_version": "1",
-        "investigation_id": "inv-1",
-        "policy_id": "production", "policy_version": "4", "enabled": True,
-        "min_labeled_samples": 100, "cooldown_seconds": 0,
-    }
-    authorized = client.post("/api/v1/lifecycle/retraining/authorize",
-                             headers=headers, json=request)
-    assert authorized.status_code == 201
-    assert authorized.json()["status"] == "eligible_for_approval"
-    # Caller-supplied policy identity/thresholds in the request are ignored;
-    # the returned identity is the deployment-owned policy frozen at startup.
-    assert authorized.json()["policy_id"] == "integration-managed"
-    assert authorized.json()["policy_version"] == "test-1"
-    assert client.post("/api/v1/lifecycle/retraining/train-1/approve",
-                       headers=headers, json={"reason": "reviewed evidence"}).status_code == 200
-
-    client.app.state.event_store.record_investigation(
-        investigation_id="inv-drift", model_id="risk", model_version="1",
-        created_at="2026-12-14T12:01:00Z",
-        window_start="2026-12-13T00:00:00Z",
-        window_end="2026-12-14T00:00:00Z", status="degraded",
-        rationale="drift without performance regression",
-        evidence={
-            "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "healthy", "labeled_count": 200},
-        },
-    )
-    drift_only = dict(request, request_id="train-drift-only", investigation_id="inv-drift")
-    denied = client.post("/api/v1/lifecycle/retraining/authorize",
-                         headers=headers, json=drift_only)
-    assert denied.status_code == 201
-    assert denied.json()["status"] == "denied"
-    assert "performance_degradation_required" in denied.json()["reasons"]
-
+        "investigation_id": "inv-1", "evaluation_run_id": "missing-run",
+    })
+    assert response.status_code == 422
+    assert "trusted evaluator-attested run" in response.json()["detail"]
 
 
 def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
@@ -115,12 +211,14 @@ def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
         rationale="persisted server evaluation",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "degraded", "labeled_count": 500},
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "degraded", "labeled_count": 500, "contract_bound": True},
         },
     )
     response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
         "request_id": "caller-enable-attempt", "model_id": "risk",
         "model_version": "1", "investigation_id": "inv-disabled",
+        "evaluation_run_id": "not-needed-when-disabled",
         "policy_id": "attacker-policy", "policy_version": "999",
         "enabled": True, "min_labeled_samples": 1, "cooldown_seconds": 0,
     })
@@ -156,7 +254,7 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert canary.json()["promotion_authorized"] is False
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
 
-def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path):
+def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path, monkeypatch):
     """Exercise the real ingestion -> evaluation -> authorization API path."""
     client = client_for(tmp_path / "evidence-to-lifecycle.db")
     headers = setup_model(client)
@@ -191,7 +289,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     )
     assert profile.status_code == 201
 
-    def add_window(window_id, start_date, end_date, labels, predictions):
+    def add_window(window_id, start_date, end_date, labels, predictions, bound=True):
         start = f"{start_date}T00:00:00Z"
         end = f"{end_date}T00:00:00Z"
         for index, (prediction, label) in enumerate(zip(predictions, labels)):
@@ -203,7 +301,12 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
                 "prediction_id": f"{window_id}-prediction-{index}",
                 "occurred_at": occurred, "prediction": prediction,
                 "confidence": 0.8,
+                "cohort_member_fingerprint": "sha256:" + hashlib.sha256(
+                    f"{window_id}-member-{index}".encode()
+                ).hexdigest(),
             }
+            if bound:
+                event["evaluation_contract_id"] = "eval-v1"
             accepted = client.post("/api/v1/predictions", headers=headers, json=event)
             assert accepted.status_code == 200
             attached = client.post("/api/v1/labels", headers=headers, json={
@@ -229,7 +332,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
             "investigation_id": investigation_id,
             "model_id": "risk", "model_version": "1",
             "policy_id": "production", "policy_version": "v1",
-            "profile_id": "baseline-v1",
+            "profile_id": "baseline-v1", "contract_id": "eval-v1",
             "performance_kind": "classification",
             "window_start": start, "window_end": end,
             "labels_as_of": labels_as_of,
@@ -241,11 +344,12 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
         )
         return response.json()
 
-    def authorize(investigation_id, request_id):
+    def authorize(investigation_id, request_id, evaluation_run_id):
         return client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
             "request_id": request_id,
             "model_id": "risk", "model_version": "1",
             "investigation_id": investigation_id,
+            "evaluation_run_id": evaluation_run_id,
             "policy_id": "retraining", "policy_version": "v1",
             "enabled": True, "min_labeled_samples": 4,
             "cooldown_seconds": 0,
@@ -258,11 +362,15 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     )
     degraded = evaluate("inv-degraded", degraded_window, baseline)
     assert degraded["status"] == "degraded"
+    degraded_run = _attest_evaluation_run(
+        client, headers, "run-degraded", degraded_window, monkeypatch,
+    )
+    assert degraded_run.status_code == 201, degraded_run.text
     assert degraded["evidence"]["performance"]["decision_state"] == "degraded"
     assert degraded["evidence"]["drift"]["status"] == "within_threshold"
     assert degraded["evidence"]["operations"]["status"] == "healthy"
 
-    eligible = authorize("inv-degraded", "train-degraded")
+    eligible = authorize("inv-degraded", "train-degraded", "run-degraded")
     assert eligible.status_code == 201
     assert eligible.json()["status"] == "eligible_for_approval"
     approved = client.post(
@@ -302,9 +410,13 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     }}
     drift_only = evaluate("inv-drift-only", drift_window, shifted)
     assert drift_only["evidence"]["performance"]["decision_state"] == "healthy"
+    drift_run = _attest_evaluation_run(
+        client, headers, "run-drift-only", drift_window, monkeypatch,
+    )
+    assert drift_run.status_code == 201, drift_run.text
     assert drift_only["evidence"]["drift"]["status"] in {"drift_detected", "mixed_evidence"}
     assert drift_only["status"] == "warning"
-    denied_drift = authorize("inv-drift-only", "train-drift-only")
+    denied_drift = authorize("inv-drift-only", "train-drift-only", "run-drift-only")
     assert denied_drift.status_code == 201
     assert denied_drift.json()["status"] == "denied"
 
@@ -315,9 +427,21 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     )
     insufficient = evaluate("inv-insufficient", insufficient_window, baseline)
     assert insufficient["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
-    denied_insufficient = authorize("inv-insufficient", "train-insufficient")
-    assert denied_insufficient.status_code == 201
-    assert denied_insufficient.json()["status"] == "denied"
+    denied_insufficient = authorize("inv-insufficient", "train-insufficient", "missing-run")
+    assert denied_insufficient.status_code == 422
+    assert "trusted evaluator-attested run" in denied_insufficient.json()["detail"]
+
+    # A fully labeled but unbound legacy window cannot support retraining.
+    unbound_window = add_window(
+        "unbound", "2026-12-15", "2026-12-16",
+        labels=[0, 1, 0, 1], predictions=[1, 0, 1, 0], bound=False,
+    )
+    unbound = evaluate("inv-unbound", unbound_window, baseline)
+    assert unbound["evidence"]["evaluation_contract"]["status"] == "coverage_missing_or_mixed"
+    assert unbound["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
+    denied_unbound = authorize("inv-unbound", "train-unbound", "missing-unbound-run")
+    assert denied_unbound.status_code == 422
+    assert "bound to one registered evaluation contract" in denied_unbound.json()["detail"]
 
     assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
