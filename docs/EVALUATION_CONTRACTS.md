@@ -157,3 +157,9 @@ Candidate runs must also carry the same evaluator version and immutable image di
 `POST /api/v1/investigations/evaluate` requires a registered `contract_id`. The registered contract's task kind and metric must match the selected performance evaluator, and every prediction in the evaluation window must be bound to that exact contract fingerprint before performance metrics can influence the investigation decision. Missing, legacy-unbound or mixed-contract windows remain insufficient performance evidence.
 
 The persisted evidence bundle records the contract ID/fingerprint and whether the full window was bound. Retraining authorization checks that persisted contract-binding result again; it rejects investigations whose performance evidence was computed from unbound or mixed-contract events. Contract binding is a declared ingestion relationship, not cryptographic proof that preprocessing executed as declared.
+
+## Attested historical comparisons
+
+The historical monitoring comparison endpoint remains descriptive-only when called with windows alone. To obtain a qualified degradation conclusion, provide both `baseline_run_id` and `current_run_id` for immutable evaluation runs that exactly match the requested model/version, windows, label cutoff and contract fingerprints.
+
+Both runs must have trusted evaluator signatures, server-recomputed snapshot fingerprints, verified cohort identity, the same cohort fingerprint, the same evaluator key/version/image identity, and the same artifact-bound model SHA-256. Run sample counts must match the persisted labeled windows. Any missing attestation is insufficient evidence; a cohort, artifact, evaluator or window mismatch is incomparable. Only the attested path may set `degradation_supported` to a boolean. Window-only comparisons continue to return `degradation_supported: null`.
