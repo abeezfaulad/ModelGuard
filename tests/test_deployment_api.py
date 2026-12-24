@@ -50,6 +50,11 @@ def test_local_deployment_api_requires_validation_canary_and_one_use_approval(tm
     assert candidate.status_code == 201, candidate.text
     assert len(candidate.json()["sha256"]) == 64
     assert "artifact_path" not in candidate.json()
+    artifact_audit = client.app.state.deployment_controller.db.execute(
+        "SELECT actor FROM deployment_audit WHERE action=? AND to_version=?",
+        ("register_artifact", "candidate"),
+    ).fetchone()
+    assert artifact_audit["actor"] == "bootstrap"
 
     # Establish the incumbent as the currently deployed version first.
     controller = client.app.state.deployment_controller
