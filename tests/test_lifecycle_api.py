@@ -163,6 +163,9 @@ def test_retention_api_enforces_expiry_and_preserves_audit(tmp_path):
 def test_retraining_authorization_rejects_unattested_manual_evidence(tmp_path):
     client = client_for(tmp_path / "lifecycle-api.db")
     headers = setup_model(client)
+    contract_record = client.app.state.event_store.get_evaluation_contract(
+        workspace_id="default", model_id="risk", contract_id="eval-v1",
+    )
     client.app.state.event_store.record_investigation(
         investigation_id="inv-1", model_id="risk", model_version="1",
         created_at="2026-12-14T12:00:00Z",
@@ -173,7 +176,7 @@ def test_retraining_authorization_rejects_unattested_manual_evidence(tmp_path):
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
             "evaluation_contract": {
                 "status": "bound", "contract_id": "eval-v1",
-                "fingerprint": "sha256:" + "1" * 64,
+                "fingerprint": contract_record["fingerprint"],
                 "performance_kind": "classification",
             },
             "window": {
@@ -237,7 +240,7 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     })
     assert validation.status_code == 201
     assert validation.json()["status"] == "inconclusive"
-    assert "evaluation_execution_provenance_unverified" in validation.json()["reasons"]
+    assert "trusted_execution_attestation_required" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
 
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
@@ -386,7 +389,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     })
     assert validation.status_code == 201
     assert validation.json()["status"] == "inconclusive"
-    assert "evaluation_execution_provenance_unverified" in validation.json()["reasons"]
+    assert "trusted_execution_attestation_required" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
         "deployment_id": "risk-canary-e2e", "model_id": "risk",
@@ -438,7 +441,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     assert unbound["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
     denied_unbound = authorize("inv-unbound", "train-unbound", "missing-unbound-run")
     assert denied_unbound.status_code == 422
-    assert "registered evaluation contract" in denied_unbound.json()["detail"]
+    assert "bound to one registered evaluation contract" in denied_unbound.json()["detail"]
 
     assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
