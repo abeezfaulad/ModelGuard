@@ -1,3 +1,7 @@
+import base64
+import hashlib
+import json
+
 import pytest
 
 TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
@@ -83,8 +87,8 @@ def _ingest_window(
         }, headers=headers).status_code == 200
 
 
-def _create_run(client, headers, run_id, version="incumbent"):
-    return client.post(
+def _create_run(client, headers, run_id, version="incumbent", execution_attestation=None):
+    body = {
         "/api/v1/models/risk/evaluation-runs",
         headers=headers,
         json={
@@ -94,8 +98,82 @@ def _create_run(client, headers, run_id, version="incumbent"):
             "window_end": "2026-12-12T00:00:00Z",
             "labels_as_of": "2026-12-13T00:00:00Z",
             "minimum_sample_size": 4,
-        },
+        }
+    if execution_attestation is not None:
+        body["execution_attestation"] = execution_attestation
+    return client.post(
+        "/api/v1/models/risk/evaluation-runs",
+        headers=headers,
+        json=body,
     )
+
+
+def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohort_members):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from modelguard.attestation import canonical_attestation_message
+
+    events = client.app.state.event_store.prediction_window(
+        model_id="risk", model_version=version,
+        start="2026-12-11T00:00:00Z", end="2026-12-12T00:00:00Z",
+        labels_as_of="2026-12-13T00:00:00Z",
+    )
+    labeled = [event for event in events if event["label"] is not None]
+    snapshot = [
+        {
+            "event_id": event["event_id"],
+            "prediction_id": event["prediction_id"],
+            "occurred_at": event["occurred_at"],
+            "label_revision": event["label_revision"],
+            "label_observed_at": event["label_observed_at"],
+            "prediction": event["prediction"],
+            "label": event["label"],
+            "contract_fingerprint": event["contract_fingerprint"],
+            "cohort_member_fingerprint": event["cohort_member_fingerprint"],
+        }
+        for event in labeled
+    ]
+    snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    snapshot_fingerprint = "sha256:" + hashlib.sha256(snapshot_json.encode()).hexdigest()
+    cohort_json = json.dumps(sorted(cohort_members), separators=(",", ":"))
+    cohort_fingerprint = "sha256:" + hashlib.sha256(cohort_json.encode()).hexdigest()
+    evaluator_version = "1.0.0"
+    image_digest = "sha256:" + "a" * 64
+    fields = {
+        "schema_version": 1,
+        "workspace_id": "default",
+        "model_id": "risk",
+        "model_version": version,
+        "run_id": run_id,
+        "contract_fingerprint": contract_fingerprint,
+        "performance_kind": "classification",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "labels_as_of": "2026-12-13T00:00:00Z",
+        "sample_count": len(labeled),
+        "snapshot_fingerprint": snapshot_fingerprint,
+        "cohort_fingerprint": cohort_fingerprint,
+        "evaluator_version": evaluator_version,
+        "evaluator_image_digest": image_digest,
+    }
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    import os
+    os.environ["MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON"] = json.dumps({
+        "default": {"test-evaluator": base64.b64encode(public_key).decode("ascii")}
+    })
+    signature = base64.b64encode(
+        private_key.sign(canonical_attestation_message(fields))
+    ).decode("ascii")
+    return {
+        "key_id": "test-evaluator",
+        "signature": signature,
+        "evaluator_version": evaluator_version,
+        "evaluator_image_digest": image_digest,
+    }
 
 
 def test_evaluation_run_is_server_recomputed_immutable_and_idempotent(tmp_path):
@@ -243,3 +321,70 @@ def test_candidate_comparison_rejects_matching_contract_without_cohort_identity(
     assert response.json()["status"] == "inconclusive"
     assert "evaluation_runs_not_comparable" in response.json()["reasons"]
     assert response.json()["comparisons"] == {}
+
+
+def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path, monkeypatch):
+    client = _client(tmp_path / "attested-candidate-runs.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    contract_fingerprint = _setup(client, headers)
+    members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    _ingest_window(client, headers, version="incumbent", cohort_member_fingerprints=members)
+    _ingest_window(
+        client, headers, version="candidate",
+        predictions=[(1, 1), (0, 0), (0, 0), (0, 0)],
+        cohort_member_fingerprints=members,
+    )
+
+    incumbent_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract_fingerprint,
+        run_id="attested-incumbent", version="incumbent", cohort_members=members,
+    )
+    incumbent = _create_run(
+        client, headers, "attested-incumbent", execution_attestation=incumbent_attestation,
+    )
+    assert incumbent.status_code == 201, incumbent.text
+    assert incumbent.json()["run"]["execution_attestation_verified"] is True
+    assert incumbent.json()["run"]["cohort_identity_verified"] is True
+
+    candidate_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract_fingerprint,
+        run_id="attested-candidate", version="candidate", cohort_members=members,
+    )
+    candidate = _create_run(
+        client, headers, "attested-candidate", version="candidate",
+        execution_attestation=candidate_attestation,
+    )
+    assert candidate.status_code == 201, candidate.text
+
+    validated = client.post(
+        "/api/v1/lifecycle/candidates/validate",
+        headers=headers,
+        json={
+            "candidate_id": "risk-v2-attested", "model_id": "risk",
+            "incumbent_run_id": "attested-incumbent",
+            "candidate_run_id": "attested-candidate",
+            "constraints": {"accuracy": {"minimum": 0.7, "max_regression": 0.05}},
+            "minimum_sample_size": 4,
+        },
+    )
+    assert validated.status_code == 201, validated.text
+    assert validated.json()["status"] == "passed"
+    assert validated.json()["deployment_authorized"] is False
+
+
+def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path, monkeypatch):
+    client = _client(tmp_path / "attestation-invalid.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    contract_fingerprint = _setup(client, headers)
+    members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    _ingest_window(client, headers, cohort_member_fingerprints=members)
+    attestation = _trusted_attestation(
+        client, contract_fingerprint=contract_fingerprint,
+        run_id="tampered-run", version="incumbent", cohort_members=members,
+    )
+    attestation["signature"] = base64.b64encode(b"x" * 64).decode("ascii")
+    response = _create_run(
+        client, headers, "tampered-run", execution_attestation=attestation,
+    )
+    assert response.status_code == 422
+    assert "signature is invalid" in response.json()["detail"]
