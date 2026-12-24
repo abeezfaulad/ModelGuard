@@ -136,6 +136,7 @@ The local deployment API and console support bounded artifact upload, SHA-256 in
 - `POST /api/v1/deployments/{model_id}/{version}/canary` — persist operator-submitted local canary evidence
 - `POST /api/v1/deployments/{model_id}/{version}/approve` and `/promote` — one-use approval and local pointer promotion
 - `GET /api/v1/deployments/{model_id}/current` and `POST /api/v1/deployments/{model_id}/rollback` — inspect and checksum-verify local rollback
+- `GET /api/v1/deployments/{model_id}/audit` — inspect local artifact, validation, canary, approval, promotion and rollback events
 
 Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint.
 
