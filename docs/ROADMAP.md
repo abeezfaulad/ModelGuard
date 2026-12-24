@@ -64,7 +64,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [ ] External live-serving adapters, automated telemetry collection/traffic shifting, and production deployment orchestration remain open.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
-- [x] API-boundary workspace isolation for model registry and model-bound routes.
+- [x] API-boundary workspace isolation for model registry and model-bound routes; local deployment artifacts, approvals, canaries, pointers and rollback state are stored in separate workspace-specific databases and artifact roots.
 - [x] Workspace-scoped append-only security audit events for workspace and credential lifecycle actions.
 - [x] SQLite-backed fixed-window request limits per credential and unauthenticated client IP.
 - [x] Optional OIDC RS256 access-token verification against configured HTTPS issuer, audience and JWKS.
