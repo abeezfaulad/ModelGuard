@@ -2446,6 +2446,22 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {**result, "deployment_mode": "local_pointer_only"}
 
+    @app.get("/api/v1/deployments/{model_id}/audit")
+    def list_local_deployment_audit(
+        model_id: str, limit: int = 100,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            events = deployment_controller.list_audit(model_id, limit=limit)
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"model_id": model_id, "events": events, "limit": limit}
+
     @app.get("/api/v1/deployments/{model_id}/current")
     def get_local_deployment(
         model_id: str,
