@@ -2082,6 +2082,36 @@ def create_app(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
         )
         try:
+            request = lifecycle_ledger.get_retraining_request(
+                request_id, workspace_id=principal.workspace_id,
+            )
+            if request is None:
+                raise LifecyclePolicyError("retraining request not found in workspace")
+            investigation = store.get_investigation(
+                investigation_id=request["investigation_id"],
+                model_id=request["model_id"],
+            )
+            if investigation is None:
+                raise LifecyclePolicyError("persisted investigation for retraining request not found")
+            evidence = investigation.get("evidence", {})
+            performance = evidence.get("performance", {})
+            contract_evidence = evidence.get("evaluation_contract", {})
+            if (
+                evidence.get("provenance") != "server_recomputed_from_persisted_event_store_snapshot"
+                or contract_evidence.get("status") != "bound"
+                or performance.get("contract_bound") is not True
+            ):
+                raise LifecyclePolicyError(
+                    "retraining approval requires persisted performance evidence bound to one registered evaluation contract"
+                )
+            if (
+                investigation.get("status") != "degraded"
+                or performance.get("decision_state") != "degraded"
+                or performance.get("labeled_count", 0) < retraining_policy.min_labeled_samples
+            ):
+                raise LifecyclePolicyError(
+                    "retraining approval requires currently valid degraded performance evidence"
+                )
             lifecycle_ledger.approve_retraining(
                 request_id, workspace_id=principal.workspace_id,
                 approved_by=principal.credential_id, reason=payload.reason,
