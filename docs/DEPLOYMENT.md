@@ -12,6 +12,7 @@ All endpoints require a workspace-authorized credential.
 - `POST /api/v1/deployments/{model_id}/{version}/approve`: issue a one-use approval only when the artifact checksum is valid, candidate validation is approved, and the referenced canary passed.
 - `POST /api/v1/deployments/{model_id}/{version}/promote`: consume the one-use approval and atomically move the local deployment pointer after rechecking the artifact checksum.
 - `GET /api/v1/deployments/{model_id}/current`: inspect the current local pointer and verify its artifact checksum.
+- `GET /api/v1/deployments/{model_id}/audit`: inspect persisted artifact, validation, canary, approval, promotion and rollback events.
 - `POST /api/v1/deployments/{model_id}/rollback`: atomically restore the previous registered version after checksum verification.
 
 The local deployment database and artifact directory are placed under `MODELGUARD_DEPLOYMENT_DIR`, or by default at `{MODELGUARD_DATABASE}.deployments`. Keep this directory on durable storage and include it in backup/restore procedures. In-memory API mode creates a temporary local deployment directory and is for tests only.
