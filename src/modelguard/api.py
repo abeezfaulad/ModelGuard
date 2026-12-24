@@ -2380,8 +2380,15 @@ def create_app(
                 signature=attestation.signature, fields=signed_fields,
             )
             scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
-            if not deployment_controller.has_artifact(scoped_model, payload.model_version):
+            artifact_digest = deployment_controller.artifact_digest(scoped_model, payload.model_version)
+            if artifact_digest is None:
                 raise HTTPException(status_code=404, detail="candidate artifact is not registered")
+            signed_fields["artifact_sha256"] = artifact_digest
+            # The signature must cover the exact immutable artifact being tested.
+            attestation_fingerprint = verify_canary_attestation(
+                workspace_id=principal.workspace_id, key_id=attestation.key_id,
+                signature=attestation.signature, fields=signed_fields,
+            )
             lifecycle_result = lifecycle_ledger.record_canary(
                 deployment_id=payload.deployment_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, checked_by=principal.credential_id,
@@ -2548,8 +2555,12 @@ def create_app(
             )
         except DeploymentError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        public_current = None if current is None else {
+            "model_id": model_id, "version": current["version"],
+            "sha256": current["sha256"], "config": current["config"],
+        }
         return {
-            "model_id": model_id, "current": current,
+            "model_id": model_id, "current": public_current,
             "deployment_mode": "local_artifact_pointer_only",
             "serving_runtime_changed": False,
         }
