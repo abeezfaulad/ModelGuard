@@ -7,6 +7,8 @@ import re
 import sqlite3
 import hashlib
 import time
+import tempfile
+import shutil
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -30,6 +32,7 @@ from modelguard.security import (
 )
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
+from modelguard.deployment import DeploymentController, DeploymentError
 from modelguard.evaluation import assess_window_contract_comparability
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
@@ -235,9 +238,19 @@ class CandidateValidationIn(BaseModel):
     minimum_sample_size: int = Field(default=30, ge=1)
 
 
+class CanaryTelemetryAttestationIn(BaseModel):
+    key_id: str = Field(min_length=1, max_length=128)
+    signature: str = Field(min_length=1, max_length=256)
+    agent_version: str = Field(min_length=1, max_length=128)
+    agent_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
 class CanaryCheckIn(BaseModel):
     deployment_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    window_start: str = Field(min_length=1, max_length=64)
+    window_end: str = Field(min_length=1, max_length=64)
     minimum_requests: int = Field(ge=1)
     maximum_error_rate: float = Field(ge=0, le=1)
     maximum_p95_latency_ms: float = Field(ge=0)
@@ -246,6 +259,25 @@ class CanaryCheckIn(BaseModel):
     errors: int = Field(ge=0)
     p95_latency_ms: float = Field(ge=0)
     regression: float = Field(ge=0, le=1)
+    telemetry_attestation: CanaryTelemetryAttestationIn
+
+
+class DeploymentApprovalIn(BaseModel):
+    candidate_id: str = Field(min_length=1, max_length=200)
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    canary_deployment_id: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class DeploymentPromotionIn(BaseModel):
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    approval_id: str = Field(min_length=1, max_length=200)
+
+
+class DeploymentRollbackIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
 
 
 def create_app(
@@ -322,6 +354,15 @@ def create_app(
     notification_service = NotificationService(database)
     lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
     lifecycle_ledger = LifecycleLedger(lifecycle_database)
+    deployment_temp_root = None
+    deployment_root = os.environ.get("MODELGUARD_DEPLOYMENT_ROOT")
+    if not deployment_root:
+        if database == ":memory:":
+            deployment_temp_root = tempfile.mkdtemp(prefix="modelguard-deployments-")
+            deployment_root = deployment_temp_root
+        else:
+            deployment_root = f"{database}.deployments"
+    deployment_controller = DeploymentController(deployment_root)
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
     # accepted from an authorization request. Change its version when changing values.
     retraining_policy = RetrainingPolicy(
@@ -342,12 +383,26 @@ def create_app(
         yield
         lifecycle_ledger.close()
         notification_service.close()
+        deployment_controller.close()
+        if deployment_temp_root is not None:
+            shutil.rmtree(deployment_temp_root, ignore_errors=True)
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
     app.state.notification_service = notification_service
+    app.state.deployment_controller = deployment_controller
+
+    def deployment_model_key(selected_workspace: str, selected_model: str) -> str:
+        workspace_digest = hashlib.sha256(selected_workspace.encode("utf-8")).hexdigest()[:16]
+        model_digest = hashlib.sha256(selected_model.encode("utf-8")).hexdigest()[:24]
+        return f"{workspace_digest}-{model_digest}"
+
+    def deployment_object_key(selected_workspace: str, value: str) -> str:
+        workspace_digest = hashlib.sha256(selected_workspace.encode("utf-8")).hexdigest()[:16]
+        object_digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+        return f"{workspace_digest}-{object_digest}"
 
     def authenticate_bearer(
         supplied: str, selected_workspace: str | None,
