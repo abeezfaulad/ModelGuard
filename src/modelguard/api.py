@@ -712,6 +712,8 @@ def create_app(
                 ).hexdigest()
             attestation_key_id = None
             attestation_fingerprint = None
+            evaluator_version = None
+            evaluator_image_digest = None
             if payload.execution_attestation is not None:
                 from modelguard.attestation import verify_evaluation_attestation
                 attestation = payload.execution_attestation
@@ -742,6 +744,8 @@ def create_app(
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
                 attestation_key_id = attestation.key_id
+                evaluator_version = attestation.evaluator_version
+                evaluator_image_digest = attestation.evaluator_image_digest
 
             inserted = store.record_evaluation_run(
                 workspace_id=principal.workspace_id, run_id=payload.run_id,
@@ -755,6 +759,8 @@ def create_app(
                 cohort_fingerprint=cohort_fingerprint,
                 attestation_key_id=attestation_key_id,
                 attestation_fingerprint=attestation_fingerprint,
+                evaluator_version=evaluator_version,
+                evaluator_image_digest=evaluator_image_digest,
             )
         except HTTPException:
             raise
@@ -2081,7 +2087,7 @@ def create_app(
                 comparable_fields = (
                     "model_id", "contract_fingerprint", "performance_kind", "metric_name",
                     "window_start", "window_end", "labels_as_of",
-                    "cohort_fingerprint",
+                    "cohort_fingerprint", "evaluator_version", "evaluator_image_digest",
                 )
                 mismatched = (
                     incumbent_run["model_id"] != payload.model_id
