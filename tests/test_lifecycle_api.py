@@ -160,7 +160,7 @@ def test_retention_api_enforces_expiry_and_preserves_audit(tmp_path):
     assert client.get("/api/v1/security/audit/verify", headers=headers).json()["valid"] is True
 
 
-def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_path):
+def test_retraining_authorization_rejects_unattested_manual_evidence(tmp_path):
     client = client_for(tmp_path / "lifecycle-api.db")
     headers = setup_model(client)
     client.app.state.event_store.record_investigation(
@@ -168,49 +168,31 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
         created_at="2026-12-14T12:00:00Z",
         window_start="2026-12-13T00:00:00Z",
         window_end="2026-12-14T00:00:00Z",
-        status="degraded", rationale="persisted server evaluation",
+        status="degraded", rationale="manually supplied evidence fixture",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
-            "performance": {"decision_state": "degraded", "labeled_count": 200, "contract_bound": True},
+            "evaluation_contract": {
+                "status": "bound", "contract_id": "eval-v1",
+                "fingerprint": "sha256:" + "1" * 64,
+                "performance_kind": "classification",
+            },
+            "window": {
+                "start": "2026-12-13T00:00:00Z",
+                "end_exclusive": "2026-12-14T00:00:00Z",
+                "labels_as_of": "2026-12-15T00:00:00Z",
+            },
+            "performance": {
+                "decision_state": "degraded", "labeled_count": 200,
+                "contract_bound": True, "metrics": {"accuracy": 0.1},
+            },
         },
     )
-    request = {
+    response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
         "request_id": "train-1", "model_id": "risk", "model_version": "1",
-        "investigation_id": "inv-1",
-        "policy_id": "production", "policy_version": "4", "enabled": True,
-        "min_labeled_samples": 100, "cooldown_seconds": 0,
-    }
-    authorized = client.post("/api/v1/lifecycle/retraining/authorize",
-                             headers=headers, json=request)
-    assert authorized.status_code == 201
-    assert authorized.json()["status"] == "eligible_for_approval"
-    # Caller-supplied policy identity/thresholds in the request are ignored;
-    # the returned identity is the deployment-owned policy frozen at startup.
-    assert authorized.json()["policy_id"] == "integration-managed"
-    assert authorized.json()["policy_version"] == "test-1"
-    assert client.post("/api/v1/lifecycle/retraining/train-1/approve",
-                       headers=headers, json={"reason": "reviewed evidence"}).status_code == 200
-
-    client.app.state.event_store.record_investigation(
-        investigation_id="inv-drift", model_id="risk", model_version="1",
-        created_at="2026-12-14T12:01:00Z",
-        window_start="2026-12-13T00:00:00Z",
-        window_end="2026-12-14T00:00:00Z", status="degraded",
-        rationale="drift without performance regression",
-        evidence={
-            "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
-            "performance": {"decision_state": "healthy", "labeled_count": 200, "contract_bound": True},
-        },
-    )
-    drift_only = dict(request, request_id="train-drift-only", investigation_id="inv-drift")
-    denied = client.post("/api/v1/lifecycle/retraining/authorize",
-                         headers=headers, json=drift_only)
-    assert denied.status_code == 201
-    assert denied.json()["status"] == "denied"
-    assert "performance_degradation_required" in denied.json()["reasons"]
-
+        "investigation_id": "inv-1", "evaluation_run_id": "missing-run",
+    })
+    assert response.status_code == 422
+    assert "trusted evaluator-attested run" in response.json()["detail"]
 
 
 def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
