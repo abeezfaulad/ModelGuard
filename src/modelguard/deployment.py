@@ -87,6 +87,7 @@ class DeploymentController:
     def register_artifact_bytes(
         self, model_id: str, version: str, content: bytes,
         *, config: dict[str, Any] | None = None,
+        registered_by: str = "local_process",
     ) -> str:
         """Register bounded artifact bytes without accepting a caller filesystem path."""
         if not isinstance(content, bytes) or not content:
@@ -102,7 +103,10 @@ class DeploymentController:
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
-            return self.register_artifact(model_id, version, temporary_path, config=config)
+            return self.register_artifact(
+                model_id, version, temporary_path, config=config,
+                registered_by=registered_by,
+            )
         finally:
             temporary_path.unlink(missing_ok=True)
 
@@ -144,10 +148,14 @@ class DeploymentController:
                  status + ":" + ",".join(reasons)),
             )
 
-    def register_artifact(self, model_id: str, version: str, source: str | Path,
-                          *, config: dict[str, Any] | None = None) -> str:
+    def register_artifact(
+        self, model_id: str, version: str, source: str | Path, *,
+        config: dict[str, Any] | None = None, registered_by: str = "local_process",
+    ) -> str:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
+        if not isinstance(registered_by, str) or not registered_by.strip():
+            raise ValueError("registered_by is required")
         source_path = Path(source).resolve(strict=True)
         if not source_path.is_file():
             raise ValueError("artifact source must be a regular file")
@@ -173,6 +181,11 @@ class DeploymentController:
                 os.replace(copied, destination)
                 self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?)",
                                 (model_id, version, str(destination), digest, config_json))
+                self.db.execute(
+                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (model_id, "register_artifact", None, version, registered_by, digest),
+                )
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
