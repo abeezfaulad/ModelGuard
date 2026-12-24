@@ -681,6 +681,8 @@ def create_app(
                     "occurred_at": event["occurred_at"],
                     "label_revision": event["label_revision"],
                     "label_observed_at": event["label_observed_at"],
+                    "prediction": event["prediction"],
+                    "label": event["label"],
                     "contract_fingerprint": event["contract_fingerprint"],
                 }
                 for event in labeled
