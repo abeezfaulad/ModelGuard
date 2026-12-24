@@ -2357,7 +2357,7 @@ def create_app(
                 pass
         return {
             "model_id": model_id, "model_version": model_version,
-            "sha256": digest, "size_bytes": size,
+            "sha256": "sha256:" + digest, "size_bytes": size,
             "deployment_mode": "local_artifact_pointer_only",
         }
 
@@ -2416,7 +2416,7 @@ def create_app(
             artifact_digest = deployment_controller.artifact_digest(scoped_model, payload.model_version)
             if artifact_digest is None:
                 raise HTTPException(status_code=404, detail="candidate artifact is not registered")
-            signed_fields["artifact_sha256"] = artifact_digest
+            signed_fields["artifact_sha256"] = "sha256:" + artifact_digest
             # The signature must cover the exact immutable artifact being tested.
             attestation_fingerprint = verify_canary_attestation(
                 workspace_id=principal.workspace_id, key_id=attestation.key_id,
@@ -2613,7 +2613,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         public_current = None if current is None else {
             "model_id": model_id, "version": current["version"],
-            "sha256": current["sha256"], "config": current["config"],
+            "sha256": "sha256:" + current["sha256"], "config": current["config"],
         }
         return {
             "model_id": model_id, "current": public_current,
