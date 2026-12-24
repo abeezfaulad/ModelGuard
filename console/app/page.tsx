@@ -62,9 +62,28 @@ export default function Home() {
     candidate_run_id:"candidate-run-001",constraints:{accuracy:{minimum:0.85,max_regression:0.01}},
     minimum_sample_size:100
   },null,2));
-  const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({deployment_id:"deployment-001",model_id:"risk",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
+  const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({
+    deployment_id:"deployment-001",model_id:"risk",model_version:"2",
+    window_start:"2026-12-25T00:00:00Z",window_end:"2026-12-25T01:00:00Z",
+    minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,
+    maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0,
+    telemetry_attestation:{
+      key_id:"operator-provisioned-canary-key",signature:"base64-ed25519-signature",
+      agent_version:"1.0.0",agent_image_digest:"sha256:" + "b".repeat(64)
+    }
+  },null,2));
   const [operationBusy, setOperationBusy] = useState("");
   const [operationResult, setOperationResult] = useState<{title:string;data:unknown}|null>(null);
+  const [artifactFile, setArtifactFile] = useState<File | null>(null);
+  const [artifactVersion, setArtifactVersion] = useState("2");
+  const [deploymentApprovalPayload, setDeploymentApprovalPayload] = useState(JSON.stringify({
+    candidate_id: "risk-v2", model_id: "risk", model_version: "2",
+    canary_deployment_id: "deployment-001", reason: "trusted candidate evaluation and signed canary passed"
+  }, null, 2));
+  const [deploymentPromotionPayload, setDeploymentPromotionPayload] = useState(JSON.stringify({
+    model_id: "risk", model_version: "2", approval_id: "approval-id-from-previous-step"
+  }, null, 2));
+  const [rollbackReason, setRollbackReason] = useState("Rollback after verified post-deployment regression");
   const [monitorModelId, setMonitorModelId] = useState("risk");
   const [monitorVersion, setMonitorVersion] = useState("1");
   const [monitorStart, setMonitorStart] = useState(() => new Date(Date.now() - 7 * 86400000).toISOString());
@@ -125,6 +144,50 @@ export default function Home() {
     } catch (error) {
       setOperationResult({title: `${title} failed`, data:{error:error instanceof Error ? error.message : "Request failed"}});
     } finally { setOperationBusy(""); }
+  };
+
+  const uploadDeploymentArtifact = async () => {
+    if (!artifactFile || !key) return;
+    setOperationBusy("Upload deployment artifact");
+    setOperationResult(null);
+    try {
+      const response = await fetch(
+        `/backend/api/v1/models/${encodeURIComponent(monitorModelId)}/versions/${encodeURIComponent(artifactVersion)}/artifact`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "X-ModelGuard-Workspace": workspace,
+            "Content-Type": "application/octet-stream",
+          },
+          body: artifactFile,
+          cache: "no-store",
+        },
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Upload failed (${response.status})`);
+      setOperationResult({title:"Register deployment artifact",data});
+      setStatus("Artifact registered and SHA-256 verified. This creates a local artifact pointer, not a live serving switch.");
+    } catch (error) {
+      setOperationResult({title:"Register deployment artifact failed",data:{error:error instanceof Error ? error.message : "Upload failed"}});
+    } finally {
+      setOperationBusy("");
+    }
+  };
+
+  const loadDeploymentState = async () => {
+    setOperationBusy("Load deployment state");
+    try {
+      const result = await api(
+        `/api/v1/lifecycle/deployments/${encodeURIComponent(monitorModelId)}`,
+        key, workspace,
+      );
+      setOperationResult({title:"Deployment state",data:result});
+    } catch (error) {
+      setOperationResult({title:"Load deployment state failed",data:{error:error instanceof Error ? error.message : "Request failed"}});
+    } finally {
+      setOperationBusy("");
+    }
   };
 
   const applyRetention = async () => {
@@ -428,10 +491,32 @@ export default function Home() {
           <label>Candidate validation request (JSON)<textarea rows={10} value={candidatePayload} onChange={e=>setCandidatePayload(e.target.value)} /></label>
           <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Validate candidate","/api/v1/lifecycle/candidates/validate",candidatePayload)}>Run candidate validation</button>
 
-          <div className="subsection-heading"><div className="eyebrow">ROLLOUT EVIDENCE</div><h3>Evaluate canary health</h3></div>
-          <p className="section-copy">The current endpoint evaluates operator-submitted metrics; it does not collect live serving telemetry or promote deployments.</p>
+          <div className="subsection-heading"><div className="eyebrow">ARTIFACT / IMMUTABLE STORAGE</div><h3>Register candidate artifact</h3></div>
+          <p className="section-copy">Upload the exact candidate model artifact for its registered model version. ModelGuard verifies and stores its SHA-256 digest; the version cannot later be replaced with different bytes.</p>
+          <div className="monitor-grid">
+            <label>Artifact model version<input value={artifactVersion} onChange={e=>setArtifactVersion(e.target.value)} /></label>
+            <label>Artifact file<input type="file" onChange={e=>setArtifactFile(e.target.files?.[0] ?? null)} /></label>
+          </div>
+          <button disabled={!connected || Boolean(operationBusy) || !artifactFile || !artifactVersion.trim()} onClick={()=>void uploadDeploymentArtifact()}>Upload and verify artifact</button>
+
+          <div className="subsection-heading"><div className="eyebrow">ROLLOUT EVIDENCE</div><h3>Verify signed canary telemetry</h3></div>
+          <p className="section-copy">The telemetry agent must sign the exact time window, metrics, thresholds, agent identity and immutable artifact SHA-256 with a workspace-trusted Ed25519 key. Unsigned operator-entered metrics are rejected.</p>
           <label>Canary check request (JSON)<textarea rows={10} value={canaryPayload} onChange={e=>setCanaryPayload(e.target.value)} /></label>
-          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate canary","/api/v1/lifecycle/canary/check",canaryPayload)}>Evaluate canary</button>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate signed canary","/api/v1/lifecycle/canary/check",canaryPayload)}>Verify signed canary</button>
+
+          <div className="subsection-heading"><div className="eyebrow">EXPLICIT RELEASE APPROVAL</div><h3>Approve candidate deployment</h3></div>
+          <label>Deployment approval (JSON)<textarea rows={6} value={deploymentApprovalPayload} onChange={e=>setDeploymentApprovalPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Approve candidate deployment","/api/v1/lifecycle/deployments/approve",deploymentApprovalPayload)}>Approve deployment</button>
+
+          <div className="subsection-heading"><div className="eyebrow">PROMOTION / RECOVERY</div><h3>Promote or roll back local artifact pointer</h3></div>
+          <label>Promotion request (JSON)<textarea rows={5} value={deploymentPromotionPayload} onChange={e=>setDeploymentPromotionPayload(e.target.value)} /></label>
+          <div className="action-row">
+            <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Promote candidate artifact pointer","/api/v1/lifecycle/deployments/promote",deploymentPromotionPayload)}>Promote approved artifact</button>
+            <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void loadDeploymentState()}>Load current deployment</button>
+          </div>
+          <label>Rollback reason<input value={rollbackReason} onChange={e=>setRollbackReason(e.target.value)} /></label>
+          <button className="quiet" disabled={!connected || Boolean(operationBusy) || !rollbackReason.trim()} onClick={()=>void runJsonOperation("Rollback deployment artifact pointer",`/api/v1/lifecycle/deployments/${encodeURIComponent(monitorModelId)}/rollback`,JSON.stringify({reason:rollbackReason}))}>Rollback to previous artifact</button>
+          <p className="privacy-note">These operations update a workspace-isolated local artifact pointer and audit record. They do not change a live inference server; a serving adapter must consume the pointer explicitly.</p>
         </section>
 
         {operationResult && <section className="panel result-panel" aria-live="polite">
