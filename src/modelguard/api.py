@@ -2364,15 +2364,28 @@ def create_app(
                             old_label = baseline_by_member[member]["label"]
                             new_prediction = candidate_by_member[member]["prediction"]
                             new_label = candidate_by_member[member]["label"]
+                            raw_values = (old_prediction, old_label, new_prediction, new_label)
                             if any(
                                 isinstance(value, bool) or not isinstance(value, (int, float))
-                                or not isfinite(float(value))
-                                for value in (old_prediction, old_label, new_prediction, new_label)
+                                for value in raw_values
                             ):
                                 invalid_pair = True
                                 break
-                            baseline_values.append(abs(float(old_prediction) - float(old_label)))
-                            candidate_values.append(abs(float(new_prediction) - float(new_label)))
+                            try:
+                                old_prediction_value, old_label_value, new_prediction_value, new_label_value = (
+                                    float(value) for value in raw_values
+                                )
+                            except (OverflowError, TypeError, ValueError):
+                                invalid_pair = True
+                                break
+                            if any(not isfinite(value) for value in (
+                                old_prediction_value, old_label_value,
+                                new_prediction_value, new_label_value,
+                            )):
+                                invalid_pair = True
+                                break
+                            baseline_values.append(abs(old_prediction_value - old_label_value))
+                            candidate_values.append(abs(new_prediction_value - new_label_value))
                         if invalid_pair:
                             result = ValidationResult(
                                 "inconclusive",
