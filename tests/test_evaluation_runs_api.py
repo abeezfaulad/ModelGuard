@@ -59,8 +59,8 @@ def _setup(client, headers):
     return registered.json()["fingerprint"]
 
 
-def _ingest_window(client, headers, *, version="incumbent", bound=True):
-    predictions = [(1, 1), (0, 0), (1, 0), (0, 0)]
+def _ingest_window(client, headers, *, version="incumbent", bound=True, predictions=None):
+    predictions = predictions or [(1, 1), (0, 0), (1, 0), (0, 0)]
     for index, (prediction, label) in enumerate(predictions):
         event = {
             "event_id": f"{version}-event-{index}",
@@ -156,3 +156,39 @@ def test_evaluation_run_is_workspace_scoped(tmp_path):
     team_b = {"Authorization": f"Bearer {created.json()['initial_admin_api_key']}"}
     foreign = _create_run(client, team_b, "foreign-run")
     assert foreign.status_code in {403, 404}
+
+
+
+def test_candidate_comparison_uses_persisted_runs_and_keeps_execution_gate(tmp_path):
+    client = _client(tmp_path / "candidate-runs.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    _ingest_window(client, headers, version="incumbent")
+    _ingest_window(
+        client, headers, version="candidate",
+        predictions=[(1, 1), (0, 0), (1, 1), (0, 0)],
+    )
+    assert _create_run(client, headers, "incumbent-run").status_code == 201
+    assert _create_run(client, headers, "candidate-run", version="candidate").status_code == 201
+
+    validated = client.post(
+        "/api/v1/lifecycle/candidates/validate",
+        headers=headers,
+        json={
+            "candidate_id": "risk-v2",
+            "model_id": "risk",
+            "incumbent_run_id": "incumbent-run",
+            "candidate_run_id": "candidate-run",
+            "constraints": {"accuracy": {"minimum": 0.7, "max_regression": 0.05}},
+            "minimum_sample_size": 4,
+        },
+    )
+    assert validated.status_code == 201
+    body = validated.json()
+    assert body["status"] == "inconclusive"
+    assert "evaluation_execution_provenance_unverified" in body["reasons"]
+    assert body["comparisons"]["accuracy"]["incumbent"] == pytest.approx(0.75)
+    assert body["comparisons"]["accuracy"]["candidate"] == pytest.approx(1.0)
+    assert body["evaluation_run_ids"] == ["incumbent-run", "candidate-run"]
+    assert body["deployment_authorized"] is False
+    assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
