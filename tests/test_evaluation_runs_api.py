@@ -259,6 +259,32 @@ def test_evaluation_run_rejects_unbound_or_insufficient_window_evidence(tmp_path
     assert "insufficient labeled samples" in insufficient.json()["detail"]
 
 
+def test_signed_evaluation_run_requires_registered_model_artifact(tmp_path):
+    client = _client(tmp_path / "signed-run-artifact-required.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    _ingest_window(client, headers)
+    response = client.post(
+        "/api/v1/models/risk/evaluation-runs",
+        headers=headers,
+        json={
+            "run_id": "signed-without-artifact", "model_version": "incumbent",
+            "contract_id": "eval-v1", "performance_kind": "classification",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "minimum_sample_size": 4,
+            "execution_attestation": {
+                "key_id": "test-evaluator", "signature": base64.b64encode(b"x" * 64).decode(),
+                "evaluator_version": "1.0.0",
+                "evaluator_image_digest": "sha256:" + "a" * 64,
+            },
+        },
+    )
+    assert response.status_code == 422
+    assert "require an immutable registered model artifact" in response.json()["detail"]
+
+
 def test_evaluation_run_is_workspace_scoped(tmp_path):
     client = _client(tmp_path / "evaluation-runs-workspace.db")
     owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
