@@ -453,3 +453,150 @@ def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path,
     )
     assert response.status_code == 422
     assert "signature is invalid" in response.json()["detail"]
+
+def test_historical_comparison_requires_attested_runs_for_degradation_conclusion(tmp_path, monkeypatch):
+    client = _client(tmp_path / "attested-historical-comparison.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    _upload_model_artifact(client, headers, "incumbent")
+    members = ["sha256:" + f"{index + 1:064x}" for index in range(100)]
+    baseline_start, baseline_end = "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
+    current_start, current_end = "2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z"
+    labels_as_of = "2026-12-05T00:00:00Z"
+    _ingest_window(
+        client, headers, version="incumbent", window_tag="historical-baseline",
+        window_start=baseline_start, window_end=baseline_end,
+        predictions=[(0, 0)] * 100, cohort_member_fingerprints=members,
+    )
+    _ingest_window(
+        client, headers, version="incumbent", window_tag="historical-current",
+        window_start=current_start, window_end=current_end,
+        predictions=[(1, 0)] * 50 + [(0, 0)] * 50,
+        cohort_member_fingerprints=members,
+    )
+    contract = client.app.state.event_store.get_evaluation_contract(
+        workspace_id="default", model_id="risk", contract_id="eval-v1",
+    )
+    baseline_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract["fingerprint"],
+        run_id="historical-baseline-run", version="incumbent",
+        cohort_members=members, monkeypatch=monkeypatch,
+        window_start=baseline_start, window_end=baseline_end,
+        labels_as_of=labels_as_of,
+    )
+    current_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract["fingerprint"],
+        run_id="historical-current-run", version="incumbent",
+        cohort_members=members, monkeypatch=monkeypatch,
+        window_start=current_start, window_end=current_end,
+        labels_as_of=labels_as_of,
+    )
+    assert _create_run(
+        client, headers, "historical-baseline-run",
+        execution_attestation=baseline_attestation,
+        window_start=baseline_start, window_end=baseline_end,
+        labels_as_of=labels_as_of, minimum_sample_size=30,
+    ).status_code == 201
+    assert _create_run(
+        client, headers, "historical-current-run",
+        execution_attestation=current_attestation,
+        window_start=current_start, window_end=current_end,
+        labels_as_of=labels_as_of, minimum_sample_size=30,
+    ).status_code == 201
+
+    params = {
+        "baseline_start": baseline_start, "baseline_end": baseline_end,
+        "current_start": current_start, "current_end": current_end,
+        "labels_as_of": labels_as_of, "performance_kind": "classification",
+        "min_samples": 30, "tolerance": 0.05,
+        "baseline_run_id": "historical-baseline-run",
+        "current_run_id": "historical-current-run",
+    }
+    trusted = client.get(
+        "/api/v1/models/risk/versions/incumbent/monitoring/compare",
+        headers=headers, params=params,
+    )
+    assert trusted.status_code == 200, trusted.text
+    body = trusted.json()
+    assert body["status"] == "measured"
+    assert body["population_comparability"] == "attested_contract_and_population_match"
+    assert body["contract_comparability"]["execution_verified"] is True
+    assert body["degradation_supported"] is True
+    assert body["interpretation"] == "attested_historical_degradation_supported"
+
+    descriptive = client.get(
+        "/api/v1/models/risk/versions/incumbent/monitoring/compare",
+        headers=headers, params={
+            key: value for key, value in params.items()
+            if key not in {"baseline_run_id", "current_run_id"}
+        },
+    )
+    assert descriptive.status_code == 200
+    assert descriptive.json()["degradation_supported"] is None
+    assert descriptive.json()["interpretation"] == "descriptive_metric_difference_only_execution_provenance_unverified"
+
+
+def test_attested_historical_comparison_rejects_different_cohorts(tmp_path, monkeypatch):
+    client = _client(tmp_path / "attested-historical-cohort-mismatch.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    _upload_model_artifact(client, headers, "incumbent")
+    baseline_members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    current_members = ["sha256:" + f"{index + 101:064x}" for index in range(4)]
+    baseline_start, baseline_end = "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
+    current_start, current_end = "2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z"
+    labels_as_of = "2026-12-05T00:00:00Z"
+    _ingest_window(
+        client, headers, version="incumbent", window_tag="cohort-baseline",
+        window_start=baseline_start, window_end=baseline_end,
+        cohort_member_fingerprints=baseline_members,
+    )
+    _ingest_window(
+        client, headers, version="incumbent", window_tag="cohort-current",
+        window_start=current_start, window_end=current_end,
+        cohort_member_fingerprints=current_members,
+    )
+    contract = client.app.state.event_store.get_evaluation_contract(
+        workspace_id="default", model_id="risk", contract_id="eval-v1",
+    )
+    baseline_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract["fingerprint"],
+        run_id="cohort-baseline-run", version="incumbent",
+        cohort_members=baseline_members, monkeypatch=monkeypatch,
+        window_start=baseline_start, window_end=baseline_end,
+        labels_as_of=labels_as_of,
+    )
+    current_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract["fingerprint"],
+        run_id="cohort-current-run", version="incumbent",
+        cohort_members=current_members, monkeypatch=monkeypatch,
+        window_start=current_start, window_end=current_end,
+        labels_as_of=labels_as_of,
+    )
+    assert _create_run(
+        client, headers, "cohort-baseline-run",
+        execution_attestation=baseline_attestation,
+        window_start=baseline_start, window_end=baseline_end,
+        labels_as_of=labels_as_of,
+    ).status_code == 201
+    assert _create_run(
+        client, headers, "cohort-current-run",
+        execution_attestation=current_attestation,
+        window_start=current_start, window_end=current_end,
+        labels_as_of=labels_as_of,
+    ).status_code == 201
+
+    response = client.get(
+        "/api/v1/models/risk/versions/incumbent/monitoring/compare",
+        headers=headers, params={
+            "baseline_start": baseline_start, "baseline_end": baseline_end,
+            "current_start": current_start, "current_end": current_end,
+            "labels_as_of": labels_as_of, "performance_kind": "classification",
+            "min_samples": 2, "baseline_run_id": "cohort-baseline-run",
+            "current_run_id": "cohort-current-run",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "incomparable"
+    assert response.json()["degradation_supported"] is None
+    assert response.json()["reason"] == "attested_population_artifact_or_evaluator_identity_differs"
