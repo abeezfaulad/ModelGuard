@@ -165,11 +165,14 @@ class DeploymentController:
         destination = destination_dir / "model.artifact"
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            existing = self.db.execute("SELECT sha256 FROM artifacts WHERE model_id=? AND version=?", (model_id, version)).fetchone()
+            existing = self.db.execute(
+                "SELECT sha256,config_json FROM artifacts WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
             digest = self._digest(source_path)
             if existing:
-                if existing["sha256"] != digest:
-                    raise DeploymentError("artifact version is immutable and already has different content")
+                if existing["sha256"] != digest or existing["config_json"] != config_json:
+                    raise DeploymentError("artifact version is immutable and already has different content or config")
                 return digest
             fd, temporary = tempfile.mkstemp(dir=destination_dir, prefix=".incoming-")
             os.close(fd)
