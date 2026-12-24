@@ -27,25 +27,56 @@ def validate_candidate(
     *,
     candidate_sample_size: int,
     minimum_sample_size: int,
+    baseline_sample_size: int | None = None,
 ) -> ValidationResult:
     """Evaluate candidate eligibility only; never deploys a candidate."""
-    if minimum_sample_size < 1 or candidate_sample_size < 0:
+    if (
+        type(minimum_sample_size) is not int or type(candidate_sample_size) is not int
+        or minimum_sample_size < 1 or candidate_sample_size < 0
+    ):
         raise ValueError("invalid sample sizes")
+    if baseline_sample_size is None:
+        return ValidationResult("inconclusive", ("baseline_sample_size_missing_or_invalid",), {})
+    if type(baseline_sample_size) is not int or baseline_sample_size < 0:
+        raise ValueError("invalid sample sizes")
+    if baseline_sample_size < minimum_sample_size:
+        return ValidationResult("inconclusive", ("insufficient_incumbent_validation_samples",), {})
     if candidate_sample_size < minimum_sample_size:
-        return ValidationResult("inconclusive", ("insufficient_validation_samples",), {})
+        return ValidationResult("inconclusive", ("insufficient_candidate_validation_samples",), {})
+    if not constraints:
+        return ValidationResult("inconclusive", ("no_metric_constraints_configured",), {})
     reasons: list[str] = []
     comparisons: dict[str, dict[str, float]] = {}
     for name, rule in constraints.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(rule, MetricConstraint):
+            raise ValueError("each metric requires a named MetricConstraint")
         limits = (rule.minimum, rule.maximum, rule.max_regression)
-        if any(value is not None and not isfinite(value) for value in limits):
-            raise ValueError(f"non-finite constraint for metric: {name}")
+        if any(
+            value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not isfinite(value)
+            )
+            for value in limits
+        ):
+            raise ValueError(f"invalid constraint for metric: {name}")
+        if type(rule.higher_is_better) is not bool:
+            raise ValueError(f"higher_is_better must be a boolean for metric: {name}")
         if rule.max_regression < 0:
             raise ValueError("max_regression must be non-negative")
         if rule.minimum is not None and rule.maximum is not None and rule.minimum > rule.maximum:
             raise ValueError(f"minimum exceeds maximum for metric: {name}")
         if name not in candidate or name not in incumbent:
             return ValidationResult("inconclusive", (f"missing_metric:{name}",), comparisons)
-        old, new = float(incumbent[name]), float(candidate[name])
+        old_value, new_value = incumbent[name], candidate[name]
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            for value in (old_value, new_value)
+        ):
+            return ValidationResult("inconclusive", (f"invalid_metric_value:{name}",), comparisons)
+        try:
+            old, new = float(old_value), float(new_value)
+        except (OverflowError, TypeError, ValueError):
+            return ValidationResult("inconclusive", (f"non_finite_metric:{name}",), comparisons)
         if not isfinite(old) or not isfinite(new):
             return ValidationResult("inconclusive", (f"non_finite_metric:{name}",), comparisons)
         change = new - old if rule.higher_is_better else old - new

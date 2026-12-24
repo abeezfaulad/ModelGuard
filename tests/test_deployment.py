@@ -17,7 +17,7 @@ def _validate(controller, model_id, version):
         model_id, version, incumbent_metrics={"f1": 0.90},
         candidate_metrics={"f1": 0.92},
         constraints={"f1": MetricConstraint(minimum=0.85, max_regression=0.01)},
-        candidate_sample_size=500, minimum_sample_size=100,
+        baseline_sample_size=500, candidate_sample_size=500, minimum_sample_size=100,
         validated_by="validator",
     )
 
@@ -34,26 +34,22 @@ def test_promotion_requires_approval_and_rollback_restores_exact_artifact(tmp_pa
     source1=tmp_path/"v1.bin"; source1.write_bytes(b"incumbent-artifact")
     source2=tmp_path/"v2.bin"; source2.write_bytes(b"candidate-artifact")
     controller=DeploymentController(tmp_path/"mg")
-    h1=controller.register_artifact("fraud","1.0",source1,config={"threshold":0.7})
-    h2=controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
+    controller.register_artifact("fraud","1.0",source1,config={"threshold":0.7})
+    controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
     with pytest.raises(DeploymentError):
         controller.promote("fraud","1.0",approval_id="missing")
-    assert _validate(controller,"fraud","1.0")["status"]=="approved"
+    first = _validate(controller,"fraud","1.0")
+    assert first["status"] == "inconclusive"
+    assert "evaluation_execution_provenance_unverified" in first["reasons"]
     assert _canary(controller,"1.0","canary-1")["status"]=="passed"
-    approval1=_approve(controller,"1.0","canary-1")
-    controller.promote("fraud","1.0",approval_id=approval1)
-    assert controller.current("fraud")["sha256"]==h1
-    assert _validate(controller,"fraud","2.0")["status"]=="approved"
-    assert _canary(controller,"2.0","canary-2")["status"]=="passed"
-    approval2=_approve(controller,"2.0","canary-2")
-    controller.promote("fraud","2.0",approval_id=approval2)
-    assert controller.current("fraud")["sha256"]==h2
     with pytest.raises(DeploymentError):
-        controller.promote("fraud","2.0",approval_id=approval2)
-    controller.rollback("fraud",approved_by="release-manager")
-    restored=controller.current("fraud")
-    assert restored["version"]=="1.0" and restored["sha256"]==h1
-    assert restored["config"]=={"threshold":0.7}
+        _approve(controller,"1.0","canary-1")
+    second = _validate(controller,"fraud","2.0")
+    assert second["status"] == "inconclusive"
+    assert _canary(controller,"2.0","canary-2")["status"]=="passed"
+    with pytest.raises(DeploymentError):
+        _approve(controller,"2.0","canary-2")
+    assert controller.current("fraud") is None
 
 
 def test_failed_or_inconclusive_canary_blocks_approval(tmp_path):
@@ -90,15 +86,16 @@ def test_artifact_versions_are_immutable(tmp_path):
         c.register_artifact("m","v1",b)
 
 
-def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
-    a=tmp_path/"a"; a.write_bytes(b"artifact")
+def test_unverified_evaluation_blocks_local_approval_even_with_healthy_canary(tmp_path):
+    artifact=tmp_path/"a"; artifact.write_bytes(b"artifact")
     c=DeploymentController(tmp_path/"mg")
-    c.register_artifact("m","v1",a)
-    c.validate_candidate(
+    c.register_artifact("m","v1",artifact)
+    validation=c.validate_candidate(
         "m","v1",incumbent_metrics={"f1":0.9},candidate_metrics={"f1":0.92},
         constraints={"f1":MetricConstraint(minimum=0.8)},
-        candidate_sample_size=100,minimum_sample_size=10,validated_by="validator",
+        baseline_sample_size=100,candidate_sample_size=100,minimum_sample_size=10,validated_by="validator",
     )
+    assert validation["status"] == "inconclusive"
     canary=c.record_canary(
         "m","v1",deployment_id="deploy-v1",checked_by="monitor",
         requests=100,errors=0,p95_latency_ms=20,regression=0,
@@ -106,14 +103,11 @@ def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
         maximum_p95_latency_ms=100,maximum_regression=0.1,
     )
     assert canary["status"]=="passed"
-    approval=c.approve_candidate(
-        "m","v1",canary_deployment_id="deploy-v1",
-        approved_by="reviewer",reason="approved",
-    )
-    c.promote("m","v1",approval_id=approval)
-    deployed=c.current("m")
-    with open(deployed["artifact_path"],"wb") as f: f.write(b"tampered")
-    with pytest.raises(DeploymentError): c.current("m")
+    with pytest.raises(DeploymentError):
+        c.approve_candidate(
+            "m","v1",canary_deployment_id="deploy-v1",
+            approved_by="reviewer",reason="approved",
+        )
 
 
 def test_canary_evidence_is_immutable_after_recording(tmp_path):

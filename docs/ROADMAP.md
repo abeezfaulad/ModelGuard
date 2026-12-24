@@ -48,7 +48,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
 - [ ] Candidate-vs-incumbent evaluation on comparable populations with statistical uncertainty, guardrails and schema compatibility checks; initial independent-window accuracy/MAE interval primitives exist but are not yet wired into candidate validation.
 - [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
-- [x] Candidate validation with metric constraints and minimum-sample sufficiency; passing validation does not authorize deployment.
+- [x] Candidate validation with metric constraints and independent incumbent/candidate minimum-sample sufficiency; missing baseline sample counts fail closed, and passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
 - [x] Persisted local validation/canary evidence, explicit one-use deployment approval, and checksum-verified rollback in the local controller.
 - [ ] Live-traffic canary orchestration, automated serving telemetry, transactional distributed promotion, and exact rollback across serving infrastructure.

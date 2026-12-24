@@ -172,8 +172,8 @@ class DeploymentController:
     def validate_candidate(
         self, model_id: str, version: str, *,
         incumbent_metrics: dict[str, float], candidate_metrics: dict[str, float],
-        constraints: dict[str, MetricConstraint], candidate_sample_size: int,
-        minimum_sample_size: int, validated_by: str,
+        constraints: dict[str, MetricConstraint], baseline_sample_size: int,
+        candidate_sample_size: int, minimum_sample_size: int, validated_by: str,
     ) -> dict[str, Any]:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
@@ -189,6 +189,14 @@ class DeploymentController:
             incumbent_metrics, candidate_metrics, constraints,
             candidate_sample_size=candidate_sample_size,
             minimum_sample_size=minimum_sample_size,
+            baseline_sample_size=baseline_sample_size,
+        )
+        # The local controller has no immutable, server-attested evaluation-run
+        # records. Caller-supplied aggregates cannot establish execution provenance.
+        result = type(result)(
+            "inconclusive",
+            tuple(dict.fromkeys((*result.reasons, "evaluation_execution_provenance_unverified"))),
+            result.comparisons,
         )
         reasons_json = json.dumps(result.reasons)
         comparisons_json = json.dumps(result.comparisons, sort_keys=True, allow_nan=False)

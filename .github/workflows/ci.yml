@@ -24,11 +24,8 @@ jobs:
           git init --object-format=sha256
           git remote add origin https://github.com/${GITHUB_REPOSITORY}.git
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "refs/pull/${{ github.event.pull_request.number }}/merge"
-          else
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$GITHUB_SHA"
-          fi
+          CHECKOUT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$CHECKOUT_SHA"
           git checkout --detach FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
@@ -49,11 +46,8 @@ jobs:
           git init --object-format=sha256
           git remote add origin https://github.com/${GITHUB_REPOSITORY}.git
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "refs/pull/${{ github.event.pull_request.number }}/merge"
-          else
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$GITHUB_SHA"
-          fi
+          CHECKOUT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$CHECKOUT_SHA"
           git checkout --detach FETCH_HEAD
       - name: Validate Compose configuration
         run: |

@@ -124,3 +124,65 @@ def canonical_evaluation_contract_json(contract: dict[str, Any]) -> str:
     """Return canonical UTF-8 JSON suitable for immutable persistence."""
     canonical = canonicalize_evaluation_contract(contract)
     return json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+
+def assess_window_contract_comparability(
+    baseline_events: list[dict[str, Any]],
+    current_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Assess declared contract coverage without claiming execution verification."""
+    digest_pattern = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+    def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
+        fingerprints: set[str] = set()
+        unbound = 0
+        invalid = 0
+        for event in events:
+            fingerprint = event.get("contract_fingerprint")
+            if fingerprint is None:
+                unbound += 1
+            elif not isinstance(fingerprint, str) or not digest_pattern.fullmatch(fingerprint):
+                invalid += 1
+            else:
+                fingerprints.add(fingerprint)
+        count = len(events)
+        bound = count - unbound - invalid
+        return {
+            "prediction_count": count,
+            "bound_count": bound,
+            "unbound_count": unbound,
+            "invalid_fingerprint_count": invalid,
+            "coverage_ratio": bound / count if count else None,
+            "fingerprints": sorted(fingerprints),
+        }
+
+    baseline = summarize(baseline_events)
+    current = summarize(current_events)
+    result: dict[str, Any] = {
+        "status": "insufficient_evidence",
+        "reason": None,
+        "execution_verified": False,
+        "baseline": baseline,
+        "current": current,
+    }
+    if not baseline_events or not current_events:
+        result["reason"] = "one_or_both_windows_have_no_predictions"
+        return result
+    if (
+        baseline["unbound_count"] or current["unbound_count"]
+        or baseline["invalid_fingerprint_count"] or current["invalid_fingerprint_count"]
+    ):
+        result["reason"] = "contract_provenance_missing_or_invalid"
+        return result
+    if len(baseline["fingerprints"]) != 1 or len(current["fingerprints"]) != 1:
+        result["status"] = "incomparable"
+        result["reason"] = "multiple_declared_contracts_within_a_window"
+        return result
+    if baseline["fingerprints"] != current["fingerprints"]:
+        result["status"] = "incomparable"
+        result["reason"] = "declared_evaluation_contract_fingerprints_differ"
+        return result
+    result["status"] = "declared_contract_match_execution_unverified"
+    result["reason"] = "matching_declared_contract_does_not_verify_pipeline_execution"
+    return result

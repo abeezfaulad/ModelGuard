@@ -29,6 +29,7 @@ from modelguard.security import (
 )
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
+from modelguard.evaluation import assess_window_contract_comparability
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
@@ -203,6 +204,7 @@ class CandidateValidationIn(BaseModel):
     incumbent_metrics: dict[str, float]
     candidate_metrics: dict[str, float]
     constraints: dict[str, dict[str, Any]]
+    baseline_sample_size: int = Field(ge=0)
     candidate_sample_size: int = Field(ge=0)
     minimum_sample_size: int = Field(ge=1)
 
@@ -720,7 +722,7 @@ def create_app(
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         """Compare two historical windows without treating drift or uncertainty as health."""
-        authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
+        principal = authorize(authorization, workspace_id=workspace, permission="monitor:read", model_id=model_id)
         if performance_kind not in {"classification", "regression"}:
             raise HTTPException(status_code=422, detail="performance_kind must be classification or regression")
         if not 2 <= min_samples <= 10000:
@@ -754,6 +756,9 @@ def create_app(
 
         baseline_events = windows["baseline"]
         current_events = windows["current"]
+        contract_comparability = assess_window_contract_comparability(
+            baseline_events, current_events,
+        )
         baseline_labeled = [event for event in baseline_events if event["label"] is not None]
         current_labeled = [event for event in current_events if event["label"] is not None]
         response: dict[str, Any] = {
@@ -780,18 +785,55 @@ def create_app(
             "tolerance": tolerance,
             "status": "insufficient_evidence",
             "reason": None,
-            "population_comparability": "unverified",
+            "population_comparability": contract_comparability["status"],
+            "contract_comparability": contract_comparability,
             "degradation_supported": None,
             "interpretation": "population_comparability_not_established",
             "comparison": None,
         }
+        if contract_comparability["status"] == "insufficient_evidence":
+            response["reason"] = contract_comparability["reason"]
+            return response
+        if contract_comparability["status"] == "incomparable":
+            response["status"] = "incomparable"
+            response["reason"] = contract_comparability["reason"]
+            response["interpretation"] = "windows_not_comparable_under_declared_evaluation_contracts"
+            return response
+        if contract_comparability["status"] == "declared_contract_match_execution_unverified":
+            contract_record = store.get_evaluation_contract_by_fingerprint(
+                workspace_id=principal.workspace_id, model_id=model_id,
+                fingerprint=contract_comparability["baseline"]["fingerprints"][0],
+            )
+            if contract_record is None:
+                contract_comparability["status"] = "insufficient_evidence"
+                contract_comparability["reason"] = "registered_contract_metadata_unavailable"
+            else:
+                declared_task = contract_record["contract"]["task"]
+                expected_task = (
+                    {"kind": "binary_classification", "metric": "accuracy"}
+                    if performance_kind == "classification"
+                    else {"kind": "regression", "metric": "mae"}
+                )
+                contract_comparability["declared_task"] = {
+                    "kind": declared_task["kind"], "metric": declared_task["metric"],
+                }
+                if any(declared_task[key] != value for key, value in expected_task.items()):
+                    contract_comparability["status"] = "incomparable"
+                    contract_comparability["reason"] = "evaluation_contract_task_does_not_match_requested_performance_kind"
+        response["population_comparability"] = contract_comparability["status"]
+        if contract_comparability["status"] == "insufficient_evidence":
+            response["reason"] = contract_comparability["reason"]
+            return response
+        if contract_comparability["status"] == "incomparable":
+            response["status"] = "incomparable"
+            response["reason"] = contract_comparability["reason"]
+            response["interpretation"] = "windows_not_comparable_under_declared_evaluation_contracts"
+            return response
         if len(baseline_labeled) < min_samples or len(current_labeled) < min_samples:
             response["reason"] = "not_enough_labels_in_both_windows_as_of_evaluation_time"
             return response
 
-        from modelguard.monitoring.comparison import (
-            compare_accuracy, compare_mae, confirms_degradation,
-        )
+        from modelguard.monitoring.comparison import compare_accuracy, compare_mae
         try:
             if performance_kind == "classification":
                 observations = [
@@ -809,7 +851,6 @@ def create_app(
                     len(current_labeled),
                     confidence=confidence,
                 )
-                higher_is_better = True
                 metric_name = "accuracy"
             else:
                 pairs = [
@@ -828,20 +869,15 @@ def create_app(
                     [abs(float(event["prediction"]) - float(event["label"])) for event in current_labeled],
                     confidence=confidence, resamples=resamples,
                 )
-                higher_is_better = False
                 metric_name = "mae"
-            supported = confirms_degradation(
-                comparison, tolerance=tolerance, higher_is_better=higher_is_better,
-            )
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=f"invalid comparison parameters or evidence: {exc}") from exc
 
         response["status"] = "measured"
-        response["degradation_supported"] = supported
-        response["interpretation"] = (
-            "statistical_regression_signal_population_comparability_unverified"
-            if supported else "no_regression_signal_confirmed_population_comparability_unverified"
-        )
+        # Matching fingerprints are caller-declared metadata, not execution
+        # attestation. Return descriptive metrics without a degradation decision.
+        response["degradation_supported"] = None
+        response["interpretation"] = "descriptive_metric_difference_only_execution_provenance_unverified"
         response["comparison"] = {
             "metric": metric_name,
             "baseline_value": comparison.baseline_value,
@@ -1842,10 +1878,20 @@ def create_app(
                 name: MetricConstraint(**rule)
                 for name, rule in payload.constraints.items()
             }
+            # Aggregate metrics and sample counts are caller assertions, not
+            # server-attested evaluation executions. Until immutable run records
+            # bind both populations, contracts and metric outputs, this endpoint
+            # must never turn those assertions into candidate eligibility.
             result = validate_candidate(
                 payload.incumbent_metrics, payload.candidate_metrics, constraints,
                 candidate_sample_size=payload.candidate_sample_size,
                 minimum_sample_size=payload.minimum_sample_size,
+                baseline_sample_size=payload.baseline_sample_size,
+            )
+            result = type(result)(
+                "inconclusive",
+                tuple(dict.fromkeys((*result.reasons, "evaluation_execution_provenance_unverified"))),
+                result.comparisons,
             )
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,

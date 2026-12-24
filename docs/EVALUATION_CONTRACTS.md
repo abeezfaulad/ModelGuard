@@ -71,3 +71,32 @@ Prediction ingestion may now include `evaluation_contract_id`. The store resolve
 Events submitted without an evaluation contract remain explicitly unknown (`contract_fingerprint = NULL`). A migration adds this nullable field to existing databases without inferring or backfilling contracts for historical events. This is intentional: historical contract identity cannot safely be reconstructed from predictions.
 
 This increment establishes registry and ingestion provenance only. Historical comparison still reports `population_comparability: unverified` until the next increment adds window-level contract coverage and fail-closed comparison gating.
+
+
+## Window-level comparability gate
+
+Historical comparison summarizes contract coverage independently for each
+window: prediction count, bound count, unbound count, invalid fingerprint
+count, coverage ratio and distinct fingerprints.
+
+The gate fails closed:
+
+- An empty window, any unbound legacy event, or an invalid stored fingerprint
+  yields `insufficient_evidence`.
+- Multiple declared contracts inside either pooled window, or different
+  fingerprints between windows, yields `incomparable`.
+- Exactly one matching fingerprint in each fully bound window yields
+  `declared_contract_match_execution_unverified`.
+
+The last state is deliberately not called `comparable`. A fingerprint proves
+that the caller declared matching contract metadata; it does not attest that
+the preprocessing, sampling or label pipeline actually executed as declared.
+The endpoint may return descriptive metric differences in this state, but
+`degradation_supported` remains null and no degradation decision is made.
+Legacy events are never backfilled or silently treated as comparable. The registered contract's task kind and metric must also match the requested comparison (binary classification/accuracy or regression/MAE); a task mismatch is incomparable.
+
+## Candidate validation execution trust boundary
+
+The candidate-validation API currently accepts aggregate metric values and sample counts in its request. These values are caller assertions; the API does not independently attest that the incumbent and candidate were executed against the declared populations, with the registered preprocessing and label protocol. Accordingly, the API records the metric comparison only as **inconclusive** and includes `evaluation_execution_provenance_unverified`. It never emits candidate eligibility from this request shape. The pure comparison helper remains available for deterministic local calculations, but its result is not a server-verified evaluation. The local `DeploymentController` applies the same fail-closed rule: caller-supplied aggregate metrics cannot produce an approvable validation record, even when a canary passes. This intentionally blocks promotion until immutable evaluation-run attestation is implemented.
+
+A future trusted path must persist immutable evaluation-run records that bind model/version, registered contract fingerprint, population/cohort snapshot identity, input and label window boundaries, sample counts, metric outputs, evaluator identity/version and execution provenance. Both incumbent and candidate runs must be present and satisfy the same declared protocol before a server-side candidate decision can be considered. Contract fingerprints alone do not attest execution.

@@ -138,10 +138,11 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
         "candidate_id": "risk-v2", "model_id": "risk",
         "incumbent_metrics": {"f1": 0.9}, "candidate_metrics": {"f1": 0.93},
         "constraints": {"f1": {"minimum": 0.85, "max_regression": 0.02}},
-        "candidate_sample_size": 500, "minimum_sample_size": 100,
+        "baseline_sample_size": 500, "candidate_sample_size": 500, "minimum_sample_size": 100,
     })
     assert validation.status_code == 201
-    assert validation.json()["status"] == "approved"
+    assert validation.json()["status"] == "inconclusive"
+    assert "evaluation_execution_provenance_unverified" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
 
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
@@ -276,10 +277,11 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
         "incumbent_metrics": {"f1": 0.90},
         "candidate_metrics": {"f1": 0.94},
         "constraints": {"f1": {"minimum": 0.85, "max_regression": 0.02}},
-        "candidate_sample_size": 500, "minimum_sample_size": 100,
+        "baseline_sample_size": 500, "candidate_sample_size": 500, "minimum_sample_size": 100,
     })
     assert validation.status_code == 201
-    assert validation.json()["status"] == "approved"
+    assert validation.json()["status"] == "inconclusive"
+    assert "evaluation_execution_provenance_unverified" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
         "deployment_id": "risk-canary-e2e", "model_id": "risk",
