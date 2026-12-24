@@ -968,8 +968,8 @@ class SQLiteEventStore:
         contract_fingerprint: str, performance_kind: str, metric_name: str,
         window_start: str, window_end: str, labels_as_of: str, sample_count: int,
         metrics: dict[str, Any], snapshot_fingerprint: str,
-        cohort_fingerprint: str | None = None, created_at: str,
-        created_by: str,
+        created_at: str, created_by: str,
+        cohort_fingerprint: str | None = None,
     ) -> bool:
         """Persist an immutable evaluation result recomputed from stored prediction/label events."""
         identity = (workspace_id, run_id, model_id, model_version, performance_kind,
