@@ -330,6 +330,27 @@ class LifecycleLedger:
             raise
 
     @_serialized
+    def get_candidate_validation(
+        self, candidate_id: str, *, workspace_id: str,
+    ) -> dict[str, object] | None:
+        row = self.db.execute(
+            "SELECT candidate_id,workspace_id,model_id,status,reasons_json,"
+            "comparisons_json,evidence_refs_json,validated_by,validated_at "
+            "FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
+            (candidate_id, workspace_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "candidate_id": row["candidate_id"], "workspace_id": row["workspace_id"],
+            "model_id": row["model_id"], "status": row["status"],
+            "reasons": json.loads(row["reasons_json"]),
+            "comparisons": json.loads(row["comparisons_json"]),
+            "evidence_refs": tuple(json.loads(row["evidence_refs_json"])),
+            "validated_by": row["validated_by"], "validated_at": row["validated_at"],
+        }
+
+    @_serialized
     def record_canary(self, *, deployment_id: str, workspace_id: str,
                       model_id: str, checked_by: str, policy: CanaryPolicy,
                       requests: int, errors: int, p95_latency_ms: float,
