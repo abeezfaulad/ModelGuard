@@ -55,6 +55,16 @@ def test_local_deployment_api_requires_validation_canary_and_one_use_approval(tm
         ("register_artifact", "candidate"),
     ).fetchone()
     assert artifact_audit["actor"] == "bootstrap"
+    changed_config = client.post(
+        "/api/v1/deployments/artifacts", headers=headers,
+        json={
+            "model_id": "risk", "version": "candidate",
+            "artifact_base64": base64.b64encode(b"candidate-model-bytes").decode("ascii"),
+            "config": {"runtime": "different"},
+        },
+    )
+    assert changed_config.status_code == 422
+    assert "immutable" in changed_config.json()["detail"]
 
     # Establish the incumbent as the currently deployed version first.
     controller = client.app.state.deployment_controller
