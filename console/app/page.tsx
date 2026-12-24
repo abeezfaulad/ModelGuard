@@ -449,6 +449,14 @@ export default function Home() {
           <p className="section-copy">Declare the task, input/preprocessing, population and evaluation protocol before collecting predictions. The contract is immutable; changing its meaning requires a new contract ID.</p>
           <label>Evaluation contract (JSON)<textarea rows={12} value={evaluationContractPayload} onChange={e=>setEvaluationContractPayload(e.target.value)} /></label>
           <button disabled={!connected || Boolean(operationBusy) || !monitorModelId.trim()} onClick={()=>void runJsonOperation("Register evaluation contract",`/api/v1/models/${encodeURIComponent(monitorModelId)}/evaluation-contracts`,evaluationContractPayload)}>Register contract for selected model</button>
+          <div className="subsection-heading"><div className="eyebrow">ARTIFACT / IMMUTABLE STORAGE</div><h3>Register model-version artifacts</h3></div>
+          <p className="section-copy">Upload each incumbent and candidate model artifact before creating signed evaluation runs. The evaluator signature binds the exact immutable SHA-256 artifact digest as well as the data snapshot.</p>
+          <div className="monitor-grid">
+            <label>Artifact model version<input value={artifactVersion} onChange={e=>setArtifactVersion(e.target.value)} /></label>
+            <label>Artifact file<input type="file" onChange={e=>setArtifactFile(e.target.files?.[0] ?? null)} /></label>
+          </div>
+          <button disabled={!connected || Boolean(operationBusy) || !artifactFile || !artifactVersion.trim()} onClick={()=>void uploadDeploymentArtifact()}>Upload and verify artifact</button>
+
           <div className="subsection-heading"><div className="eyebrow">SERVER-RECOMPUTED RUN</div><h3>Persist a signed evaluation run</h3></div>
           <p className="section-copy">The API recomputes metrics from persisted predictions and delayed labels. A trusted Ed25519 evaluator attestation is required for candidate eligibility; keep the private key outside ModelGuard and submit only its signature.</p>
           <label>Evaluation run (JSON)<textarea rows={13} value={evaluationRunPayload} onChange={e=>setEvaluationRunPayload(e.target.value)} /></label>
@@ -490,14 +498,6 @@ export default function Home() {
           <p className="section-copy">Compare persisted incumbent/candidate evaluation run IDs. Both runs must have matching contract, task, time window, label cutoff and cohort, plus trusted evaluator signatures and sufficient samples. Raw caller-supplied metrics are not eligible.</p>
           <label>Candidate validation request (JSON)<textarea rows={10} value={candidatePayload} onChange={e=>setCandidatePayload(e.target.value)} /></label>
           <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Validate candidate","/api/v1/lifecycle/candidates/validate",candidatePayload)}>Run candidate validation</button>
-
-          <div className="subsection-heading"><div className="eyebrow">ARTIFACT / IMMUTABLE STORAGE</div><h3>Register candidate artifact</h3></div>
-          <p className="section-copy">Upload the exact candidate model artifact for its registered model version. ModelGuard verifies and stores its SHA-256 digest; the version cannot later be replaced with different bytes.</p>
-          <div className="monitor-grid">
-            <label>Artifact model version<input value={artifactVersion} onChange={e=>setArtifactVersion(e.target.value)} /></label>
-            <label>Artifact file<input type="file" onChange={e=>setArtifactFile(e.target.files?.[0] ?? null)} /></label>
-          </div>
-          <button disabled={!connected || Boolean(operationBusy) || !artifactFile || !artifactVersion.trim()} onClick={()=>void uploadDeploymentArtifact()}>Upload and verify artifact</button>
 
           <div className="subsection-heading"><div className="eyebrow">ROLLOUT EVIDENCE</div><h3>Verify signed canary telemetry</h3></div>
           <p className="section-copy">The telemetry agent must sign the exact time window, metrics, thresholds, agent identity and immutable artifact SHA-256 with a workspace-trusted Ed25519 key. Unsigned operator-entered metrics are rejected.</p>

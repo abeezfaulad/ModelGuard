@@ -7,7 +7,7 @@ ModelGuard's deployment API provides a **single-host artifact pointer controller
 1. Register the model version in the workspace.
 2. Upload its artifact as the raw request body to `POST /api/v1/models/{model_id}/versions/{model_version}/artifact` using `Content-Type: application/octet-stream`. Uploads are limited to 256 MiB. The controller copies the file into its managed artifact store, verifies SHA-256, and makes the model/version artifact immutable.
 3. Register an immutable evaluation contract, ingest predictions and delayed labels bound to that contract, and create incumbent and candidate evaluation runs.
-4. Candidate validation must reference both persisted run IDs. Each run must have an operator-trusted Ed25519 execution attestation, matching contract/task/window/label cutoff/cohort, and the same evaluator version and image digest.
+4. Candidate validation must reference both persisted run IDs. Each run must have an operator-trusted Ed25519 execution attestation, matching contract/task/window/label cutoff/cohort and evaluator version/image digest. The signed attestation also binds the exact model artifact SHA-256. Both incumbent and candidate artifacts must be registered before signed runs are created; candidate validation and later approval verify those stored digests again.
 5. Submit canary telemetry to `POST /api/v1/lifecycle/canary/check`. It must include the model version, a timezone-aware telemetry window and an Ed25519 telemetry attestation. The attestation binds workspace, model/version, deployment ID, telemetry window, request/error/latency/regression metrics, thresholds, telemetry-agent identity and the exact artifact SHA-256.
 6. Approve the candidate with `POST /api/v1/lifecycle/deployments/approve`. The API rechecks the persisted candidate validation, trusted run identities, artifact checksum and signed passing canary record.
 7. Promote with `POST /api/v1/lifecycle/deployments/promote` and the one-use approval ID. The pointer update and deployment audit append are atomic in the local deployment database.
@@ -32,7 +32,7 @@ Keep private keys in the telemetry agent's secret manager or hardware-backed key
 - `schema_version`, `workspace_id`, `deployment_id`, `model_id`, `model_version`;
 - `window_start`, `window_end`, `requests`, `errors`, `p95_latency_ms`, `regression`;
 - `minimum_requests`, `maximum_error_rate`, `maximum_p95_latency_ms`, `maximum_regression`;
-- `agent_version`, `agent_image_digest`, and `artifact_sha256`.
+- `agent_version`, `agent_image_digest`, and `artifact_sha256` (normalized as `sha256:` plus 64 lowercase hexadecimal characters).
 
 The server obtains the artifact digest from its immutable artifact registry before signature verification. By default, the telemetry window must end within the last 24 hours and cannot be more than five minutes in the future; configure `MODELGUARD_CANARY_MAX_AGE_SECONDS` to change the maximum window age. A signature from a workspace-trusted key is an attestation by that telemetry agent, not a mathematical guarantee that the agent or its upstream metrics source is correct.
 

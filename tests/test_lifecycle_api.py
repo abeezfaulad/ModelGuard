@@ -237,6 +237,19 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
         "/api/v1/models/risk/versions", headers=headers, json={"version": "2"},
     ).status_code == 201
 
+    artifact_digests = {}
+    for version, artifact_bytes in (
+        ("1", b"trusted-incumbent-artifact-v1"),
+        ("2", b"trusted-candidate-artifact-v2"),
+    ):
+        uploaded_artifact = client.post(
+            f"/api/v1/models/risk/versions/{version}/artifact",
+            headers={**headers, "Content-Type": "application/octet-stream"},
+            content=artifact_bytes,
+        )
+        assert uploaded_artifact.status_code == 201, uploaded_artifact.text
+        artifact_digests[version] = uploaded_artifact.json()["sha256"]
+
     evaluation_key = Ed25519PrivateKey.generate()
     evaluation_public = evaluation_key.public_key().public_bytes(
         encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw,
@@ -303,6 +316,7 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
             "sample_count": len(labeled_events),
             "snapshot_fingerprint": snapshot_fingerprint,
             "cohort_fingerprint": cohort_fingerprint,
+            "model_artifact_sha256": artifact_digests[version],
             "evaluator_version": evaluator_version,
             "evaluator_image_digest": evaluator_image_digest,
         }
@@ -339,13 +353,7 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
     assert validation.status_code == 201, validation.text
     assert validation.json()["status"] == "approved"
 
-    uploaded = client.post(
-        "/api/v1/models/risk/versions/2/artifact",
-        headers={**headers, "Content-Type": "application/octet-stream"},
-        content=b"trusted-candidate-artifact-v2",
-    )
-    assert uploaded.status_code == 201, uploaded.text
-    artifact_digest = uploaded.json()["sha256"]
+    artifact_digest = artifact_digests["2"]
 
     canary_key = Ed25519PrivateKey.generate()
     canary_public = canary_key.public_key().public_bytes(
@@ -388,6 +396,26 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
     assert canary.status_code == 201, canary.text
     assert canary.json()["status"] == "passed"
     assert canary.json()["telemetry_attestation_verified"] is True
+
+    deployment_controller = client.app.state.deployment_controller
+    workspace_digest = hashlib.sha256(b"default").hexdigest()[:16]
+    model_digest = hashlib.sha256(b"risk").hexdigest()[:24]
+    scoped_model = f"{workspace_digest}-{model_digest}"
+    artifact_row = deployment_controller.db.execute(
+        "SELECT path FROM artifacts WHERE model_id=? AND version=?",
+        (scoped_model, "2"),
+    ).fetchone()
+    from pathlib import Path
+    artifact_path = Path(artifact_row["path"])
+    original_artifact = artifact_path.read_bytes()
+    artifact_path.write_bytes(b"tampered-artifact")
+    rejected_tamper = client.post("/api/v1/lifecycle/deployments/approve", headers=headers, json={
+        "candidate_id": "risk-v2-trusted", "model_id": "risk", "model_version": "2",
+        "canary_deployment_id": "risk-v2-canary",
+        "reason": "attempt with tampered candidate bytes",
+    })
+    assert rejected_tamper.status_code == 409
+    artifact_path.write_bytes(original_artifact)
 
     approved = client.post("/api/v1/lifecycle/deployments/approve", headers=headers, json={
         "candidate_id": "risk-v2-trusted", "model_id": "risk", "model_version": "2",

@@ -142,6 +142,7 @@ class SQLiteEventStore:
                 attestation_fingerprint TEXT,
                 evaluator_version TEXT,
                 evaluator_image_digest TEXT,
+                model_artifact_sha256 TEXT,
                 created_at TEXT NOT NULL,
                 created_by TEXT NOT NULL,
                 PRIMARY KEY(workspace_id, run_id),
@@ -319,6 +320,13 @@ class SQLiteEventStore:
             if "workspace_id" not in model_columns:
                 self._connection.execute(
                     "ALTER TABLE models ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'"
+                )
+            evaluation_run_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(evaluation_runs)")
+            }
+            if "model_artifact_sha256" not in evaluation_run_columns:
+                self._connection.execute(
+                    "ALTER TABLE evaluation_runs ADD COLUMN model_artifact_sha256 TEXT"
                 )
             self._connection.execute(
                 "INSERT OR IGNORE INTO workspaces(workspace_id, name, created_at) "
@@ -994,6 +1002,7 @@ class SQLiteEventStore:
         attestation_fingerprint: str | None = None,
         evaluator_version: str | None = None,
         evaluator_image_digest: str | None = None,
+        model_artifact_sha256: str | None = None,
     ) -> bool:
         """Persist an immutable evaluation result recomputed from stored prediction/label events."""
         identity = (workspace_id, run_id, model_id, model_version, performance_kind,
@@ -1011,6 +1020,12 @@ class SQLiteEventStore:
             r"sha256:[0-9a-f]{64}", cohort_fingerprint,
         ):
             raise ValueError("invalid cohort fingerprint")
+        if model_artifact_sha256 is not None and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", model_artifact_sha256,
+        ):
+            raise ValueError("invalid model artifact SHA-256 digest")
+        if (attestation_key_id is not None) and model_artifact_sha256 is None:
+            raise ValueError("trusted evaluator attestation requires a registered model artifact")
         if (attestation_key_id is None) != (attestation_fingerprint is None):
             raise ValueError("attestation key and fingerprint must be supplied together")
         if attestation_key_id is not None and (
@@ -1060,14 +1075,14 @@ class SQLiteEventStore:
                 metric_name, window_start, window_end, labels_as_of, sample_count,
                 metrics_json, snapshot_fingerprint, cohort_fingerprint,
                 attestation_key_id, attestation_fingerprint,
-                evaluator_version, evaluator_image_digest, created_by,
+                evaluator_version, evaluator_image_digest, model_artifact_sha256, created_by,
             )
             existing = self._connection.execute(
                 "SELECT model_id, model_version, contract_fingerprint, performance_kind, "
                 "metric_name, window_start, window_end, labels_as_of, sample_count, "
                 "metrics_json, snapshot_fingerprint, cohort_fingerprint, "
                 "attestation_key_id, attestation_fingerprint, "
-                "evaluator_version, evaluator_image_digest, created_by "
+                "evaluator_version, evaluator_image_digest, model_artifact_sha256, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1081,13 +1096,14 @@ class SQLiteEventStore:
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
                 "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, "
                 "attestation_key_id, attestation_fingerprint, evaluator_version, evaluator_image_digest, "
-                "created_at, created_by) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "model_artifact_sha256, created_at, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     workspace_id, run_id, model_id, model_version, contract_fingerprint,
                     performance_kind, metric_name, window_start, window_end, labels_as_of,
                     sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint,
-                    attestation_key_id, attestation_fingerprint, evaluator_version, evaluator_image_digest, created_at, created_by,
+                    attestation_key_id, attestation_fingerprint, evaluator_version, evaluator_image_digest,
+                    model_artifact_sha256, created_at, created_by,
                 ),
             )
             self._append_security_audit_event_locked(
@@ -1104,6 +1120,7 @@ class SQLiteEventStore:
                     "cohort_fingerprint": cohort_fingerprint,
                     "attestation_key_id": attestation_key_id,
                     "attestation_fingerprint": attestation_fingerprint,
+                    "model_artifact_sha256": model_artifact_sha256,
                     "evaluator_version": evaluator_version,
                     "evaluator_image_digest": evaluator_image_digest,
                 },
@@ -1120,7 +1137,7 @@ class SQLiteEventStore:
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
                 "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, "
                 "attestation_key_id, attestation_fingerprint, "
-                "evaluator_version, evaluator_image_digest, created_at, created_by "
+                "evaluator_version, evaluator_image_digest, model_artifact_sha256, created_at, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1144,6 +1161,8 @@ class SQLiteEventStore:
             "attestation_fingerprint": row["attestation_fingerprint"],
             "evaluator_version": row["evaluator_version"],
             "evaluator_image_digest": row["evaluator_image_digest"],
+            "model_artifact_sha256": row["model_artifact_sha256"],
+            "model_artifact_bound": row["model_artifact_sha256"] is not None,
             "execution_attestation_verified": row["attestation_fingerprint"] is not None,
             "cohort_identity_verified": (
                 row["attestation_fingerprint"] is not None

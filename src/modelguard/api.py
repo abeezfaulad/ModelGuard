@@ -766,11 +766,26 @@ def create_app(
                 cohort_fingerprint = "sha256:" + hashlib.sha256(
                     cohort_json.encode("utf-8")
                 ).hexdigest()
+            scoped_model_key = deployment_model_key(principal.workspace_id, model_id)
+            try:
+                artifact_digest = deployment_controller.artifact_digest(
+                    scoped_model_key, payload.model_version,
+                )
+                model_artifact_sha256 = (
+                    "sha256:" + artifact_digest if artifact_digest is not None else None
+                )
+            except DeploymentError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             attestation_key_id = None
             attestation_fingerprint = None
             evaluator_version = None
             evaluator_image_digest = None
             if payload.execution_attestation is not None:
+                if model_artifact_sha256 is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="trusted evaluation runs require an immutable registered model artifact",
+                    )
                 from modelguard.attestation import verify_evaluation_attestation
                 attestation = payload.execution_attestation
                 signed_fields = {
@@ -787,6 +802,7 @@ def create_app(
                     "sample_count": len(labeled),
                     "snapshot_fingerprint": snapshot_fingerprint,
                     "cohort_fingerprint": cohort_fingerprint,
+                    "model_artifact_sha256": model_artifact_sha256,
                     "evaluator_version": attestation.evaluator_version,
                     "evaluator_image_digest": attestation.evaluator_image_digest,
                 }
@@ -817,6 +833,7 @@ def create_app(
                 attestation_fingerprint=attestation_fingerprint,
                 evaluator_version=evaluator_version,
                 evaluator_image_digest=evaluator_image_digest,
+                model_artifact_sha256=model_artifact_sha256,
             )
         except HTTPException:
             raise
@@ -2257,20 +2274,27 @@ def create_app(
             # Candidate eligibility requires two independently signed execution
             # attestations from operator-provisioned evaluator keys. Caller-supplied
             # metric payloads and unsigned runs can never pass this trust gate.
-            trusted_runs = (
+            trusted_execution = (
                 incumbent_run is not None and candidate_run is not None
                 and incumbent_run["execution_attestation_verified"] is True
                 and candidate_run["execution_attestation_verified"] is True
                 and incumbent_run["cohort_identity_verified"] is True
                 and candidate_run["cohort_identity_verified"] is True
             ) if evidence_refs else False
-            if not trusted_runs:
+            artifact_bound = (
+                incumbent_run is not None and candidate_run is not None
+                and incumbent_run["model_artifact_sha256"] is not None
+                and candidate_run["model_artifact_sha256"] is not None
+            ) if evidence_refs else False
+            trust_reasons = []
+            if not trusted_execution:
+                trust_reasons.append("trusted_execution_attestation_required")
+            if not artifact_bound:
+                trust_reasons.append("model_artifact_binding_required")
+            if trust_reasons:
                 result = ValidationResult(
                     "inconclusive",
-                    tuple(dict.fromkeys((
-                        *result.reasons,
-                        "trusted_execution_attestation_required",
-                    ))),
+                    tuple(dict.fromkeys((*result.reasons, *trust_reasons))),
                     result.comparisons,
                 )
             lifecycle_ledger.record_candidate_validation(
@@ -2333,7 +2357,7 @@ def create_app(
                 pass
         return {
             "model_id": model_id, "model_version": model_version,
-            "sha256": digest, "size_bytes": size,
+            "sha256": "sha256:" + digest, "size_bytes": size,
             "deployment_mode": "local_artifact_pointer_only",
         }
 
@@ -2392,7 +2416,7 @@ def create_app(
             artifact_digest = deployment_controller.artifact_digest(scoped_model, payload.model_version)
             if artifact_digest is None:
                 raise HTTPException(status_code=404, detail="candidate artifact is not registered")
-            signed_fields["artifact_sha256"] = artifact_digest
+            signed_fields["artifact_sha256"] = "sha256:" + artifact_digest
             # The signature must cover the exact immutable artifact being tested.
             attestation_fingerprint = verify_canary_attestation(
                 workspace_id=principal.workspace_id, key_id=attestation.key_id,
@@ -2466,6 +2490,24 @@ def create_app(
         candidate = store.get_evaluation_run(
             workspace_id=principal.workspace_id, run_id=validation["evidence_refs"][1],
         )
+        scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
+        try:
+            incumbent_artifact_digest = deployment_controller.artifact_digest(
+                scoped_model, incumbent["model_version"],
+            ) if incumbent is not None else None
+            candidate_artifact_digest = deployment_controller.artifact_digest(
+                scoped_model, payload.model_version,
+            )
+            incumbent_artifact_digest = (
+                "sha256:" + incumbent_artifact_digest
+                if incumbent_artifact_digest is not None else None
+            )
+            candidate_artifact_digest = (
+                "sha256:" + candidate_artifact_digest
+                if candidate_artifact_digest is not None else None
+            )
+        except DeploymentError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if (
             incumbent is None or candidate is None
             or candidate["model_id"] != payload.model_id
@@ -2475,9 +2517,12 @@ def create_app(
             or candidate["execution_attestation_verified"] is not True
             or incumbent["cohort_identity_verified"] is not True
             or candidate["cohort_identity_verified"] is not True
+            or incumbent_artifact_digest is None
+            or candidate_artifact_digest is None
+            or incumbent["model_artifact_sha256"] != incumbent_artifact_digest
+            or candidate["model_artifact_sha256"] != candidate_artifact_digest
         ):
-            raise HTTPException(status_code=409, detail="trusted candidate evaluation evidence no longer satisfies deployment gates")
-        scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
+            raise HTTPException(status_code=409, detail="trusted candidate evaluation evidence is not bound to the registered immutable artifacts")
         try:
             deployment_controller.record_verified_candidate_validation(
                 scoped_model, payload.model_version, status="approved",
@@ -2568,7 +2613,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         public_current = None if current is None else {
             "model_id": model_id, "version": current["version"],
-            "sha256": current["sha256"], "config": current["config"],
+            "sha256": "sha256:" + current["sha256"], "config": current["config"],
         }
         return {
             "model_id": model_id, "current": public_current,

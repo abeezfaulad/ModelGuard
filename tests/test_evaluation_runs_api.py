@@ -104,6 +104,22 @@ def _create_run(client, headers, run_id, version="incumbent", execution_attestat
         json=body,
     )
 
+def _deployment_model_key(model_id, workspace_id="default"):
+    workspace_digest = hashlib.sha256(workspace_id.encode("utf-8")).hexdigest()[:16]
+    model_digest = hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:24]
+    return f"{workspace_digest}-{model_digest}"
+
+
+def _upload_model_artifact(client, headers, version):
+    response = client.post(
+        f"/api/v1/models/risk/versions/{version}/artifact",
+        headers={**headers, "Content-Type": "application/octet-stream"},
+        content=f"test-artifact-{version}".encode(),
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["sha256"]
+
+
 def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohort_members, monkeypatch):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -135,6 +151,10 @@ def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohor
     cohort_fingerprint = "sha256:" + hashlib.sha256(cohort_json.encode()).hexdigest()
     evaluator_version = "1.0.0"
     image_digest = "sha256:" + "a" * 64
+    artifact_digest = client.app.state.deployment_controller.artifact_digest(
+        _deployment_model_key("risk"), version,
+    )
+    assert artifact_digest is not None
     fields = {
         "schema_version": 1,
         "workspace_id": "default",
@@ -151,6 +171,7 @@ def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohor
         "cohort_fingerprint": cohort_fingerprint,
         "evaluator_version": evaluator_version,
         "evaluator_image_digest": image_digest,
+        "model_artifact_sha256": "sha256:" + artifact_digest,
     }
     if hasattr(monkeypatch, "_modelguard_private_key"):
         private_key = monkeypatch._modelguard_private_key
@@ -236,6 +257,32 @@ def test_evaluation_run_rejects_unbound_or_insufficient_window_evidence(tmp_path
     )
     assert insufficient.status_code == 422
     assert "insufficient labeled samples" in insufficient.json()["detail"]
+
+
+def test_signed_evaluation_run_requires_registered_model_artifact(tmp_path):
+    client = _client(tmp_path / "signed-run-artifact-required.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    _ingest_window(client, headers)
+    response = client.post(
+        "/api/v1/models/risk/evaluation-runs",
+        headers=headers,
+        json={
+            "run_id": "signed-without-artifact", "model_version": "incumbent",
+            "contract_id": "eval-v1", "performance_kind": "classification",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "minimum_sample_size": 4,
+            "execution_attestation": {
+                "key_id": "test-evaluator", "signature": base64.b64encode(b"x" * 64).decode(),
+                "evaluator_version": "1.0.0",
+                "evaluator_image_digest": "sha256:" + "a" * 64,
+            },
+        },
+    )
+    assert response.status_code == 422
+    assert "require an immutable registered model artifact" in response.json()["detail"]
 
 
 def test_evaluation_run_is_workspace_scoped(tmp_path):
@@ -327,6 +374,8 @@ def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path,
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     contract_fingerprint = _setup(client, headers)
     members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    _upload_model_artifact(client, headers, "incumbent")
+    _upload_model_artifact(client, headers, "candidate")
     _ingest_window(client, headers, version="incumbent", cohort_member_fingerprints=members)
     _ingest_window(
         client, headers, version="candidate",
@@ -376,6 +425,7 @@ def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path,
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
     contract_fingerprint = _setup(client, headers)
     members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    _upload_model_artifact(client, headers, "incumbent")
     _ingest_window(client, headers, cohort_member_fingerprints=members)
     attestation = _trusted_attestation(
         client, contract_fingerprint=contract_fingerprint,
