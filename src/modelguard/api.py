@@ -2483,12 +2483,15 @@ def create_app(
             workspace_id=principal.workspace_id, run_id=validation["evidence_refs"][1],
         )
         scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
-        incumbent_artifact_digest = deployment_controller.artifact_digest(
-            scoped_model, incumbent["model_version"],
-        ) if incumbent is not None else None
-        candidate_artifact_digest = deployment_controller.artifact_digest(
-            scoped_model, payload.model_version,
-        )
+        try:
+            incumbent_artifact_digest = deployment_controller.artifact_digest(
+                scoped_model, incumbent["model_version"],
+            ) if incumbent is not None else None
+            candidate_artifact_digest = deployment_controller.artifact_digest(
+                scoped_model, payload.model_version,
+            )
+        except DeploymentError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if (
             incumbent is None or candidate is None
             or candidate["model_id"] != payload.model_id
