@@ -526,7 +526,7 @@ export default function Home() {
 
         <section id="operations" className="bottom-note">
           <div><span className="dot" /> API contract mode</div>
-          <p>This console exposes the implemented manual retention, retraining authorization/approval, candidate validation and canary-check endpoints. It does not execute training, collect live canary telemetry, or perform deployment promotion and rollback.</p>
+          <p>This console exposes evaluation contracts/runs, evidence-based retraining authorization, signed canary verification and explicit local artifact approval/promotion/rollback. Promotion changes a verified local artifact pointer only; it does not execute training or switch a live inference runtime.</p>
         </section>
         <footer>MODELGUARD <span>LOCAL-FIRST · MODEL-AGNOSTIC · AUDITABLE</span></footer>
       </section>
