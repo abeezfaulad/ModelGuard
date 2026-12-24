@@ -31,7 +31,7 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | API | Optional FastAPI registry, ingestion, historical performance, drift, operations, policy-backed investigations and audit verification |
 | SDK | Standard-library synchronous Python client |
 | Decisions | Evidence-aware conservative intervention policy |
-| Candidate gate | Metric thresholds, regression tolerances and minimum sample size |
+| Candidate gate | Contract- and cohort-matched signed evaluation runs, sample sufficiency, paired accuracy/MAE bootstrap intervals and explicit approval separation |
 | Local deployment | Immutable SHA-256 artifacts, explicit promotion, audit history and exact rollback |
 | CI | Python 3.10–3.12 test, compile and lint matrix |
 
