@@ -1,6 +1,7 @@
 """Optional FastAPI registry and ingestion app; install modelguard[api] to use it."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -2285,6 +2286,13 @@ def create_app(
                 reasons=result.reasons, comparisons=result.comparisons,
                 validated_by=principal.credential_id, evidence_refs=evidence_refs,
             )
+            if trusted_runs:
+                deployment_controller.record_candidate_validation_result(
+                    payload.model_id, candidate_run["model_version"],
+                    status=result.status, reasons=result.reasons,
+                    comparisons=result.comparisons,
+                    validated_by=principal.credential_id,
+                )
         except (ValueError, TypeError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
