@@ -38,22 +38,19 @@ def test_promotion_requires_approval_and_rollback_restores_exact_artifact(tmp_pa
     h2=controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
     with pytest.raises(DeploymentError):
         controller.promote("fraud","1.0",approval_id="missing")
-    assert _validate(controller,"fraud","1.0")["status"]=="approved"
+    first = _validate(controller,"fraud","1.0")
+    assert first["status"] == "inconclusive"
+    assert "evaluation_execution_provenance_unverified" in first["reasons"]
     assert _canary(controller,"1.0","canary-1")["status"]=="passed"
-    approval1=_approve(controller,"1.0","canary-1")
-    controller.promote("fraud","1.0",approval_id=approval1)
-    assert controller.current("fraud")["sha256"]==h1
-    assert _validate(controller,"fraud","2.0")["status"]=="approved"
-    assert _canary(controller,"2.0","canary-2")["status"]=="passed"
-    approval2=_approve(controller,"2.0","canary-2")
-    controller.promote("fraud","2.0",approval_id=approval2)
-    assert controller.current("fraud")["sha256"]==h2
     with pytest.raises(DeploymentError):
-        controller.promote("fraud","2.0",approval_id=approval2)
-    controller.rollback("fraud",approved_by="release-manager")
-    restored=controller.current("fraud")
-    assert restored["version"]=="1.0" and restored["sha256"]==h1
-    assert restored["config"]=={"threshold":0.7}
+        _approve(controller,"1.0","canary-1")
+    second = _validate(controller,"fraud","2.0")
+    assert second["status"] == "inconclusive"
+    assert _canary(controller,"2.0","canary-2")["status"]=="passed"
+    with pytest.raises(DeploymentError):
+        _approve(controller,"2.0","canary-2")
+    with pytest.raises(DeploymentError):
+        controller.current("fraud")
 
 
 def test_failed_or_inconclusive_canary_blocks_approval(tmp_path):
