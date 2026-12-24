@@ -611,10 +611,12 @@ def create_app(
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
         principal = authorize(
-            authorization, workspace_id=workspace, permission="monitor:write",
+            authorization, workspace_id=workspace, permission="investigation:write",
             model_id=model_id,
         )
         try:
+            if not store.has_model_version(model_id=model_id, version=payload.model_version):
+                raise HTTPException(status_code=404, detail="model version not found")
             contract_record = store.get_evaluation_contract(
                 workspace_id=principal.workspace_id, model_id=model_id,
                 contract_id=payload.contract_id,
