@@ -79,6 +79,66 @@ class DeploymentController:
                 h.update(chunk)
         return h.hexdigest()
 
+    def register_artifact_bytes(
+        self, model_id: str, version: str, content: bytes,
+        *, config: dict[str, Any] | None = None,
+    ) -> str:
+        """Register bounded artifact bytes without accepting a caller filesystem path."""
+        if not isinstance(content, bytes) or not content:
+            raise ValueError("artifact content must be non-empty bytes")
+        if len(content) > 16 * 1024 * 1024:
+            raise ValueError("artifact exceeds the 16 MiB local API upload limit")
+        incoming = self.root / ".incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(dir=incoming, prefix="artifact-", delete=False)
+        temporary_path = Path(handle.name)
+        try:
+            with handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return self.register_artifact(model_id, version, temporary_path, config=config)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def record_candidate_validation_result(
+        self, model_id: str, version: str, *, status: str,
+        reasons: tuple[str, ...], comparisons: dict[str, Any], validated_by: str,
+    ) -> None:
+        """Persist a lifecycle-API validation result for the local deployment gate."""
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        if status not in {"approved", "rejected", "inconclusive"}:
+            raise ValueError("invalid candidate validation status")
+        if not isinstance(validated_by, str) or not validated_by.strip():
+            raise ValueError("validated_by is required")
+        reasons_json = json.dumps(list(reasons), separators=(",", ":"))
+        comparisons_json = json.dumps(
+            comparisons, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute(
+                "SELECT status,reasons_json,comparisons_json,validated_by "
+                "FROM candidate_validations WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            expected = (status, reasons_json, comparisons_json, validated_by)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise DeploymentError("candidate validation is immutable for this artifact version")
+                return
+            self.db.execute(
+                "INSERT INTO candidate_validations VALUES(?,?,?,?,?,?)",
+                (model_id, version, status, reasons_json, comparisons_json, validated_by),
+            )
+            self.db.execute(
+                "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                "VALUES(?,?,?,?,?,?)",
+                (model_id, "validate", None, version, validated_by,
+                 status + ":" + ",".join(reasons)),
+            )
+
     def register_artifact(self, model_id: str, version: str, source: str | Path,
                           *, config: dict[str, Any] | None = None) -> str:
         model_id = self._valid(model_id, "model_id")
