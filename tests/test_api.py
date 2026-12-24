@@ -791,6 +791,21 @@ def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path,
         audit = store.list_audit_events(model_id="fraud", model_version="1")
         assert sum(event["action"] == "investigation.created" for event in audit) == 1
 
+    # Reopen the same database through a fresh application process boundary.
+    reopened_app = create_app(str(tmp_path / "atomic-investigation.db"), api_key=TEST_API_KEY)
+    with TestClient(reopened_app, raise_server_exceptions=False) as reopened:
+        reopened_store = reopened.app.state.event_store
+        persisted = reopened_store.list_investigations(model_id="fraud", model_version="1")
+        assert [item["investigation_id"] for item in persisted] == ["atomic-rollback-1"]
+        assert len(reopened_store.list_alerts(model_id="fraud", model_version="1")) == 1
+        reopened_audit = reopened_store.list_audit_events(model_id="fraud", model_version="1")
+        assert sum(event["action"] == "investigation.created" for event in reopened_audit) == 1
+        deliveries = reopened.get(
+            "/api/v1/notifications/deliveries", headers=headers,
+        )
+        assert deliveries.status_code == 200
+        assert len(deliveries.json()["deliveries"]) == 1
+
 
 def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     client = _test_client(tmp_path / "alerts.db")
