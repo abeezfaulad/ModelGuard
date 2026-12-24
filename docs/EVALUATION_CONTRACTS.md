@@ -146,7 +146,7 @@ The `execution_attestation` object on evaluation-run creation contains `key_id`,
 - `schema_version` = 1, `workspace_id`, `model_id`, `model_version`, `run_id`;
 - `contract_fingerprint`, `performance_kind`, `window_start`, `window_end`, `labels_as_of`;
 - `sample_count`, `snapshot_fingerprint`, `cohort_fingerprint`;
-- `evaluator_version`, `evaluator_image_digest`, `model_artifact_sha256`.
+- `evaluator_version`, `evaluator_image_digest`, `model_artifact_sha256` (normalized as `sha256:` plus 64 lowercase hexadecimal characters).
 
 The server independently recomputes the snapshot and cohort fingerprints, verifies the signature against the workspace's configured trusted key, and persists the key ID and signed-message fingerprint in the immutable evaluation run and audit event. Exact run replays remain idempotent; a different signature identity or changed snapshot cannot reuse the run ID. Trusted signed runs are accepted only after the corresponding immutable model-version artifact is registered. The artifact digest is obtained from the local artifact registry, included in the signed message and persisted with the run. Before deployment approval, ModelGuard checks that both incumbent and candidate run digests still match the exact registered artifacts.
 
