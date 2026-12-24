@@ -34,7 +34,7 @@ Keep private keys in the telemetry agent's secret manager or hardware-backed key
 - `minimum_requests`, `maximum_error_rate`, `maximum_p95_latency_ms`, `maximum_regression`;
 - `agent_version`, `agent_image_digest`, and `artifact_sha256`.
 
-The server obtains the artifact digest from its immutable artifact registry before signature verification. A signature from a workspace-trusted key is an attestation by that telemetry agent, not a mathematical guarantee that the agent or its upstream metrics source is correct.
+The server obtains the artifact digest from its immutable artifact registry before signature verification. By default, the telemetry window must end within the last 24 hours and cannot be more than five minutes in the future; configure `MODELGUARD_CANARY_MAX_AGE_SECONDS` to change the maximum window age. A signature from a workspace-trusted key is an attestation by that telemetry agent, not a mathematical guarantee that the agent or its upstream metrics source is correct.
 
 ## Operational boundary
 
