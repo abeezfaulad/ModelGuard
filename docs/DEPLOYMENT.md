@@ -23,4 +23,4 @@ The local deployment database and artifact directory are placed under `MODELGUAR
 - A canary result currently records operator-submitted metrics. Live-traffic routing, automatic serving telemetry, canary traffic shifting, health probing and automatic rollback are not implemented by this local controller.
 - Promotion updates a local version pointer. It does not restart or reconfigure an external inference service.
 - Artifact uploads are size-limited and stored with SHA-256 verification, but production deployments should use object storage, signed artifact provenance, malware scanning and managed secret/key storage.
-- The local audit trail is tamper-evident within its SQLite database; production deployments should export audit evidence to an independent immutable system.
+- Local deployment audit rows reject ordinary UPDATE/DELETE operations through SQLite triggers, but are not hash-chained and are not tamper-proof against a privileged database administrator who can replace the database or drop triggers. Production deployments should export audit evidence to an independent immutable system.
