@@ -2341,6 +2341,8 @@ def create_app(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
             model_id=payload.model_id,
         )
+        if not store.has_model_version(model_id=payload.model_id, version=payload.version):
+            raise HTTPException(status_code=404, detail="model version not found")
         try:
             content = base64.b64decode(payload.artifact_base64, validate=True)
             digest = deployment_controller.register_artifact_bytes(
@@ -2364,6 +2366,8 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=model_id,
         )
+        if not store.has_model_version(model_id=model_id, version=version):
+            raise HTTPException(status_code=404, detail="model version not found")
         try:
             result = deployment_controller.record_canary(
                 model_id, version, deployment_id=payload.deployment_id,
@@ -2392,6 +2396,8 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=model_id,
         )
+        if not store.has_model_version(model_id=model_id, version=version):
+            raise HTTPException(status_code=404, detail="model version not found")
         try:
             approval_id = deployment_controller.approve_candidate(
                 model_id, version, canary_deployment_id=payload.canary_deployment_id,
@@ -2411,6 +2417,8 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=model_id,
         )
+        if not store.has_model_version(model_id=model_id, version=version):
+            raise HTTPException(status_code=404, detail="model version not found")
         try:
             result = deployment_controller.promote(
                 model_id, version, approval_id=payload.approval_id,
