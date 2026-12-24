@@ -354,11 +354,16 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
     monkeypatch.setenv("MODELGUARD_CANARY_TRUSTED_KEYS_JSON", json.dumps({
         "default": {"canary-agent": base64.b64encode(canary_public).decode("ascii")}
     }))
+    from datetime import datetime, timedelta, timezone
+    canary_end = datetime.now(timezone.utc).replace(microsecond=0)
+    canary_start = canary_end - timedelta(hours=1)
+    canary_window_start = canary_start.isoformat().replace("+00:00", "Z")
+    canary_window_end = canary_end.isoformat().replace("+00:00", "Z")
     telemetry_fields = {
         "schema_version": 1, "workspace_id": "default",
         "deployment_id": "risk-v2-canary", "model_id": "risk", "model_version": "2",
-        "window_start": "2026-12-12T00:00:00Z",
-        "window_end": "2026-12-12T01:00:00Z",
+        "window_start": canary_window_start,
+        "window_end": canary_window_end,
         "requests": 200, "errors": 0, "p95_latency_ms": 50.0, "regression": 0.0,
         "minimum_requests": 100, "maximum_error_rate": 0.02,
         "maximum_p95_latency_ms": 200.0, "maximum_regression": 0.05,
