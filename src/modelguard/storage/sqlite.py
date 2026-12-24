@@ -1019,7 +1019,11 @@ class SQLiteEventStore:
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
                 "sample_count, metrics_json, snapshot_fingerprint, created_at, created_by) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (workspace_id, run_id, *values),
+                (
+                    workspace_id, run_id, model_id, model_version, contract_fingerprint,
+                    performance_kind, metric_name, window_start, window_end, labels_as_of,
+                    sample_count, metrics_json, snapshot_fingerprint, created_at, created_by,
+                ),
             )
             self._append_security_audit_event_locked(
                 workspace_id=workspace_id, occurred_at=created_at,
