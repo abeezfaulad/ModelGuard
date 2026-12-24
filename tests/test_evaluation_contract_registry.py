@@ -205,3 +205,39 @@ def test_existing_database_migrates_events_to_unknown_contract(tmp_path):
         "SELECT contract_fingerprint FROM prediction_events WHERE event_id = 'old-event'"
     ).fetchone()
     assert rows["contract_fingerprint"] is None
+
+
+
+def test_concurrent_contract_registration_is_single_and_audited_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "concurrent-contracts.db"
+    bootstrap = SQLiteEventStore(path)
+    bootstrap.register_model(
+        model_id="model-a", display_name="Model A",
+        created_at="2026-12-01T00:00:00Z", workspace_id="default",
+    )
+    stores = [SQLiteEventStore(path) for _ in range(8)]
+    barrier = Barrier(len(stores))
+
+    def register(store):
+        barrier.wait(timeout=10)
+        return store.register_evaluation_contract(
+            workspace_id="default", model_id="model-a", contract_id="eval-v1",
+            contract=_contract(), created_at="2026-12-02T00:00:00Z",
+            created_by="concurrent-test",
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(stores)) as executor:
+            results = list(executor.map(register, stores))
+        assert sum(result["inserted"] for result in results) == 1
+        assert len({result["fingerprint"] for result in results}) == 1
+        audit = bootstrap.list_security_audit_events(workspace_id="default")
+        assert [event["action"] for event in audit] == ["evaluation_contract.registered"]
+        assert bootstrap.verify_security_audit_chain(workspace_id="default")["valid"] is True
+    finally:
+        for store in stores:
+            store.close()
+        bootstrap.close()
