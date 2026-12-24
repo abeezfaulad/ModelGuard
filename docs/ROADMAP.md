@@ -60,7 +60,8 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Initial console controls for manual retention, retraining authorization/approval, candidate validation, and canary evaluation.
 - [x] Operator console monitoring queries for delayed-label classification/regression, confidence reliability, and operational health; investigation history/evaluation and model audit history.
 - [x] Persist warning/degraded investigation alerts, expose model-version-scoped alert history, and support audited human acknowledgement.
-- [ ] Complete remaining operator workflows: console-managed outbound alert routing, artifact registration, deployment promotion, and rollback. API-level notification delivery and local artifact/canary/approval/promotion/rollback endpoints now exist; the console integration and external live-serving adapter remain open.
+- [x] Console-managed notification destinations/delivery inspection and local artifact registration, operator-submitted canary evidence, one-use approval, local pointer promotion, current deployment inspection and rollback.
+- [ ] External live-serving adapters, automated telemetry collection/traffic shifting, and production deployment orchestration remain open.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
