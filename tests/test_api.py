@@ -1005,6 +1005,30 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     client = _test_client(tmp_path / "investigation-evidence.db")
     owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, owner)
+    evaluation_contract = {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "ground-truth binary outcome", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1", "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+    assert client.post(
+        "/api/v1/models/fraud/evaluation-contracts",
+        json={"contract_id": "eval-v1", "contract": evaluation_contract},
+        headers=owner,
+    ).status_code == 201
 
     issued = client.post(
         "/api/v1/security/api-keys",
