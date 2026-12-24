@@ -150,6 +150,8 @@ def test_local_deployment_api_rejects_bad_artifacts_and_failed_canaries(tmp_path
     )
     assert invalid.status_code == 422
 
+    unknown = _upload(client, headers, "unregistered-version", b"not-a-model-version")
+    assert unknown.status_code == 404
     assert _upload(client, headers, "candidate", b"candidate-model-bytes").status_code == 201
     failed = client.post(
         "/api/v1/deployments/risk/candidate/canary", headers=headers,
