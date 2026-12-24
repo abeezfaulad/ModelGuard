@@ -167,3 +167,26 @@ def test_local_deployment_api_rejects_bad_artifacts_and_failed_canaries(tmp_path
         json={"canary_deployment_id": "risk-candidate-canary-failed", "reason": "must not approve"},
     )
     assert blocked.status_code == 409
+
+
+
+def test_local_deployment_state_is_physically_isolated_per_workspace(tmp_path):
+    client = _client(tmp_path / "workspace-isolation.db")
+    app = client.app
+    workspace_a = app.state.deployment_controller_for("workspace-a")
+    workspace_b = app.state.deployment_controller_for("workspace-b")
+
+    digest = workspace_a.register_artifact_bytes(
+        "risk", "candidate", b"workspace-a-artifact",
+    )
+    assert len(digest) == 64
+    assert workspace_a.current("risk") is None
+    assert workspace_b.current("risk") is None
+    assert workspace_a.db.execute(
+        "SELECT COUNT(*) FROM artifacts"
+    ).fetchone()[0] == 1
+    assert workspace_b.db.execute(
+        "SELECT COUNT(*) FROM artifacts"
+    ).fetchone()[0] == 0
+    assert workspace_a.root != workspace_b.root
+    assert workspace_a.root.parent == workspace_b.root.parent
