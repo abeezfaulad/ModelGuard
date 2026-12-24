@@ -155,6 +155,12 @@ class DeploymentController:
                 or maximum_p95_latency_ms < 0 or not 0 <= regression <= 1
                 or p95_latency_ms < 0):
             raise ValueError("invalid canary thresholds or metrics")
+        if attestation_fingerprint is not None and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", attestation_fingerprint,
+        ):
+            raise ValueError("invalid canary attestation fingerprint")
+        if (window_start is None) != (window_end is None):
+            raise ValueError("canary telemetry window boundaries must be supplied together")
         if requests < minimum_requests:
             status, reasons = "inconclusive", ["insufficient_canary_traffic"]
         else:
