@@ -35,8 +35,10 @@ def validate_candidate(
         or minimum_sample_size < 1 or candidate_sample_size < 0
     ):
         raise ValueError("invalid sample sizes")
-    if baseline_sample_size is None or type(baseline_sample_size) is not int or baseline_sample_size < 0:
+    if baseline_sample_size is None:
         return ValidationResult("inconclusive", ("baseline_sample_size_missing_or_invalid",), {})
+    if type(baseline_sample_size) is not int or baseline_sample_size < 0:
+        raise ValueError("invalid sample sizes")
     if baseline_sample_size < minimum_sample_size:
         return ValidationResult("inconclusive", ("insufficient_incumbent_validation_samples",), {})
     if candidate_sample_size < minimum_sample_size:
