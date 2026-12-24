@@ -34,8 +34,8 @@ def test_promotion_requires_approval_and_rollback_restores_exact_artifact(tmp_pa
     source1=tmp_path/"v1.bin"; source1.write_bytes(b"incumbent-artifact")
     source2=tmp_path/"v2.bin"; source2.write_bytes(b"candidate-artifact")
     controller=DeploymentController(tmp_path/"mg")
-    h1=controller.register_artifact("fraud","1.0",source1,config={"threshold":0.7})
-    h2=controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
+    controller.register_artifact("fraud","1.0",source1,config={"threshold":0.7})
+    controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
     with pytest.raises(DeploymentError):
         controller.promote("fraud","1.0",approval_id="missing")
     first = _validate(controller,"fraud","1.0")
