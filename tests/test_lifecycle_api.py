@@ -16,12 +16,38 @@ def client_for(path, *, retraining_policy_enabled=True):
     ))
 
 
+def _evaluation_contract():
+    return {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "ground-truth binary outcome", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1", "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+
+
 def setup_model(client):
     headers = {"Authorization": f"Bearer {API_KEY}"}
     assert client.post("/api/v1/models", headers=headers,
                        json={"model_id": "risk", "display_name": "Risk"}).status_code == 201
     assert client.post("/api/v1/models/risk/versions", headers=headers,
                        json={"version": "1"}).status_code == 201
+    assert client.post(
+        "/api/v1/models/risk/evaluation-contracts", headers=headers,
+        json={"contract_id": "eval-v1", "contract": _evaluation_contract()},
+    ).status_code == 201
     return headers
 
 
@@ -62,7 +88,8 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
         status="degraded", rationale="persisted server evaluation",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "degraded", "labeled_count": 200},
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "degraded", "labeled_count": 200, "contract_bound": True},
         },
     )
     request = {
@@ -90,7 +117,8 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
         rationale="drift without performance regression",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "healthy", "labeled_count": 200},
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "healthy", "labeled_count": 200, "contract_bound": True},
         },
     )
     drift_only = dict(request, request_id="train-drift-only", investigation_id="inv-drift")
@@ -115,7 +143,8 @@ def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
         rationale="persisted server evaluation",
         evidence={
             "provenance": "server_recomputed_from_persisted_event_store_snapshot",
-            "performance": {"decision_state": "degraded", "labeled_count": 500},
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "degraded", "labeled_count": 500, "contract_bound": True},
         },
     )
     response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
@@ -142,7 +171,7 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     })
     assert validation.status_code == 201
     assert validation.json()["status"] == "inconclusive"
-    assert "trusted_execution_attestation_required" in validation.json()["reasons"]
+    assert "evaluation_execution_provenance_unverified" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
 
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
@@ -191,7 +220,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     )
     assert profile.status_code == 201
 
-    def add_window(window_id, start_date, end_date, labels, predictions):
+    def add_window(window_id, start_date, end_date, labels, predictions, bound=True):
         start = f"{start_date}T00:00:00Z"
         end = f"{end_date}T00:00:00Z"
         for index, (prediction, label) in enumerate(zip(predictions, labels)):
@@ -204,6 +233,8 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
                 "occurred_at": occurred, "prediction": prediction,
                 "confidence": 0.8,
             }
+            if bound:
+                event["evaluation_contract_id"] = "eval-v1"
             accepted = client.post("/api/v1/predictions", headers=headers, json=event)
             assert accepted.status_code == 200
             attached = client.post("/api/v1/labels", headers=headers, json={
@@ -229,7 +260,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
             "investigation_id": investigation_id,
             "model_id": "risk", "model_version": "1",
             "policy_id": "production", "policy_version": "v1",
-            "profile_id": "baseline-v1",
+            "profile_id": "baseline-v1", "contract_id": "eval-v1",
             "performance_kind": "classification",
             "window_start": start, "window_end": end,
             "labels_as_of": labels_as_of,
@@ -281,7 +312,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     })
     assert validation.status_code == 201
     assert validation.json()["status"] == "inconclusive"
-    assert "trusted_execution_attestation_required" in validation.json()["reasons"]
+    assert "evaluation_execution_provenance_unverified" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
         "deployment_id": "risk-canary-e2e", "model_id": "risk",
@@ -318,6 +349,18 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     denied_insufficient = authorize("inv-insufficient", "train-insufficient")
     assert denied_insufficient.status_code == 201
     assert denied_insufficient.json()["status"] == "denied"
+
+    # A fully labeled but unbound legacy window cannot support retraining.
+    unbound_window = add_window(
+        "unbound", "2026-12-15", "2026-12-16",
+        labels=[0, 1, 0, 1], predictions=[1, 0, 1, 0], bound=False,
+    )
+    unbound = evaluate("inv-unbound", unbound_window, baseline)
+    assert unbound["evidence"]["evaluation_contract"]["status"] == "coverage_missing_or_mixed"
+    assert unbound["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
+    denied_unbound = authorize("inv-unbound", "train-unbound")
+    assert denied_unbound.status_code == 422
+    assert "registered evaluation contract" in denied_unbound.json()["detail"]
 
     assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
