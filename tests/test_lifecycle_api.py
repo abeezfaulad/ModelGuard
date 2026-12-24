@@ -254,7 +254,7 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert canary.json()["promotion_authorized"] is False
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
 
-def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path):
+def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path, monkeypatch):
     """Exercise the real ingestion -> evaluation -> authorization API path."""
     client = client_for(tmp_path / "evidence-to-lifecycle.db")
     headers = setup_model(client)
