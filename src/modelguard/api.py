@@ -768,8 +768,11 @@ def create_app(
                 ).hexdigest()
             scoped_model_key = deployment_model_key(principal.workspace_id, model_id)
             try:
-                model_artifact_sha256 = deployment_controller.artifact_digest(
+                artifact_digest = deployment_controller.artifact_digest(
                     scoped_model_key, payload.model_version,
+                )
+                model_artifact_sha256 = (
+                    "sha256:" + artifact_digest if artifact_digest is not None else None
                 )
             except DeploymentError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2236,8 +2239,6 @@ def create_app(
                     or incumbent_run["model_version"] == candidate_run["model_version"]
                     or incumbent_run["cohort_fingerprint"] is None
                     or candidate_run["cohort_fingerprint"] is None
-                    or incumbent_run["model_artifact_sha256"] is None
-                    or candidate_run["model_artifact_sha256"] is None
                     or any(incumbent_run[field] != candidate_run[field] for field in comparable_fields)
                 )
                 if mismatched:
@@ -2279,6 +2280,8 @@ def create_app(
                 and candidate_run["execution_attestation_verified"] is True
                 and incumbent_run["cohort_identity_verified"] is True
                 and candidate_run["cohort_identity_verified"] is True
+                and incumbent_run["model_artifact_sha256"] is not None
+                and candidate_run["model_artifact_sha256"] is not None
             ) if evidence_refs else False
             if not trusted_runs:
                 result = ValidationResult(
@@ -2489,6 +2492,14 @@ def create_app(
             ) if incumbent is not None else None
             candidate_artifact_digest = deployment_controller.artifact_digest(
                 scoped_model, payload.model_version,
+            )
+            incumbent_artifact_digest = (
+                "sha256:" + incumbent_artifact_digest
+                if incumbent_artifact_digest is not None else None
+            )
+            candidate_artifact_digest = (
+                "sha256:" + candidate_artifact_digest
+                if candidate_artifact_digest is not None else None
             )
         except DeploymentError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
