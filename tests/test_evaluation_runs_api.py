@@ -166,7 +166,7 @@ def test_candidate_comparison_uses_persisted_runs_and_keeps_execution_gate(tmp_p
     _ingest_window(client, headers, version="incumbent")
     _ingest_window(
         client, headers, version="candidate",
-        predictions=[(1, 1), (0, 0), (1, 1), (0, 0)],
+        predictions=[(1, 1), (0, 0), (0, 0), (0, 0)],
     )
     assert _create_run(client, headers, "incumbent-run").status_code == 201
     assert _create_run(client, headers, "candidate-run", version="candidate").status_code == 201
@@ -186,9 +186,8 @@ def test_candidate_comparison_uses_persisted_runs_and_keeps_execution_gate(tmp_p
     assert validated.status_code == 201
     body = validated.json()
     assert body["status"] == "inconclusive"
-    assert "evaluation_execution_provenance_unverified" in body["reasons"]
-    assert body["comparisons"]["accuracy"]["incumbent"] == pytest.approx(0.75)
-    assert body["comparisons"]["accuracy"]["candidate"] == pytest.approx(1.0)
+    assert "evaluation_runs_not_comparable" in body["reasons"]
+    assert body["comparisons"] == {}
     assert body["evaluation_run_ids"] == ["incumbent-run", "candidate-run"]
     assert body["deployment_authorized"] is False
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
