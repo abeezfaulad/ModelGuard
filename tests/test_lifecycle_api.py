@@ -315,6 +315,9 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
                 "prediction_id": f"{window_id}-prediction-{index}",
                 "occurred_at": occurred, "prediction": prediction,
                 "confidence": 0.8,
+                "cohort_member_fingerprint": "sha256:" + hashlib.sha256(
+                    f"{window_id}-member-{index}".encode()
+                ).hexdigest(),
             }
             if bound:
                 event["evaluation_contract_id"] = "eval-v1"
@@ -355,11 +358,12 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
         )
         return response.json()
 
-    def authorize(investigation_id, request_id):
+    def authorize(investigation_id, request_id, evaluation_run_id):
         return client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
             "request_id": request_id,
             "model_id": "risk", "model_version": "1",
             "investigation_id": investigation_id,
+            "evaluation_run_id": evaluation_run_id,
             "policy_id": "retraining", "policy_version": "v1",
             "enabled": True, "min_labeled_samples": 4,
             "cooldown_seconds": 0,
@@ -372,11 +376,15 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     )
     degraded = evaluate("inv-degraded", degraded_window, baseline)
     assert degraded["status"] == "degraded"
+    degraded_run = _attest_evaluation_run(
+        client, headers, "run-degraded", degraded_window, monkeypatch,
+    )
+    assert degraded_run.status_code == 201, degraded_run.text
     assert degraded["evidence"]["performance"]["decision_state"] == "degraded"
     assert degraded["evidence"]["drift"]["status"] == "within_threshold"
     assert degraded["evidence"]["operations"]["status"] == "healthy"
 
-    eligible = authorize("inv-degraded", "train-degraded")
+    eligible = authorize("inv-degraded", "train-degraded", "run-degraded")
     assert eligible.status_code == 201
     assert eligible.json()["status"] == "eligible_for_approval"
     approved = client.post(
@@ -416,9 +424,13 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     }}
     drift_only = evaluate("inv-drift-only", drift_window, shifted)
     assert drift_only["evidence"]["performance"]["decision_state"] == "healthy"
+    drift_run = _attest_evaluation_run(
+        client, headers, "run-drift-only", drift_window, monkeypatch,
+    )
+    assert drift_run.status_code == 201, drift_run.text
     assert drift_only["evidence"]["drift"]["status"] in {"drift_detected", "mixed_evidence"}
     assert drift_only["status"] == "warning"
-    denied_drift = authorize("inv-drift-only", "train-drift-only")
+    denied_drift = authorize("inv-drift-only", "train-drift-only", "run-drift-only")
     assert denied_drift.status_code == 201
     assert denied_drift.json()["status"] == "denied"
 
@@ -429,9 +441,9 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     )
     insufficient = evaluate("inv-insufficient", insufficient_window, baseline)
     assert insufficient["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
-    denied_insufficient = authorize("inv-insufficient", "train-insufficient")
-    assert denied_insufficient.status_code == 201
-    assert denied_insufficient.json()["status"] == "denied"
+    denied_insufficient = authorize("inv-insufficient", "train-insufficient", "missing-run")
+    assert denied_insufficient.status_code == 422
+    assert "trusted evaluator-attested run" in denied_insufficient.json()["detail"]
 
     # A fully labeled but unbound legacy window cannot support retraining.
     unbound_window = add_window(
@@ -441,7 +453,7 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     unbound = evaluate("inv-unbound", unbound_window, baseline)
     assert unbound["evidence"]["evaluation_contract"]["status"] == "coverage_missing_or_mixed"
     assert unbound["evidence"]["performance"]["decision_state"] == "insufficient_evidence"
-    denied_unbound = authorize("inv-unbound", "train-unbound")
+    denied_unbound = authorize("inv-unbound", "train-unbound", "missing-unbound-run")
     assert denied_unbound.status_code == 422
     assert "registered evaluation contract" in denied_unbound.json()["detail"]
 
