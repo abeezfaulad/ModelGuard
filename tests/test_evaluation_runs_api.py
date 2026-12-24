@@ -1,0 +1,157 @@
+import pytest
+
+TEST_API_KEY = "test-key-for-modelguard-unit-tests-only-32-chars"
+
+
+def _client(database):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+    return TestClient(create_app(str(database), api_key=TEST_API_KEY))
+
+
+def _contract():
+    return {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification",
+            "metric": "accuracy",
+            "label_definition": "ground-truth binary outcome",
+            "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1",
+            "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+
+
+def _setup(client, headers):
+    assert client.post(
+        "/api/v1/models",
+        json={"model_id": "risk", "display_name": "Risk model"},
+        headers=headers,
+    ).status_code == 201
+    assert client.post(
+        "/api/v1/models/risk/versions",
+        json={"version": "incumbent"}, headers=headers,
+    ).status_code == 201
+    assert client.post(
+        "/api/v1/models/risk/versions",
+        json={"version": "candidate"}, headers=headers,
+    ).status_code == 201
+    registered = client.post(
+        "/api/v1/models/risk/evaluation-contracts",
+        json={"contract_id": "eval-v1", "contract": _contract()},
+        headers=headers,
+    )
+    assert registered.status_code == 201
+    return registered.json()["fingerprint"]
+
+
+def _ingest_window(client, headers, *, version="incumbent", bound=True):
+    predictions = [(1, 1), (0, 0), (1, 0), (0, 0)]
+    for index, (prediction, label) in enumerate(predictions):
+        event = {
+            "event_id": f"{version}-event-{index}",
+            "model_id": "risk", "model_version": version,
+            "prediction_id": f"{version}-prediction-{index}",
+            "occurred_at": f"2026-12-11T10:{index:02d}:00Z",
+            "prediction": prediction,
+        }
+        if bound:
+            event["evaluation_contract_id"] = "eval-v1"
+        assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
+        assert client.post("/api/v1/labels", json={
+            "model_id": "risk", "prediction_id": event["prediction_id"],
+            "label": label, "observed_at": f"2026-12-12T10:{index:02d}:00Z",
+        }, headers=headers).status_code == 200
+
+
+def _create_run(client, headers, run_id, version="incumbent"):
+    return client.post(
+        "/api/v1/models/risk/evaluation-runs",
+        headers=headers,
+        json={
+            "run_id": run_id, "model_version": version, "contract_id": "eval-v1",
+            "performance_kind": "classification",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "minimum_sample_size": 4,
+        },
+    )
+
+
+def test_evaluation_run_is_server_recomputed_immutable_and_idempotent(tmp_path):
+    client = _client(tmp_path / "evaluation-runs.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    _ingest_window(client, headers)
+
+    created = _create_run(client, headers, "incumbent-run")
+    assert created.status_code == 201
+    body = created.json()
+    assert body["inserted"] is True
+    run = body["run"]
+    assert run["sample_count"] == 4
+    assert run["metrics"]["accuracy"] == pytest.approx(0.75)
+    assert run["provenance"] == "server_recomputed_from_persisted_prediction_label_events"
+    assert run["contract_execution_verified"] is False
+    assert run["snapshot_fingerprint"].startswith("sha256:")
+
+    replay = _create_run(client, headers, "incumbent-run")
+    assert replay.status_code == 201
+    assert replay.json()["inserted"] is False
+    assert replay.json()["run"]["snapshot_fingerprint"] == run["snapshot_fingerprint"]
+    assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
+
+
+def test_evaluation_run_rejects_unbound_or_insufficient_window_evidence(tmp_path):
+    client = _client(tmp_path / "evaluation-runs-incomplete.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    _ingest_window(client, headers, bound=False)
+
+    unbound = _create_run(client, headers, "unbound-run")
+    assert unbound.status_code == 422
+    assert "fully bound" in unbound.json()["detail"]
+
+    insufficient = client.post(
+        "/api/v1/models/risk/evaluation-runs",
+        headers=headers,
+        json={
+            "run_id": "insufficient-run", "model_version": "incumbent",
+            "contract_id": "eval-v1", "performance_kind": "classification",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "minimum_sample_size": 5,
+        },
+    )
+    assert insufficient.status_code == 422
+    assert "insufficient labeled samples" in insufficient.json()["detail"]
+
+
+def test_evaluation_run_is_workspace_scoped(tmp_path):
+    client = _client(tmp_path / "evaluation-runs-workspace.db")
+    owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, owner)
+    _ingest_window(client, owner)
+    created = client.post(
+        "/api/v1/workspaces", json={"workspace_id": "team-b", "name": "Team B"},
+        headers=owner,
+    )
+    team_b = {"Authorization": f"Bearer {created.json()['initial_admin_api_key']}"}
+    foreign = _create_run(client, team_b, "foreign-run")
+    assert foreign.status_code in {403, 404}
