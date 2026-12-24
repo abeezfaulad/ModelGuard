@@ -1120,6 +1120,7 @@ class SQLiteEventStore:
                     "cohort_fingerprint": cohort_fingerprint,
                     "attestation_key_id": attestation_key_id,
                     "attestation_fingerprint": attestation_fingerprint,
+                    "model_artifact_sha256": model_artifact_sha256,
                     "evaluator_version": evaluator_version,
                     "evaluator_image_digest": evaluator_image_digest,
                 },
