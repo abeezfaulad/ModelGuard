@@ -880,6 +880,81 @@ def test_investigation_bundle_survives_app_restart_and_replay_is_idempotent(tmp_
         connection.close()
 
 
+def test_concurrent_investigation_replays_create_one_alert_audit_and_outbox(tmp_path, monkeypatch):
+    import base64
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    pytest.importorskip("cryptography")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+    from modelguard.notifications import NotificationService
+    from modelguard.storage import SQLiteEventStore
+
+    database = tmp_path / "concurrent-investigation-replay.db"
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    monkeypatch.setattr(NotificationService, "validate_url", lambda self, url: "hooks.example.com")
+    app = create_app(str(database), api_key=TEST_API_KEY)
+    stores = []
+    try:
+        with TestClient(app) as client:
+            headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+            _register_model(client, headers)
+            destination = client.post(
+                "/api/v1/notifications/destinations", headers=headers,
+                json={
+                    "destination_id": "concurrent-ops", "name": "Concurrent operations",
+                    "endpoint_url": "https://hooks.example.com/ingest",
+                    "secret": "test-secret-material-that-is-long-enough",
+                    "enabled": True, "minimum_severity": "warning",
+                    "max_attempts": 3, "backoff_seconds": 10,
+                },
+            )
+            assert destination.status_code == 201
+            stores.extend(SQLiteEventStore(database) for _ in range(8))
+            kwargs = {
+                "investigation_id": "concurrent-investigation-1",
+                "model_id": "fraud", "model_version": "1",
+                "created_at": "2026-12-11T12:00:00Z",
+                "window_start": "2026-12-11T00:00:00Z",
+                "window_end": "2026-12-12T00:00:00Z",
+                "status": "warning", "rationale": "concurrent duplicate replay",
+                "evidence": {"provenance": "test"},
+                "workspace_id": "default", "actor": "bootstrap",
+                "audit_action": "investigation.evaluated",
+                "audit_details": {"status": "warning", "provenance": "test"},
+            }
+            with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+                results = list(pool.map(lambda store: store.record_investigation_bundle(**kwargs), stores))
+
+            assert sum(inserted for inserted, _queued in results) == 1
+            assert sum(queued for _inserted, queued in results) == 1
+            store = client.app.state.event_store
+            assert len(store.list_investigations(model_id="fraud", model_version="1")) == 1
+            assert len(store.list_alerts(model_id="fraud", model_version="1")) == 1
+            audit = store.list_audit_events(model_id="fraud", model_version="1")
+            assert sum(
+                event["action"] == "investigation.evaluated"
+                and event["entity_id"] == "concurrent-investigation-1"
+                for event in audit
+            ) == 1
+            outbox_count = client.app.state.notification_service.db.execute(
+                "SELECT COUNT(*) FROM notification_outbox WHERE alert_id=?",
+                ("alert-" + __import__("hashlib").sha256(
+                    b"concurrent-investigation-1"
+                ).hexdigest()[:32],),
+            ).fetchone()[0]
+            assert outbox_count == 1
+            assert store.verify_audit_chain()["valid"] is True
+    finally:
+        for store in stores:
+            store.close()
+
+
 def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     client = _test_client(tmp_path / "alerts.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
