@@ -2293,7 +2293,7 @@ def create_app(
                     comparisons=result.comparisons,
                     validated_by=principal.credential_id,
                 )
-        except (ValueError, TypeError, LifecyclePolicyError) as exc:
+        except (ValueError, TypeError, LifecyclePolicyError, DeploymentError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
                 "reasons": result.reasons, "comparisons": result.comparisons,
