@@ -1156,6 +1156,7 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
         "event_id": "evidence-event", "model_id": "fraud", "model_version": "1",
         "prediction_id": "evidence-prediction",
         "occurred_at": "2026-12-11T10:00:00Z", "prediction": 1,
+        "evaluation_contract_id": "eval-v1",
     }
     assert client.post("/api/v1/predictions", json=event, headers=owner).status_code == 200
     label = {
