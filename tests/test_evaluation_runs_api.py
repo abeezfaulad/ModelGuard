@@ -152,14 +152,18 @@ def _trusted_attestation(client, *, contract_fingerprint, run_id, version, cohor
         "evaluator_version": evaluator_version,
         "evaluator_image_digest": image_digest,
     }
-    private_key = Ed25519PrivateKey.generate()
-    public_key = private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-    monkeypatch.setenv("MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON", json.dumps({
-        "default": {"test-evaluator": base64.b64encode(public_key).decode("ascii")}
-    }))
+    if hasattr(monkeypatch, "_modelguard_private_key"):
+        private_key = monkeypatch._modelguard_private_key
+    else:
+        private_key = Ed25519PrivateKey.generate()
+        public_key = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        monkeypatch.setenv("MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON", json.dumps({
+            "default": {"test-evaluator": base64.b64encode(public_key).decode("ascii")}
+        }))
+        monkeypatch.setattr(monkeypatch, "_modelguard_private_key", private_key, raising=False)
     signature = base64.b64encode(
         private_key.sign(canonical_attestation_message(fields))
     ).decode("ascii")
