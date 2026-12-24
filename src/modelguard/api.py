@@ -2337,7 +2337,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
-        authorize(
+        principal = authorize(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
             model_id=payload.model_id,
         )
@@ -2347,6 +2347,7 @@ def create_app(
             content = base64.b64decode(payload.artifact_base64, validate=True)
             digest = deployment_controller.register_artifact_bytes(
                 payload.model_id, payload.version, content, config=payload.config,
+                registered_by=principal.credential_id,
             )
         except (TypeError, ValueError, DeploymentError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
