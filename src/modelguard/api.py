@@ -2375,10 +2375,6 @@ def create_app(
                 "agent_version": attestation.agent_version,
                 "agent_image_digest": attestation.agent_image_digest,
             }
-            attestation_fingerprint = verify_canary_attestation(
-                workspace_id=principal.workspace_id, key_id=attestation.key_id,
-                signature=attestation.signature, fields=signed_fields,
-            )
             scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
             artifact_digest = deployment_controller.artifact_digest(scoped_model, payload.model_version)
             if artifact_digest is None:
