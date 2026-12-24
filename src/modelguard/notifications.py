@@ -1,4 +1,4 @@
-"""Workspace-scoped encrypted webhook outbox and supervised delivery worker."""
+"""Workspace-scoped encrypted outbox with DNS-pinned, secret-safe delivery."""
 from __future__ import annotations
 import base64
 import hashlib
