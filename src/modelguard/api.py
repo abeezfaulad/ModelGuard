@@ -2580,35 +2580,6 @@ def create_app(
         return {"events": events, "deployment_mode": "local_artifact_pointer_only"}
 
 
-        payload: CanaryCheckIn,
-        authorization: str | None = Header(default=None),
-        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
-    ) -> dict[str, Any]:
-        principal = authorize(
-            authorization, workspace_id=workspace, permission="deployment:approve",
-            model_id=payload.model_id,
-        )
-        try:
-            result = lifecycle_ledger.record_canary(
-                deployment_id=payload.deployment_id, workspace_id=principal.workspace_id,
-                model_id=payload.model_id, checked_by=principal.credential_id,
-                policy=CanaryPolicy(
-                    minimum_requests=payload.minimum_requests,
-                    maximum_error_rate=payload.maximum_error_rate,
-                    maximum_p95_latency_ms=payload.maximum_p95_latency_ms,
-                    maximum_regression=payload.maximum_regression,
-                ),
-                requests=payload.requests, errors=payload.errors,
-                p95_latency_ms=payload.p95_latency_ms, regression=payload.regression,
-            )
-        except (ValueError, LifecyclePolicyError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"deployment_id": payload.deployment_id, "status": result.status,
-                "reasons": result.reasons, "requests": result.requests,
-                "error_rate": result.error_rate, "p95_latency_ms": result.p95_latency_ms,
-                "regression": result.regression,
-                "promotion_authorized": False}
-
     @app.get("/api/v1/lifecycle/audit/verify")
     def verify_lifecycle_audit(
         authorization: str | None = Header(default=None),
