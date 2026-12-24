@@ -1,3 +1,4 @@
+import sqlite3
 import pytest
 
 from modelguard.storage.sqlite import EventConflictError, SQLiteEventStore
@@ -317,4 +318,30 @@ def test_backup_refuses_to_overwrite_live_database(tmp_path):
         with pytest.raises(ValueError, match="differ from the live database"):
             store.backup_to(database)
     finally:
+        store.close()
+
+
+
+def test_backup_failure_preserves_existing_destination_and_cleans_temporary_file(tmp_path):
+    store = SQLiteEventStore(tmp_path / "live.db")
+    destination = tmp_path / "backups" / "snapshot.db"
+    destination.parent.mkdir()
+    original = b"previous-known-good-backup"
+    destination.write_bytes(original)
+
+    class FailingBackupConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def backup(self, target):
+            raise sqlite3.OperationalError("injected backup interruption")
+
+    store._connection = FailingBackupConnection(store._connection)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="injected backup interruption"):
+            store.backup_to(destination)
+        assert destination.read_bytes() == original
+        assert list(destination.parent.glob(f".{destination.name}.*.backup")) == []
+    finally:
+        store._connection = store._connection.connection
         store.close()

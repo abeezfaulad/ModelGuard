@@ -13,7 +13,8 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 1 — Monitoring
 - [x] Versioned aggregate reference profiles with numeric edges and categorical category counts.
-- [ ] Feature schema registry and automated feature extraction from external adapters.
+- [x] Immutable model-version feature schema registry.
+- [ ] Automated feature extraction from external adapters.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
 - [x] Historical prediction windows, delayed-label cutoffs, and an API endpoint for uncertainty-aware accuracy/MAE comparisons across two ordered windows; population/cohort/schema comparability, temporal/cluster-aware inference, calibration and multiple-window controls remain open.
@@ -35,7 +36,8 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Append-only, hash-linked audit events for policy creation and computed investigations, with chain verification.
 - [ ] Signed external audit export, per-user actor identity, and independent evidence provenance for externally supplied aggregate counts.
 - [ ] Separate measured facts from hypotheses, preserve per-signal provenance, and prevent correlated signals from being presented as causal root causes.
-- [ ] Make investigation persistence, audit append, alert creation and notification intent atomic or deterministically recoverable across crash/restart.
+- [x] Investigation, alert, audit append and notification-outbox intent are committed in one SQLite transaction; injected outbox-write failure proves rollback, and restart/recovery tests prove committed intent survives process restart.
+- [ ] Broader abrupt-process-kill fault injection and measured RPO/RTO qualification remain open.
 - [x] Monitoring endpoints distinguish measured, warning/shift and insufficient-evidence states.
 - [x] Persisted immutable model/version policies and explicit warning/degraded/healthy/insufficient-evidence decision rules.
 - [ ] Workspace-scoped policy inheritance, policy approval workflow and policy change authorization.
@@ -60,10 +62,11 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Initial console controls for manual retention, retraining authorization/approval, candidate validation, and canary evaluation.
 - [x] Operator console monitoring queries for delayed-label classification/regression, confidence reliability, and operational health; investigation history/evaluation and model audit history.
 - [x] Persist warning/degraded investigation alerts, expose model-version-scoped alert history, and support audited human acknowledgement.
-- [ ] Complete remaining operator workflows: console-managed outbound alert routing, artifact registration, deployment promotion, and rollback. API-level notification delivery and local artifact/canary/approval/promotion/rollback endpoints now exist; the console integration and external live-serving adapter remain open.
+- [x] Console-managed notification destinations/delivery inspection and local artifact registration, operator-submitted canary evidence, one-use approval, local pointer promotion, current deployment inspection and rollback.
+- [ ] External live-serving adapters, automated telemetry collection/traffic shifting, and production deployment orchestration remain open.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
-- [x] API-boundary workspace isolation for model registry and model-bound routes.
+- [x] API-boundary workspace isolation for model registry and model-bound routes; local deployment artifacts, approvals, canaries, pointers and rollback state are stored in separate workspace-specific databases and artifact roots.
 - [x] Workspace-scoped append-only security audit events for workspace and credential lifecycle actions.
 - [x] SQLite-backed fixed-window request limits per credential and unauthenticated client IP.
 - [x] Optional OIDC RS256 access-token verification against configured HTTPS issuer, audience and JWKS.
