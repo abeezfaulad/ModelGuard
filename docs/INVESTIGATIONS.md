@@ -99,3 +99,5 @@ This is **atomic persistence of notification intent**, not exactly-once webhook 
 - Choose windows and sample thresholds based on the task and data-generation process.
 - Review policy changes as controlled configuration changes; a new policy version does not automatically activate for prior investigations.
 - Treat every decision as evidence for a human investigation, not authorization for an automated lifecycle action.
+
+Retraining requests are revalidated at the separate approval step. Approval reloads the immutable persisted investigation and checks server-recomputed provenance, exact registered evaluation-contract coverage, degraded performance state and the current minimum labeled-sample policy. A request created from legacy or unbound evidence cannot be approved, even if an older request record says it was eligible.

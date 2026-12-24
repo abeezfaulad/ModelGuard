@@ -238,6 +238,15 @@ class LifecycleLedger:
         return row["approved_at"] if row and row["approved_at"] else None
 
     @_serialized
+    def get_retraining_request(self, request_id: str, *, workspace_id: str) -> dict[str, str] | None:
+        row = self.db.execute(
+            "SELECT request_id, workspace_id, model_id, investigation_id, status "
+            "FROM retraining_requests WHERE request_id=? AND workspace_id=?",
+            (request_id, workspace_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    @_serialized
     def approve_retraining(self, request_id: str, *, workspace_id: str,
                            approved_by: str, reason: str) -> None:
         if not approved_by.strip() or not reason.strip():

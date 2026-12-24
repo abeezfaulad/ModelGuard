@@ -30,6 +30,30 @@ def _register(client):
         json={"version": "v1"},
         headers=headers,
     ).status_code == 201
+    contract = {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "ground-truth binary outcome", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1", "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+    assert client.post(
+        "/api/v1/models/risk/evaluation-contracts",
+        json={"contract_id": "eval-v1", "contract": contract},
+        headers=headers,
+    ).status_code == 201
 
 
 def _seed(client, labels, operational_statuses=None):
@@ -43,6 +67,7 @@ def _seed(client, labels, operational_statuses=None):
                 "event_id": f"event-{index}", "model_id": "risk",
                 "model_version": "v1", "prediction_id": prediction_id,
                 "occurred_at": "2026-12-11T10:00:00Z", "prediction": prediction,
+                "evaluation_contract_id": "eval-v1",
             },
             headers=headers,
         ).status_code == 200
@@ -101,7 +126,7 @@ def _evaluate(client, investigation_id="case-001"):
             "investigation_id": investigation_id, "model_id": "risk",
             "model_version": "v1", "policy_id": "production",
             "policy_version": "1", "profile_id": "baseline",
-            "performance_kind": "classification",
+            "contract_id": "eval-v1", "performance_kind": "classification",
             "window_start": "2026-12-11T00:00:00Z",
             "window_end": "2026-12-12T00:00:00Z",
             "labels_as_of": "2026-12-13T00:00:00Z",

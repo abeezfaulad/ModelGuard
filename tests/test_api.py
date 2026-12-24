@@ -792,6 +792,169 @@ def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path,
         assert sum(event["action"] == "investigation.created" for event in audit) == 1
 
 
+def test_investigation_bundle_survives_app_restart_and_replay_is_idempotent(tmp_path, monkeypatch):
+    import base64
+    import os
+    import sqlite3
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    pytest.importorskip("cryptography")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+    from modelguard.notifications import NotificationService
+
+    database = tmp_path / "restart-recovery.db"
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    monkeypatch.setattr(NotificationService, "validate_url", lambda self, url: "hooks.example.com")
+    payload = {
+        "investigation_id": "restart-replay-1",
+        "model_id": "fraud", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "signals": {
+            "performance": "healthy", "drift": "drift_detected",
+            "operations": "healthy",
+        },
+        "evidence_refs": ["profile:baseline-1"],
+    }
+
+    first_app = create_app(str(database), api_key=TEST_API_KEY)
+    with TestClient(first_app) as first:
+        headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+        _register_model(first, headers)
+        created = first.post(
+            "/api/v1/notifications/destinations", headers=headers,
+            json={
+                "destination_id": "restart-ops", "name": "Restart operations",
+                "endpoint_url": "https://hooks.example.com/ingest",
+                "secret": "test-secret-material-that-is-long-enough",
+                "enabled": True, "minimum_severity": "warning",
+                "max_attempts": 3, "backoff_seconds": 10,
+            },
+        )
+        assert created.status_code == 201
+        response = first.post("/api/v1/investigations", headers=headers, json=payload)
+        assert response.status_code == 201
+        assert response.json()["notification_deliveries_queued"] == 1
+
+    # A fresh API and notification service instance recover the committed bundle.
+    second_app = create_app(str(database), api_key=TEST_API_KEY)
+    with TestClient(second_app) as second:
+        headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+        store = second.app.state.event_store
+        investigations = store.list_investigations(model_id="fraud", model_version="1")
+        assert [item["investigation_id"] for item in investigations] == ["restart-replay-1"]
+        alerts = store.list_alerts(model_id="fraud", model_version="1")
+        assert len(alerts) == 1
+        audit = store.list_audit_events(model_id="fraud", model_version="1")
+        assert sum(item["entity_id"] == "restart-replay-1" for item in audit) == 1
+        delivery = second.app.state.notification_service.db.execute(
+            "SELECT COUNT(*) FROM notification_outbox WHERE alert_id=?",
+            (alerts[0]["alert_id"],),
+        ).fetchone()[0]
+        assert delivery == 1
+
+        replay = second.post("/api/v1/investigations", headers=headers, json=payload)
+        assert replay.status_code == 201
+        assert replay.json()["inserted"] is False
+        assert replay.json()["notification_deliveries_queued"] == 0
+        assert len(store.list_alerts(model_id="fraud", model_version="1")) == 1
+        assert sum(
+            item["entity_id"] == "restart-replay-1"
+            for item in store.list_audit_events(model_id="fraud", model_version="1")
+        ) == 1
+        assert second.app.state.notification_service.db.execute(
+            "SELECT COUNT(*) FROM notification_outbox WHERE alert_id=?",
+            (alerts[0]["alert_id"],),
+        ).fetchone()[0] == 1
+        assert store.verify_audit_chain()["valid"] is True
+
+    # SQLite itself must report a healthy persisted database after restart.
+    connection = sqlite3.connect(database)
+    try:
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        connection.close()
+
+
+def test_concurrent_investigation_replays_create_one_alert_audit_and_outbox(tmp_path, monkeypatch):
+    import base64
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    pytest.importorskip("cryptography")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+    from modelguard.notifications import NotificationService
+    from modelguard.storage import SQLiteEventStore
+
+    database = tmp_path / "concurrent-investigation-replay.db"
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    monkeypatch.setattr(NotificationService, "validate_url", lambda self, url: "hooks.example.com")
+    app = create_app(str(database), api_key=TEST_API_KEY)
+    stores = []
+    try:
+        with TestClient(app) as client:
+            headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+            _register_model(client, headers)
+            destination = client.post(
+                "/api/v1/notifications/destinations", headers=headers,
+                json={
+                    "destination_id": "concurrent-ops", "name": "Concurrent operations",
+                    "endpoint_url": "https://hooks.example.com/ingest",
+                    "secret": "test-secret-material-that-is-long-enough",
+                    "enabled": True, "minimum_severity": "warning",
+                    "max_attempts": 3, "backoff_seconds": 10,
+                },
+            )
+            assert destination.status_code == 201
+            stores.extend(SQLiteEventStore(database) for _ in range(8))
+            kwargs = {
+                "investigation_id": "concurrent-investigation-1",
+                "model_id": "fraud", "model_version": "1",
+                "created_at": "2026-12-11T12:00:00Z",
+                "window_start": "2026-12-11T00:00:00Z",
+                "window_end": "2026-12-12T00:00:00Z",
+                "status": "warning", "rationale": "concurrent duplicate replay",
+                "evidence": {"provenance": "test"},
+                "workspace_id": "default", "actor": "bootstrap",
+                "audit_action": "investigation.evaluated",
+                "audit_details": {"status": "warning", "provenance": "test"},
+            }
+            with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+                results = list(pool.map(lambda store: store.record_investigation_bundle(**kwargs), stores))
+
+            assert sum(inserted for inserted, _queued in results) == 1
+            assert sum(queued for _inserted, queued in results) == 1
+            store = client.app.state.event_store
+            assert len(store.list_investigations(model_id="fraud", model_version="1")) == 1
+            assert len(store.list_alerts(model_id="fraud", model_version="1")) == 1
+            audit = store.list_audit_events(model_id="fraud", model_version="1")
+            assert sum(
+                event["action"] == "investigation.evaluated"
+                and event["entity_id"] == "concurrent-investigation-1"
+                for event in audit
+            ) == 1
+            outbox_count = client.app.state.notification_service.db.execute(
+                "SELECT COUNT(*) FROM notification_outbox WHERE alert_id=?",
+                ("alert-" + __import__("hashlib").sha256(
+                    b"concurrent-investigation-1"
+                ).hexdigest()[:32],),
+            ).fetchone()[0]
+            assert outbox_count == 1
+            assert store.verify_audit_chain()["valid"] is True
+    finally:
+        for store in stores:
+            store.close()
+
+
 def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     client = _test_client(tmp_path / "alerts.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
@@ -1005,6 +1168,30 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     client = _test_client(tmp_path / "investigation-evidence.db")
     owner = {"Authorization": f"Bearer {TEST_API_KEY}"}
     _register_model(client, owner)
+    evaluation_contract = {
+        "schema_version": 1,
+        "task": {
+            "kind": "binary_classification", "metric": "accuracy",
+            "label_definition": "ground-truth binary outcome", "positive_label": "1",
+        },
+        "input": {
+            "schema_fingerprint": "sha256:" + "1" * 64,
+            "preprocessing_fingerprint": "sha256:" + "2" * 64,
+        },
+        "population": {
+            "definition_fingerprint": "sha256:" + "3" * 64,
+            "sampling_fingerprint": "sha256:" + "4" * 64,
+        },
+        "evaluation": {
+            "protocol_version": "v1", "exclusions_fingerprint": "sha256:" + "5" * 64,
+            "aggregation": "per_observation",
+        },
+    }
+    assert client.post(
+        "/api/v1/models/fraud/evaluation-contracts",
+        json={"contract_id": "eval-v1", "contract": evaluation_contract},
+        headers=owner,
+    ).status_code == 201
 
     issued = client.post(
         "/api/v1/security/api-keys",
@@ -1044,6 +1231,7 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
         "event_id": "evidence-event", "model_id": "fraud", "model_version": "1",
         "prediction_id": "evidence-prediction",
         "occurred_at": "2026-12-11T10:00:00Z", "prediction": 1,
+        "evaluation_contract_id": "eval-v1",
     }
     assert client.post("/api/v1/predictions", json=event, headers=owner).status_code == 200
     label = {
@@ -1064,7 +1252,8 @@ def test_investigation_mixed_sample_sufficiency_is_not_misreported_as_drift(tmp_
     common = {
         "model_id": "fraud", "model_version": "1",
         "policy_id": "conservative", "policy_version": "1",
-        "profile_id": "baseline", "performance_kind": "classification",
+        "profile_id": "baseline", "contract_id": "eval-v1",
+        "performance_kind": "classification",
         "window_start": "2026-12-11T00:00:00Z",
         "window_end": "2026-12-12T00:00:00Z",
         "labels_as_of": "2026-12-13T00:00:00Z",
