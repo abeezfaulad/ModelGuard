@@ -35,7 +35,7 @@ export default function Home() {
   const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id",policy_id:"production",policy_version:"1",enabled:true,min_labeled_samples:100,cooldown_seconds:86400},null,2));
   const [approvalRequestId, setApprovalRequestId] = useState("request-001");
   const [approvalReason, setApprovalReason] = useState("");
-  const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({candidate_id:"risk-v2",model_id:"risk",incumbent_metrics:{accuracy:0.9},candidate_metrics:{accuracy:0.92},constraints:{accuracy:{minimum:0.85,max_regression:0.01}},candidate_sample_size:500,minimum_sample_size:100},null,2));
+  const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({candidate_id:"risk-v2",model_id:"risk",incumbent_metrics:{accuracy:0.9},candidate_metrics:{accuracy:0.92},constraints:{accuracy:{minimum:0.85,max_regression:0.01}},baseline_sample_size:500,candidate_sample_size:500,minimum_sample_size:100},null,2));
   const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({deployment_id:"deployment-001",model_id:"risk",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
   const [operationBusy, setOperationBusy] = useState("");
   const [operationResult, setOperationResult] = useState<{title:string;data:unknown}|null>(null);
