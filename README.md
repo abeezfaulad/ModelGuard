@@ -96,38 +96,25 @@ guard.log_label(prediction_id, 0)
 
 The default SDK records prediction metadata, not raw feature vectors. Its synchronous calls raise on network failure; integrate them off the inference critical path or wrap them in your own bounded queue. It does not silently swallow monitoring failures or guarantee offline buffering.
 
-## Local candidate validation and deployment
+## Evaluation evidence, retraining and local deployment
 
-The validation gate is independent of deployment. A validation result of `approved` means eligible under the supplied rules; it is not an automatic production approval.
+Evaluation contracts are immutable and workspace-scoped. Prediction events may be bound to a registered contract; mixed or missing contract coverage is insufficient performance evidence. ModelGuard recomputes metrics from persisted prediction/label events.
 
-```python
-from modelguard.validation import MetricConstraint, validate_candidate
-from modelguard.deployment import DeploymentController
+Candidate qualification requires incumbent and candidate evaluation runs with matching contract, cohort, task, window, label cutoff, evaluator version and evaluator image. Both runs must carry Ed25519 signatures from evaluator keys provisioned by the deployment operator. Caller-provided metrics and unsigned runs remain monitoring-only and cannot pass candidate qualification.
 
-result = validate_candidate(
-    incumbent={"f1": 0.90},
-    candidate={"f1": 0.92},
-    constraints={"f1": MetricConstraint(minimum=0.85, max_regression=0.01)},
-    candidate_sample_size=500,
-    minimum_sample_size=100,
-)
-assert result.status == "approved"
+Configure the workspace-scoped trusted evaluator public keys out of band using `MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON`; see [evaluation contract and attestation documentation](docs/EVALUATION_CONTRACTS.md). Keep evaluator private keys in the evaluator's secret manager or hardware-backed key store. Never send private keys to ModelGuard.
 
-controller = DeploymentController("./modelguard-state")
-controller.register_artifact("fraud", "1.0.0", "./model.bin",
-                             config={"decision_threshold": 0.5})
-controller.promote("fraud", "1.0.0", validation_status=result.status,
-                   approved_by="named-operator")
-# If a later promotion is made, rollback restores the exact prior artifact.
-```
+Retraining authorization additionally requires a trusted evaluation run matching the investigation's model version, contract, exact time window, label cutoff, sample count and recomputed metric. An approved retraining request still requires a separate explicit approval.
 
-The local deployment controller is single-host infrastructure. It is not a distributed rollout manager and must not be treated as a substitute for Kubernetes, cloud deployment controls, or safety mechanisms in critical inference paths.
+The local deployment API and console support bounded artifact upload, SHA-256 integrity checks, persisted operator-submitted canary evidence, one-use approval, local version-pointer promotion, inspection and rollback. This is **single-host local deployment management**, not a live-serving orchestrator. Canary metrics are not independently collected, and promotion does not configure Kubernetes, cloud serving, load balancers or inference processes. See [local deployment API and safety boundaries](docs/DEPLOYMENT.md).
 
 ## API endpoints
 
 - `GET /health`
 - `POST /api/v1/models` — register an external model identity
 - `POST /api/v1/models/{model_id}/versions` — register an immutable version
+- `POST /api/v1/models/{model_id}/evaluation-contracts` — register an immutable evaluation contract
+- `POST /api/v1/models/{model_id}/evaluation-runs` — create a server-recomputed evaluation run; optional trusted Ed25519 attestation
 - `GET /api/v1/models` — list registered models and versions
 - `POST /api/v1/predictions` — requires a registered model/version
 - `POST /api/v1/labels`
@@ -143,6 +130,12 @@ The local deployment controller is single-host infrastructure. It is not a distr
 - `POST /api/v1/investigations/evaluate` — recompute performance, drift and operations from a consistent SQLite read snapshot
 - `POST /api/v1/investigations` and `GET .../investigations` — legacy caller-supplied signal snapshots, explicitly marked as such
 - `GET /api/v1/models/{model_id}/versions/{version}/audit` and `GET /api/v1/audit/verify` — inspect and verify the append-only hash-linked audit chain
+- `POST /api/v1/lifecycle/retraining/authorize` — require a matching trusted evaluation run before eligibility; approval is a separate action
+- `POST /api/v1/lifecycle/candidates/validate` — compare trusted incumbent/candidate evaluation runs
+- `POST /api/v1/deployments/artifacts` — upload a bounded immutable artifact and record its SHA-256 digest
+- `POST /api/v1/deployments/{model_id}/{version}/canary` — persist operator-submitted local canary evidence
+- `POST /api/v1/deployments/{model_id}/{version}/approve` and `/promote` — one-use approval and local pointer promotion
+- `GET /api/v1/deployments/{model_id}/current` and `POST /api/v1/deployments/{model_id}/rollback` — inspect and checksum-verify local rollback
 
 Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint.
 
@@ -190,7 +183,7 @@ GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
 - The event store currently stores prediction outputs and labels, not a complete feature-event warehouse. Registry metadata is caller-supplied and should not contain secrets or personal data.
 - SDK async batching, retries, offline buffering and queue backpressure are not implemented.
 - API workspace isolation, service-credential RBAC, OIDC bearer membership checks and fixed-window rate limits are implemented foundations. Manual workspace-scoped prediction/operational retention is implemented with legal holds and hash-linked audit records; automatic scheduling, broader data-class deletion and production secret rotation remain outstanding.
-- Policy-gated retraining authorization, persisted candidate validation and local canary/approval/rollback controls are implemented foundations. Actual training-job orchestration, MLflow integration, a complete web console, distributed workers, cloud mode and live-traffic staged rollouts remain roadmap work.
+- Policy-gated retraining authorization requires trusted signed evaluation evidence; candidate validation and local artifact/canary/approval/promotion/rollback workflows are exposed through the API and starter console. Actual training-job orchestration, MLflow integration, distributed workers, cloud mode and live-traffic staged rollouts remain roadmap work.
 - The historical local prototype has not been recovered or reconciled with this repository.
 
 See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), [the threat model](docs/THREAT_MODEL.md), and [the lifecycle API guide](docs/LIFECYCLE_API.md).
@@ -237,5 +230,7 @@ choose an evaluation window and positive label appropriate to their task.
 
 A starter Next.js console and Docker Compose profile are included for a single-host
 SQLite deployment. See [the installation and qualification guide](docs/SELF_HOSTED_DOCKER.md).
-The console uses the authenticated registry and security-audit APIs; it does not yet
-provide the full investigation, model-training or deployment-operator experience.
+The console uses the authenticated registry and security-audit APIs and exposes the
+implemented monitoring, investigation, notification, retraining, candidate-validation
+and local deployment workflows. It does not execute training or control an external
+live-serving platform.
