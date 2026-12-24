@@ -48,7 +48,7 @@ def test_local_deployment_api_requires_validation_canary_and_one_use_approval(tm
     candidate = _upload(client, headers, "candidate", b"candidate-model-bytes")
     assert incumbent.status_code == 201, incumbent.text
     assert candidate.status_code == 201, candidate.text
-    assert candidate.json()["sha256"].startswith("sha256:") is False
+    assert len(candidate.json()["sha256"]) == 64
     assert "artifact_path" not in candidate.json()
 
     # Approval is blocked until the lifecycle API has persisted an approved,
