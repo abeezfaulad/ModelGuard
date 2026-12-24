@@ -792,6 +792,94 @@ def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path,
         assert sum(event["action"] == "investigation.created" for event in audit) == 1
 
 
+def test_investigation_bundle_survives_app_restart_and_replay_is_idempotent(tmp_path, monkeypatch):
+    import base64
+    import os
+    import sqlite3
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    pytest.importorskip("cryptography")
+    from fastapi.testclient import TestClient
+    from modelguard.api import create_app
+    from modelguard.notifications import NotificationService
+
+    database = tmp_path / "restart-recovery.db"
+    monkeypatch.setenv(
+        "MODELGUARD_NOTIFICATION_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+    )
+    monkeypatch.setattr(NotificationService, "validate_url", lambda self, url: "hooks.example.com")
+    payload = {
+        "investigation_id": "restart-replay-1",
+        "model_id": "fraud", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z",
+        "window_end": "2026-12-12T00:00:00Z",
+        "signals": {
+            "performance": "healthy", "drift": "drift_detected",
+            "operations": "healthy",
+        },
+        "evidence_refs": ["profile:baseline-1"],
+    }
+
+    first_app = create_app(str(database), api_key=TEST_API_KEY)
+    with TestClient(first_app) as first:
+        headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+        _register_model(first, headers)
+        created = first.post(
+            "/api/v1/notifications/destinations", headers=headers,
+            json={
+                "destination_id": "restart-ops", "name": "Restart operations",
+                "endpoint_url": "https://hooks.example.com/ingest",
+                "secret": "test-secret-material-that-is-long-enough",
+                "enabled": True, "minimum_severity": "warning",
+                "max_attempts": 3, "backoff_seconds": 10,
+            },
+        )
+        assert created.status_code == 201
+        response = first.post("/api/v1/investigations", headers=headers, json=payload)
+        assert response.status_code == 201
+        assert response.json()["notification_deliveries_queued"] == 1
+
+    # A fresh API and notification service instance recover the committed bundle.
+    second_app = create_app(str(database), api_key=TEST_API_KEY)
+    with TestClient(second_app) as second:
+        headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+        store = second.app.state.event_store
+        investigations = store.list_investigations(model_id="fraud", model_version="1")
+        assert [item["investigation_id"] for item in investigations] == ["restart-replay-1"]
+        alerts = store.list_alerts(model_id="fraud", model_version="1")
+        assert len(alerts) == 1
+        audit = store.list_audit_events(model_id="fraud", model_version="1")
+        assert sum(item["entity_id"] == "restart-replay-1" for item in audit) == 1
+        delivery = second.app.state.notification_service.db.execute(
+            "SELECT COUNT(*) FROM notification_outbox WHERE alert_id=?",
+            (alerts[0]["alert_id"],),
+        ).fetchone()[0]
+        assert delivery == 1
+
+        replay = second.post("/api/v1/investigations", headers=headers, json=payload)
+        assert replay.status_code == 201
+        assert replay.json()["inserted"] is False
+        assert replay.json()["notification_deliveries_queued"] == 0
+        assert len(store.list_alerts(model_id="fraud", model_version="1")) == 1
+        assert sum(
+            item["entity_id"] == "restart-replay-1"
+            for item in store.list_audit_events(model_id="fraud", model_version="1")
+        ) == 1
+        assert second.app.state.notification_service.db.execute(
+            "SELECT COUNT(*) FROM notification_outbox WHERE alert_id=?",
+            (alerts[0]["alert_id"],),
+        ).fetchone()[0] == 1
+        assert store.verify_audit_chain()["valid"] is True
+
+    # SQLite itself must report a healthy persisted database after restart.
+    connection = sqlite3.connect(database)
+    try:
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        connection.close()
+
+
 def test_healthy_and_insufficient_investigations_do_not_create_alerts(tmp_path):
     client = _test_client(tmp_path / "alerts.db")
     headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
