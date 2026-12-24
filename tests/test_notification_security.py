@@ -49,7 +49,7 @@ def test_destination_listing_redacts_path_credentials_and_transport_errors(tmp_p
         )
         assert service.deliver_pending(1)["failed"] == 1
         delivery = service.list_deliveries("workspace")[0]
-        assert delivery["last_error"] == "webhook transport failure"
+        assert delivery["last_error"] == "internal_delivery_error"
         assert path_secret not in repr(delivery)
         assert query_secret not in repr(delivery)
     finally:
