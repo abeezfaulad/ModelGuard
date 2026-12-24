@@ -32,11 +32,18 @@ export default function Home() {
   const [modelId, setModelId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [retentionPayload, setRetentionPayload] = useState(JSON.stringify({data_class:"prediction_events",policy_version:"v1",retention_days:90,enabled:true},null,2));
-  const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id",policy_id:"production",policy_version:"1",enabled:true,min_labeled_samples:100,cooldown_seconds:86400},null,2));
+  const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id",evaluation_run_id:"trusted-evaluation-run-id"},null,2));
   const [approvalRequestId, setApprovalRequestId] = useState("request-001");
   const [approvalReason, setApprovalReason] = useState("");
-  const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({candidate_id:"risk-v2",model_id:"risk",incumbent_metrics:{accuracy:0.9},candidate_metrics:{accuracy:0.92},constraints:{accuracy:{minimum:0.85,max_regression:0.01}},baseline_sample_size:500,candidate_sample_size:500,minimum_sample_size:100},null,2));
+  const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({candidate_id:"risk-v2",model_id:"risk",incumbent_run_id:"incumbent-run-id",candidate_run_id:"candidate-run-id",constraints:{accuracy:{minimum:0.85,max_regression:0.01}},minimum_sample_size:100},null,2));
   const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({deployment_id:"deployment-001",model_id:"risk",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
+  const [deploymentModelId, setDeploymentModelId] = useState("risk");
+  const [deploymentVersion, setDeploymentVersion] = useState("candidate");
+  const [artifactPayload, setArtifactPayload] = useState(JSON.stringify({model_id:"risk",version:"candidate",artifact_base64:"replace-with-base64-encoded-artifact-bytes",config:{}},null,2));
+  const [deploymentCanaryPayload, setDeploymentCanaryPayload] = useState(JSON.stringify({deployment_id:"risk-candidate-canary",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
+  const [deploymentApprovalPayload, setDeploymentApprovalPayload] = useState(JSON.stringify({canary_deployment_id:"risk-candidate-canary",reason:"Candidate passed signed evaluation and canary gates."},null,2));
+  const [deploymentPromotionPayload, setDeploymentPromotionPayload] = useState(JSON.stringify({approval_id:"approval-id"},null,2));
+  const [deploymentRollbackPayload, setDeploymentRollbackPayload] = useState(JSON.stringify({reason:"Operator-requested rollback"},null,2));
   const [operationBusy, setOperationBusy] = useState("");
   const [operationResult, setOperationResult] = useState<{title:string;data:unknown}|null>(null);
   const [monitorModelId, setMonitorModelId] = useState("risk");
@@ -58,7 +65,7 @@ export default function Home() {
   const [investigationPayload, setInvestigationPayload] = useState(JSON.stringify({
     investigation_id: "investigation-001", model_id: "risk", model_version: "1",
     policy_id: "production", policy_version: "1", profile_id: "production-reference",
-    performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
+    contract_id: "eval-v1", performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
     window_end: "2026-12-08T00:00:00Z", labels_as_of: "2026-12-15T00:00:00Z",
     current_features: {}
   }, null, 2));
@@ -94,6 +101,18 @@ export default function Home() {
       const body: unknown = JSON.parse(raw);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Request body must be a JSON object.");
       const response = await api(path, key, workspace, { method: "POST", body: JSON.stringify(body) });
+      setOperationResult({title,data:response});
+      setStatus(`${title} completed. Review the API evidence below.`);
+    } catch (error) {
+      setOperationResult({title: `${title} failed`, data:{error:error instanceof Error ? error.message : "Request failed"}});
+    } finally { setOperationBusy(""); }
+  };
+
+  const runGetOperation = async (title: string, path: string) => {
+    setOperationBusy(title);
+    setOperationResult(null);
+    try {
+      const response = await api(path, key, workspace);
       setOperationResult({title,data:response});
       setStatus(`${title} completed. Review the API evidence below.`);
     } catch (error) {
@@ -394,6 +413,29 @@ export default function Home() {
           <p className="section-copy">The current endpoint evaluates operator-submitted metrics; it does not collect live serving telemetry or promote deployments.</p>
           <label>Canary check request (JSON)<textarea rows={10} value={canaryPayload} onChange={e=>setCanaryPayload(e.target.value)} /></label>
           <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate canary","/api/v1/lifecycle/canary/check",canaryPayload)}>Evaluate canary</button>
+
+          <div className="subsection-heading"><div className="eyebrow">LOCAL DEPLOYMENT</div><h3>Register an immutable model artifact</h3></div>
+          <p className="section-copy">Upload base64 artifact bytes (maximum 16 MiB). ModelGuard stores the artifact locally and returns its SHA-256 digest.</p>
+          <label>Artifact upload request (JSON)<textarea rows={8} value={artifactPayload} onChange={e=>setArtifactPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Register deployment artifact","/api/v1/deployments/artifacts",artifactPayload)}>Register artifact</button>
+
+          <div className="subsection-heading"><div className="eyebrow">APPROVAL AND PROMOTION</div><h3>Canary, approve and promote</h3></div>
+          <div className="field-grid">
+            <label>Model ID<input value={deploymentModelId} onChange={e=>setDeploymentModelId(e.target.value)} /></label>
+            <label>Candidate version<input value={deploymentVersion} onChange={e=>setDeploymentVersion(e.target.value)} /></label>
+          </div>
+          <p className="section-copy">Canary measurements are operator-submitted, not independently collected from live traffic. Promotion changes the local deployment pointer only.</p>
+          <label>Local canary request (JSON)<textarea rows={8} value={deploymentCanaryPayload} onChange={e=>setDeploymentCanaryPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy) || !deploymentModelId.trim() || !deploymentVersion.trim()} onClick={()=>void runJsonOperation("Record local deployment canary",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/${encodeURIComponent(deploymentVersion)}/canary`,deploymentCanaryPayload)}>Record canary</button>
+          <label>Explicit approval request (JSON)<textarea rows={5} value={deploymentApprovalPayload} onChange={e=>setDeploymentApprovalPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Approve local deployment",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/${encodeURIComponent(deploymentVersion)}/approve`,deploymentApprovalPayload)}>Issue one-use approval</button>
+          <label>Promotion request (JSON)<textarea rows={4} value={deploymentPromotionPayload} onChange={e=>setDeploymentPromotionPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Promote local deployment",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/${encodeURIComponent(deploymentVersion)}/promote`,deploymentPromotionPayload)}>Promote local pointer</button>
+          <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void runGetOperation("Inspect current deployment",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/current`)}>Inspect current deployment</button>
+
+          <div className="subsection-heading"><div className="eyebrow">RECOVERY</div><h3>Rollback to the previous version</h3></div>
+          <label>Rollback request (JSON)<textarea rows={4} value={deploymentRollbackPayload} onChange={e=>setDeploymentRollbackPayload(e.target.value)} /></label>
+          <button className="danger" disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Rollback local deployment",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/rollback`,deploymentRollbackPayload)}>Rollback local deployment</button>
         </section>
 
         {operationResult && <section className="panel result-panel" aria-live="polite">
@@ -403,7 +445,7 @@ export default function Home() {
 
         <section id="operations" className="bottom-note">
           <div><span className="dot" /> API contract mode</div>
-          <p>This console exposes the implemented manual retention, retraining authorization/approval, candidate validation and canary-check endpoints. It does not execute training, collect live canary telemetry, or perform deployment promotion and rollback.</p>
+          <p>This console exposes retention, signed-evidence retraining gates, candidate validation, artifact registration, local canary/approval/promotion and rollback APIs. It does not execute training, collect live serving telemetry, or control an external serving platform.</p>
         </section>
         <footer>MODELGUARD <span>LOCAL-FIRST · MODEL-AGNOSTIC · AUDITABLE</span></footer>
       </section>
