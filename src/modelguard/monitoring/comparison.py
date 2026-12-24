@@ -168,3 +168,75 @@ def confirms_degradation(
     if type(higher_is_better) is not bool:
         raise ValueError("higher_is_better must be a boolean")
     return comparison.upper < -tolerance if higher_is_better else comparison.lower > tolerance
+
+def _compare_paired_values(
+    baseline_values: Sequence[float], candidate_values: Sequence[float], *,
+    confidence: float, resamples: int, seed: int, method: str,
+) -> MetricComparison:
+    _validate_confidence(confidence)
+    if (
+        isinstance(baseline_values, (str, bytes))
+        or isinstance(candidate_values, (str, bytes))
+        or len(baseline_values) != len(candidate_values)
+        or len(baseline_values) < 2
+    ):
+        raise ValueError("paired comparison requires equal samples with at least two observations")
+    if type(resamples) is not int or not 200 <= resamples <= 100000:
+        raise ValueError("resamples must be an integer between 200 and 100000")
+    if type(seed) is not int:
+        raise ValueError("seed must be an integer")
+    count = len(baseline_values)
+    if resamples * count > 20_000_000:
+        raise ValueError("bootstrap workload exceeds the 20 million draw safety limit")
+    baseline = [float(value) for value in baseline_values]
+    candidate = [float(value) for value in candidate_values]
+    if any(not isfinite(value) for value in (*baseline, *candidate)):
+        raise ValueError("paired values must be finite")
+    differences = [current - old for old, current in zip(baseline, candidate, strict=True)]
+    baseline_mean = sum(value / count for value in baseline)
+    candidate_mean = sum(value / count for value in candidate)
+    difference = sum(value / count for value in differences)
+    rng = Random(seed)
+    samples = [
+        sum(rng.choice(differences) / count for _ in range(count))
+        for _ in range(resamples)
+    ]
+    samples.sort()
+    tail = (1 - confidence) / 2
+    return MetricComparison(
+        baseline_mean, candidate_mean, difference,
+        _percentile(samples, tail), _percentile(samples, 1 - tail),
+        float(confidence), method,
+    )
+
+
+def compare_paired_accuracy(
+    baseline_correct: Sequence[int], candidate_correct: Sequence[int], *,
+    confidence: float = 0.95, resamples: int = 2000, seed: int = 0,
+) -> MetricComparison:
+    """Compare accuracy on the same cohort using a paired percentile bootstrap."""
+    for values, name in ((baseline_correct, "baseline"), (candidate_correct, "candidate")):
+        if isinstance(values, (str, bytes)) or any(
+            type(value) is not int or value not in (0, 1) for value in values
+        ):
+            raise ValueError(f"{name} correctness values must be integer zero or one")
+    return _compare_paired_values(
+        baseline_correct, candidate_correct, confidence=confidence,
+        resamples=resamples, seed=seed,
+        method="paired_percentile_bootstrap_accuracy",
+    )
+
+
+def compare_paired_mae(
+    baseline_absolute_errors: Sequence[float],
+    candidate_absolute_errors: Sequence[float], *,
+    confidence: float = 0.95, resamples: int = 2000, seed: int = 0,
+) -> MetricComparison:
+    """Compare per-observation absolute errors on the same cohort."""
+    baseline = _finite_nonnegative(baseline_absolute_errors, "baseline")
+    candidate = _finite_nonnegative(candidate_absolute_errors, "candidate")
+    return _compare_paired_values(
+        baseline, candidate, confidence=confidence,
+        resamples=resamples, seed=seed,
+        method="paired_percentile_bootstrap_mae",
+    )
