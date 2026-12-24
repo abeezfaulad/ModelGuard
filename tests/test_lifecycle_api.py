@@ -212,15 +212,15 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert "trusted_execution_attestation_required" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
 
+    # Unsigned caller-supplied telemetry is not accepted as canary evidence.
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
-        "deployment_id": "deploy-1", "model_id": "risk",
+        "deployment_id": "deploy-1", "model_id": "risk", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z", "window_end": "2026-12-11T01:00:00Z",
         "minimum_requests": 100, "maximum_error_rate": 0.02,
         "maximum_p95_latency_ms": 200, "maximum_regression": 0.05,
         "requests": 20, "errors": 0, "p95_latency_ms": 50, "regression": 0,
     })
-    assert canary.status_code == 201
-    assert canary.json()["status"] == "inconclusive"
-    assert canary.json()["promotion_authorized"] is False
+    assert canary.status_code == 422
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
 
 def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path):
@@ -352,14 +352,14 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     assert validation.json()["status"] == "inconclusive"
     assert "trusted_execution_attestation_required" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
-    canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
-        "deployment_id": "risk-canary-e2e", "model_id": "risk",
+    unsigned_canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
+        "deployment_id": "risk-canary-e2e", "model_id": "risk", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z", "window_end": "2026-12-11T01:00:00Z",
         "minimum_requests": 100, "maximum_error_rate": 0.02,
         "maximum_p95_latency_ms": 200, "maximum_regression": 0.05,
         "requests": 100, "errors": 0, "p95_latency_ms": 50, "regression": 0,
     })
-    assert canary.status_code == 201
-    assert canary.json()["promotion_authorized"] is False
+    assert unsigned_canary.status_code == 422
 
     # Drift without task-performance degradation must not authorize retraining.
     drift_window = add_window(
