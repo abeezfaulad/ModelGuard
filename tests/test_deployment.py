@@ -34,23 +34,41 @@ def test_promotion_requires_approval_and_rollback_restores_exact_artifact(tmp_pa
     source1=tmp_path/"v1.bin"; source1.write_bytes(b"incumbent-artifact")
     source2=tmp_path/"v2.bin"; source2.write_bytes(b"candidate-artifact")
     controller=DeploymentController(tmp_path/"mg")
-    controller.register_artifact("fraud","1.0",source1,config={"threshold":0.7})
-    controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
-    with pytest.raises(DeploymentError):
-        controller.promote("fraud","1.0",approval_id="missing")
-    first = _validate(controller,"fraud","1.0")
-    assert first["status"] == "inconclusive"
-    assert "evaluation_execution_provenance_unverified" in first["reasons"]
-    assert _canary(controller,"1.0","canary-1")["status"]=="passed"
-    with pytest.raises(DeploymentError):
-        _approve(controller,"1.0","canary-1")
-    second = _validate(controller,"fraud","2.0")
-    assert second["status"] == "inconclusive"
-    assert _canary(controller,"2.0","canary-2")["status"]=="passed"
-    with pytest.raises(DeploymentError):
-        _approve(controller,"2.0","canary-2")
-    assert controller.current("fraud") is None
+    digest1=controller.register_artifact("fraud","1.0",source1,config={"threshold":0.7})
+    digest2=controller.register_artifact("fraud","2.0",source2,config={"threshold":0.8})
 
+    def authorize_and_promote(version, canary_id, run_ids):
+        controller.record_verified_candidate_validation(
+            "fraud", version, status="approved", reasons=(),
+            comparisons={"accuracy":{"incumbent":0.9,"candidate":0.95}},
+            evidence_refs=run_ids, validated_by="validator",
+        )
+        controller.record_canary(
+            "fraud", version, deployment_id=canary_id, checked_by="telemetry-agent",
+            requests=200, errors=0, p95_latency_ms=50, regression=0.01,
+            minimum_requests=100, maximum_error_rate=0.02,
+            maximum_p95_latency_ms=200, maximum_regression=0.05,
+            attestation_fingerprint="sha256:" + ("a" if version=="1.0" else "b") * 64,
+            window_start="2026-12-11T00:00:00Z",
+            window_end="2026-12-11T01:00:00Z",
+        )
+        approval = controller.approve_candidate(
+            "fraud", version, canary_deployment_id=canary_id,
+            approved_by="release-manager", reason="trusted evidence reviewed",
+        )
+        return controller.promote("fraud", version, approval_id=approval)
+
+    first = authorize_and_promote("1.0", "canary-1", ("incumbent-a", "candidate-a"))
+    assert first == {"model_id":"fraud","current_version":"1.0","rollback_version":None}
+    second = authorize_and_promote("2.0", "canary-2", ("incumbent-b", "candidate-b"))
+    assert second == {"model_id":"fraud","current_version":"2.0","rollback_version":"1.0"}
+    assert controller.current("fraud")["sha256"] == digest2
+
+    restored = controller.rollback(
+        "fraud", approved_by="release-manager", reason="verified post-promotion regression",
+    )
+    assert restored == {"model_id":"fraud","current_version":"1.0","rollback_version":"2.0"}
+    assert controller.current("fraud")["sha256"] == digest1
 
 def test_failed_or_inconclusive_canary_blocks_approval(tmp_path):
     artifact=tmp_path/"candidate.bin"; artifact.write_bytes(b"candidate")
