@@ -215,6 +215,7 @@ def test_retraining_cannot_be_enabled_by_authorization_caller(tmp_path):
     response = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
         "request_id": "caller-enable-attempt", "model_id": "risk",
         "model_version": "1", "investigation_id": "inv-disabled",
+        "evaluation_run_id": "not-needed-when-disabled",
         "policy_id": "attacker-policy", "policy_version": "999",
         "enabled": True, "min_labeled_samples": 1, "cooldown_seconds": 0,
     })
