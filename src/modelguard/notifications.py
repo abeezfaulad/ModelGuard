@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import socket
+import ssl
 import sqlite3
 import time
 import urllib.error
@@ -25,6 +26,31 @@ def now():
 
 class NotificationConfigurationError(ValueError):
     pass
+
+
+class WebhookResponseTooLargeError(RuntimeError):
+    """Raised when a webhook response exceeds the bounded read limit."""
+
+
+def safe_transport_error_category(error: BaseException) -> str:
+    """Return a bounded diagnostic code without serializing exception details."""
+    while isinstance(error, urllib.error.URLError) and error.reason is not None:
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return "dns_resolution_failed"
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "tls_verification_failed"
+    if isinstance(error, ssl.SSLError):
+        return "tls_handshake_failed"
+    if isinstance(error, ConnectionRefusedError):
+        return "connection_refused"
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return "connection_timeout"
+    if isinstance(error, WebhookResponseTooLargeError):
+        return "response_size_exceeded"
+    if isinstance(error, ConnectionError):
+        return "connection_failed"
+    return "internal_delivery_error"
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -284,7 +310,7 @@ class NotificationService:
         )
         try:
             with opener.open(req,timeout=8) as response:
-                if len(response.read(4097))>4096: raise RuntimeError("response size limit exceeded")
+                if len(response.read(4097))>4096: raise WebhookResponseTooLargeError("webhook response exceeded the configured limit")
                 return response.status,response.headers.get("X-Request-Id") or response.headers.get("X-Delivery-Id")
         except urllib.error.HTTPError as exc:
             return exc.code,None
@@ -327,11 +353,10 @@ class NotificationService:
                     terminal=row["attempt_count"]+1>=row["max_attempts"]
                     self._finish(row,False,status,receipt,f"webhook returned HTTP {status}",terminal)
                     counts["failed" if terminal else "retried"]+=1
-            except Exception:
+            except Exception as exc:
                 terminal=row["attempt_count"]+1>=row["max_attempts"]
-                # Transport exceptions may embed the full URL, request headers, or
-                # other credentials. Persist only a fixed, non-sensitive category.
-                self._finish(row,False,None,None,"webhook transport failure",terminal)
+                # Persist only a bounded category; never stringify exception details.
+                self._finish(row,False,None,None,safe_transport_error_category(exc),terminal)
                 counts["failed" if terminal else "retried"]+=1
         return counts
 
