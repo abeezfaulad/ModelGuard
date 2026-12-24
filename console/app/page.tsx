@@ -35,7 +35,33 @@ export default function Home() {
   const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id",policy_id:"production",policy_version:"1",enabled:true,min_labeled_samples:100,cooldown_seconds:86400},null,2));
   const [approvalRequestId, setApprovalRequestId] = useState("request-001");
   const [approvalReason, setApprovalReason] = useState("");
-  const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({candidate_id:"risk-v2",model_id:"risk",incumbent_metrics:{accuracy:0.9},candidate_metrics:{accuracy:0.92},constraints:{accuracy:{minimum:0.85,max_regression:0.01}},baseline_sample_size:500,candidate_sample_size:500,minimum_sample_size:100},null,2));
+  const [evaluationContractPayload, setEvaluationContractPayload] = useState(JSON.stringify({
+    contract_id: "production-v1",
+    contract: {
+      schema_version: 1,
+      task: {kind: "binary_classification", metric: "accuracy", label_definition: "ground-truth binary outcome", positive_label: "1"},
+      input: {schema_fingerprint: "sha256:" + "1".repeat(64), preprocessing_fingerprint: "sha256:" + "2".repeat(64)},
+      population: {definition_fingerprint: "sha256:" + "3".repeat(64), sampling_fingerprint: "sha256:" + "4".repeat(64)},
+      evaluation: {protocol_version: "v1", exclusions_fingerprint: "sha256:" + "5".repeat(64), aggregation: "per_observation"}
+    }
+  }, null, 2));
+  const [evaluationRunPayload, setEvaluationRunPayload] = useState(JSON.stringify({
+    run_id: "incumbent-run-001", model_version: "1", contract_id: "production-v1",
+    performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
+    window_end: "2026-12-08T00:00:00Z", labels_as_of: "2026-12-15T00:00:00Z",
+    minimum_sample_size: 100,
+    execution_attestation: {
+      key_id: "operator-provisioned-evaluator-key",
+      signature: "base64-ed25519-signature",
+      evaluator_version: "1.0.0",
+      evaluator_image_digest: "sha256:" + "a".repeat(64)
+    }
+  }, null, 2));
+  const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({
+    candidate_id:"risk-v2",model_id:"risk",incumbent_run_id:"incumbent-run-001",
+    candidate_run_id:"candidate-run-001",constraints:{accuracy:{minimum:0.85,max_regression:0.01}},
+    minimum_sample_size:100
+  },null,2));
   const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({deployment_id:"deployment-001",model_id:"risk",minimum_requests:100,maximum_error_rate:0.02,maximum_p95_latency_ms:300,maximum_regression:0.02,requests:1000,errors:0,p95_latency_ms:150,regression:0},null,2));
   const [operationBusy, setOperationBusy] = useState("");
   const [operationResult, setOperationResult] = useState<{title:string;data:unknown}|null>(null);
@@ -58,7 +84,7 @@ export default function Home() {
   const [investigationPayload, setInvestigationPayload] = useState(JSON.stringify({
     investigation_id: "investigation-001", model_id: "risk", model_version: "1",
     policy_id: "production", policy_version: "1", profile_id: "production-reference",
-    performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
+    contract_id: "production-v1", performance_kind: "classification", window_start: "2026-12-01T00:00:00Z",
     window_end: "2026-12-08T00:00:00Z", labels_as_of: "2026-12-15T00:00:00Z",
     current_features: {}
   }, null, 2));
@@ -355,9 +381,21 @@ export default function Home() {
           <p className="privacy-note">Use the alert notify endpoint to enqueue an alert for configured destinations. The worker handles delivery and bounded retry.</p>
         </section>
 
+        <section id="evaluation" className="panel operation-panel">
+          <div className="eyebrow">EVALUATION / IMMUTABLE CONTRACTS</div><h2>Register an evaluation contract</h2>
+          <p className="section-copy">Declare the task, input/preprocessing, population and evaluation protocol before collecting predictions. The contract is immutable; changing its meaning requires a new contract ID.</p>
+          <label>Evaluation contract (JSON)<textarea rows={12} value={evaluationContractPayload} onChange={e=>setEvaluationContractPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy) || !monitorModelId.trim()} onClick={()=>void runJsonOperation("Register evaluation contract",`/api/v1/models/${encodeURIComponent(monitorModelId)}/evaluation-contracts`,evaluationContractPayload)}>Register contract for selected model</button>
+          <div className="subsection-heading"><div className="eyebrow">SERVER-RECOMPUTED RUN</div><h3>Persist a signed evaluation run</h3></div>
+          <p className="section-copy">The API recomputes metrics from persisted predictions and delayed labels. A trusted Ed25519 evaluator attestation is required for candidate eligibility; keep the private key outside ModelGuard and submit only its signature.</p>
+          <label>Evaluation run (JSON)<textarea rows={13} value={evaluationRunPayload} onChange={e=>setEvaluationRunPayload(e.target.value)} /></label>
+          <button disabled={!connected || Boolean(operationBusy) || !monitorModelId.trim()} onClick={()=>void runJsonOperation("Create server-recomputed evaluation run",`/api/v1/models/${encodeURIComponent(monitorModelId)}/evaluation-runs`,evaluationRunPayload)}>Create evaluation run</button>
+          <p className="privacy-note">Predictions must reference the registered contract and carry stable cohort-member fingerprints if you need matched-population comparisons. Signatures must come from an operator-provisioned trusted evaluator key.</p>
+        </section>
+
         <section id="investigations" className="panel operation-panel">
           <div className="eyebrow">INVESTIGATION / SERVER-RECOMPUTED EVIDENCE</div><h2>Evaluate an investigation</h2>
-          <p className="section-copy">The API recomputes performance, aggregate drift and operational health from one consistent persisted-data snapshot under an immutable policy. Supply the exact policy/profile identifiers and aggregate current-feature counts; caller-supplied status claims are not accepted.</p>
+          <p className="section-copy">The API recomputes performance, aggregate drift and operational health from one consistent persisted-data snapshot under an immutable policy. Supply the exact registered contract, policy and profile identifiers and aggregate current-feature counts; caller-supplied status claims are not accepted.</p>
           <label>Evidence evaluation request (JSON)<textarea rows={13} value={investigationPayload} onChange={e=>setInvestigationPayload(e.target.value)} /></label>
           <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate evidence-based investigation","/api/v1/investigations/evaluate",investigationPayload)}>Evaluate and persist investigation</button>
           <p className="privacy-note">A successful evaluation records evidence and a conservative decision. It does not authorize retraining, candidate promotion or deployment.</p>
@@ -376,7 +414,7 @@ export default function Home() {
 
         <section id="lifecycle" className="panel operation-panel">
           <div className="eyebrow">LIFECYCLE / EXPLICIT AUTHORIZATION</div><h2>Retraining authorization</h2>
-          <p className="section-copy">The API resolves persisted server-recomputed evidence. Drift-only or insufficient performance evidence is denied. Approval records permission only; it does not start training.</p>
+          <p className="section-copy">The API resolves persisted server-recomputed evidence and revalidates contract-bound degraded performance at approval time. Drift-only, legacy-unbound or insufficient evidence is denied. Approval records permission only; it does not start training.</p>
           <label>Authorization request (JSON)<textarea rows={8} value={retrainingPayload} onChange={e=>setRetrainingPayload(e.target.value)} /></label>
           <div className="action-row">
             <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Evaluate retraining authorization","/api/v1/lifecycle/retraining/authorize",retrainingPayload)}>Evaluate authorization</button>
@@ -386,7 +424,7 @@ export default function Home() {
           <button disabled={!connected || Boolean(operationBusy) || !approvalRequestId.trim() || !approvalReason.trim()} onClick={()=>void runJsonOperation("Approve retraining request",`/api/v1/lifecycle/retraining/${encodeURIComponent(approvalRequestId)}/approve`,JSON.stringify({reason:approvalReason}))}>Approve request</button>
 
           <div className="subsection-heading"><div className="eyebrow">CANDIDATE EVALUATION</div><h3>Validate candidate against incumbent</h3></div>
-          <p className="section-copy">Use measured metrics, explicit constraints and adequate sample sizes. A passing result is not deployment authorization.</p>
+          <p className="section-copy">Compare persisted incumbent/candidate evaluation run IDs. Both runs must have matching contract, task, time window, label cutoff and cohort, plus trusted evaluator signatures and sufficient samples. Raw caller-supplied metrics are not eligible.</p>
           <label>Candidate validation request (JSON)<textarea rows={10} value={candidatePayload} onChange={e=>setCandidatePayload(e.target.value)} /></label>
           <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Validate candidate","/api/v1/lifecycle/candidates/validate",candidatePayload)}>Run candidate validation</button>
 
