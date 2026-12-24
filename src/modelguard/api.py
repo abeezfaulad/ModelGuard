@@ -2410,6 +2410,8 @@ def create_app(
                 attestation_fingerprint=attestation_fingerprint,
                 window_start=payload.window_start, window_end=payload.window_end,
             )
+            if deployment_result["status"] != lifecycle_result.status:
+                raise LifecyclePolicyError("canary decision mismatch between lifecycle and deployment stores")
         except HTTPException:
             raise
         except (ValueError, LifecyclePolicyError, DeploymentError) as exc:
