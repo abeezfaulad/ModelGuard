@@ -13,7 +13,8 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 1 — Monitoring
 - [x] Versioned aggregate reference profiles with numeric edges and categorical category counts.
-- [ ] Feature schema registry and automated feature extraction from external adapters.
+- [x] Immutable model-version feature schema registry.
+- [ ] Automated feature extraction from external adapters.
 - [ ] Numerical, categorical, probability, text, and time-series monitors.
 - [ ] KS tests, assumptions, sample-size and multiple-testing policies.
 - [x] Historical prediction windows, delayed-label cutoffs, and an API endpoint for uncertainty-aware accuracy/MAE comparisons across two ordered windows; population/cohort/schema comparability, temporal/cluster-aware inference, calibration and multiple-window controls remain open.
@@ -35,7 +36,8 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Append-only, hash-linked audit events for policy creation and computed investigations, with chain verification.
 - [ ] Signed external audit export, per-user actor identity, and independent evidence provenance for externally supplied aggregate counts.
 - [ ] Separate measured facts from hypotheses, preserve per-signal provenance, and prevent correlated signals from being presented as causal root causes.
-- [ ] Make investigation persistence, audit append, alert creation and notification intent atomic or deterministically recoverable across crash/restart.
+- [x] Investigation, alert, audit append and notification-outbox intent are committed in one SQLite transaction; injected outbox-write failure proves rollback, and restart/recovery tests prove committed intent survives process restart.
+- [ ] Broader abrupt-process-kill fault injection and measured RPO/RTO qualification remain open.
 - [x] Monitoring endpoints distinguish measured, warning/shift and insufficient-evidence states.
 - [x] Persisted immutable model/version policies and explicit warning/degraded/healthy/insufficient-evidence decision rules.
 - [ ] Workspace-scoped policy inheritance, policy approval workflow and policy change authorization.
