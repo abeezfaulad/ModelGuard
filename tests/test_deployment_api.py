@@ -1,4 +1,5 @@
 import base64
+import sqlite3
 
 from fastapi.testclient import TestClient
 
@@ -158,6 +159,14 @@ def test_local_deployment_api_requires_validation_canary_and_one_use_approval(tm
     assert audit.status_code == 200, audit.text
     actions = {event["action"] for event in audit.json()["events"]}
     assert {"register_artifact", "validate", "canary", "approve", "promote", "rollback"} <= actions
+    try:
+        client.app.state.deployment_controller.db.execute(
+            "UPDATE deployment_audit SET reason='tampered' WHERE model_id='risk'"
+        )
+    except sqlite3.IntegrityError as exc:
+        assert "append-only" in str(exc)
+    else:
+        raise AssertionError("deployment audit rows must reject mutation")
 
 
 def test_local_deployment_api_rejects_bad_artifacts_and_failed_canaries(tmp_path):
