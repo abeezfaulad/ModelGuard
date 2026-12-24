@@ -316,7 +316,7 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
             "sample_count": len(labeled_events),
             "snapshot_fingerprint": snapshot_fingerprint,
             "cohort_fingerprint": cohort_fingerprint,
-            "model_artifact_sha256": artifact_digests[version],
+            "model_artifact_sha256": "sha256:" + artifact_digests[version],
             "evaluator_version": evaluator_version,
             "evaluator_image_digest": evaluator_image_digest,
         }
