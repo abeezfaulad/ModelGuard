@@ -767,9 +767,12 @@ def create_app(
                     cohort_json.encode("utf-8")
                 ).hexdigest()
             scoped_model_key = deployment_model_key(principal.workspace_id, model_id)
-            model_artifact_sha256 = deployment_controller.artifact_digest(
-                scoped_model_key, payload.model_version,
-            )
+            try:
+                model_artifact_sha256 = deployment_controller.artifact_digest(
+                    scoped_model_key, payload.model_version,
+                )
+            except DeploymentError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             attestation_key_id = None
             attestation_fingerprint = None
             evaluator_version = None
