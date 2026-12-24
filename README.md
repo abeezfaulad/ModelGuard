@@ -39,7 +39,7 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 
 Statistical outputs are measurements, not universal thresholds. The KS implementation returns the statistic only; it does not claim a p-value. PSI thresholds must be configured for the application and validated against its operating conditions.
 
-The deployment controller is a **single-host local artifact pointer**, not a serving runtime or distributed orchestrator. Promotion and rollback do not switch live inference traffic. See [local deployment workflow and trust configuration](docs/LOCAL_DEPLOYMENT.md) before enabling the deployment endpoints.
+The deployment controller is a **single-host local artifact pointer**, not a serving runtime or distributed orchestrator. Promotion and rollback do not switch live inference traffic. See [local deployment workflow and trust configuration](docs/LOCAL_DEPLOYMENT.md) before enabling the deployment endpoints. Notification transaction, retry, lease and webhook security guarantees are documented in [notification reliability](docs/NOTIFICATION_RELIABILITY.md).
 
 ## Quick start: core library
 
