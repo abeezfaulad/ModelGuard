@@ -17,7 +17,7 @@ def _validate(controller, model_id, version):
         model_id, version, incumbent_metrics={"f1": 0.90},
         candidate_metrics={"f1": 0.92},
         constraints={"f1": MetricConstraint(minimum=0.85, max_regression=0.01)},
-        candidate_sample_size=500, minimum_sample_size=100,
+        baseline_sample_size=500, candidate_sample_size=500, minimum_sample_size=100,
         validated_by="validator",
     )
 
@@ -97,7 +97,7 @@ def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
     c.validate_candidate(
         "m","v1",incumbent_metrics={"f1":0.9},candidate_metrics={"f1":0.92},
         constraints={"f1":MetricConstraint(minimum=0.8)},
-        candidate_sample_size=100,minimum_sample_size=10,validated_by="validator",
+        baseline_sample_size=100,candidate_sample_size=100,minimum_sample_size=10,validated_by="validator",
     )
     canary=c.record_canary(
         "m","v1",deployment_id="deploy-v1",checked_by="monitor",
