@@ -967,7 +967,8 @@ class SQLiteEventStore:
         self, *, workspace_id: str, run_id: str, model_id: str, model_version: str,
         contract_fingerprint: str, performance_kind: str, metric_name: str,
         window_start: str, window_end: str, labels_as_of: str, sample_count: int,
-        metrics: dict[str, Any], snapshot_fingerprint: str, created_at: str,
+        metrics: dict[str, Any], snapshot_fingerprint: str,
+        cohort_fingerprint: str | None = None, created_at: str,
         created_by: str,
     ) -> bool:
         """Persist an immutable evaluation result recomputed from stored prediction/label events."""
@@ -982,6 +983,10 @@ class SQLiteEventStore:
             raise ValueError("invalid contract fingerprint")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", snapshot_fingerprint):
             raise ValueError("invalid snapshot fingerprint")
+        if cohort_fingerprint is not None and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", cohort_fingerprint,
+        ):
+            raise ValueError("invalid cohort fingerprint")
         if type(sample_count) is not int or sample_count < 1:
             raise ValueError("sample_count must be a positive integer")
         if performance_kind not in {"classification", "regression"}:
@@ -1013,12 +1018,12 @@ class SQLiteEventStore:
             values = (
                 model_id, model_version, contract_fingerprint, performance_kind,
                 metric_name, window_start, window_end, labels_as_of, sample_count,
-                metrics_json, snapshot_fingerprint, created_by,
+                metrics_json, snapshot_fingerprint, cohort_fingerprint, created_by,
             )
             existing = self._connection.execute(
                 "SELECT model_id, model_version, contract_fingerprint, performance_kind, "
                 "metric_name, window_start, window_end, labels_as_of, sample_count, "
-                "metrics_json, snapshot_fingerprint, created_by "
+                "metrics_json, snapshot_fingerprint, cohort_fingerprint, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1030,12 +1035,13 @@ class SQLiteEventStore:
                 "INSERT INTO evaluation_runs "
                 "(workspace_id, run_id, model_id, model_version, contract_fingerprint, "
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
-                "sample_count, metrics_json, snapshot_fingerprint, created_at, created_by) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, created_at, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     workspace_id, run_id, model_id, model_version, contract_fingerprint,
                     performance_kind, metric_name, window_start, window_end, labels_as_of,
-                    sample_count, metrics_json, snapshot_fingerprint, created_at, created_by,
+                    sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint,
+                    created_at, created_by,
                 ),
             )
             self._append_security_audit_event_locked(
@@ -1049,6 +1055,7 @@ class SQLiteEventStore:
                     "metric_name": metric_name,
                     "sample_count": sample_count,
                     "snapshot_fingerprint": snapshot_fingerprint,
+                    "cohort_fingerprint": cohort_fingerprint,
                 },
             )
         return True
@@ -1061,7 +1068,7 @@ class SQLiteEventStore:
             row = self._connection.execute(
                 "SELECT run_id, model_id, model_version, contract_fingerprint, "
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
-                "sample_count, metrics_json, snapshot_fingerprint, created_at, created_by "
+                "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, created_at, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1076,6 +1083,12 @@ class SQLiteEventStore:
             "labels_as_of": row["labels_as_of"], "sample_count": row["sample_count"],
             "metrics": json.loads(row["metrics_json"]),
             "snapshot_fingerprint": row["snapshot_fingerprint"],
+            "cohort_fingerprint": row["cohort_fingerprint"],
+            "cohort_identity_provenance": (
+                "caller_declared_member_fingerprints"
+                if row["cohort_fingerprint"] is not None else "missing"
+            ),
+            "cohort_identity_verified": False,
             "created_at": row["created_at"], "created_by": row["created_by"],
             "provenance": "server_recomputed_from_persisted_prediction_label_events",
             "contract_execution_verified": False,
