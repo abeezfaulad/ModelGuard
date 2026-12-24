@@ -391,6 +391,20 @@ class DeploymentController:
             self.db.execute("INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)", (model_id,"rollback",current,target,approved_by,reason))
         return {"model_id": model_id, "current_version": target, "rollback_version": current}
 
+    def artifact_digest(self, model_id: str, version: str) -> str | None:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        row = self.db.execute(
+            "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
+            (model_id, version),
+        ).fetchone()
+        if row is None:
+            return None
+        path = Path(row["path"])
+        if not path.is_file() or self._digest(path) != row["sha256"]:
+            raise DeploymentError("artifact is missing or fails checksum verification")
+        return row["sha256"]
+
     def has_artifact(self, model_id: str, version: str) -> bool:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
