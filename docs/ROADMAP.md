@@ -46,8 +46,8 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
-- [ ] Candidate-vs-incumbent evaluation on comparable populations with statistical uncertainty, guardrails and schema compatibility checks; initial independent-window accuracy/MAE interval primitives exist but are not yet wired into candidate validation.
-- [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
+- [ ] Candidate-vs-incumbent evaluation with statistical uncertainty, guardrails and schema compatibility; server-recomputed runs now require matching immutable contracts, cohorts, evaluator versions/images and trusted signatures, but uncertainty intervals and richer statistical protocol checks are still not wired into candidate validation.
+- [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; authorization now requires a matching workspace-trusted Ed25519-attested evaluation run, verified cohort identity, exact model/contract/window/label-cutoff/sample-count match, and metric cross-check. Explicit approval remains separate from authorization.
 - [x] Candidate validation with metric constraints and independent incumbent/candidate minimum-sample sufficiency; missing baseline sample counts fail closed, and passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
 - [x] Persisted local validation/canary evidence, explicit one-use deployment approval, and checksum-verified rollback in the local controller.
@@ -60,7 +60,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Initial console controls for manual retention, retraining authorization/approval, candidate validation, and canary evaluation.
 - [x] Operator console monitoring queries for delayed-label classification/regression, confidence reliability, and operational health; investigation history/evaluation and model audit history.
 - [x] Persist warning/degraded investigation alerts, expose model-version-scoped alert history, and support audited human acknowledgement.
-- [ ] Complete remaining operator workflows: outbound alert delivery, artifact management, deployment promotion, and rollback.
+- [ ] Complete remaining operator workflows: console-managed outbound alert routing, artifact registration, deployment promotion, and rollback. API-level notification delivery exists; artifact/promotion/rollback primitives exist in the local controller but are not yet exposed as end-to-end operator workflows.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
