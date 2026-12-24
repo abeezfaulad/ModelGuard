@@ -157,3 +157,11 @@ Candidate runs must also carry the same evaluator version and immutable image di
 Evidence-based investigations require a registered contract and mark performance evidence insufficient when prediction-window contract coverage is missing or mixed. A retraining authorization request must additionally reference an immutable evaluation run with a valid operator-trusted evaluator signature, a complete signed cohort identity, the same model/version/contract/window/label cutoff, and the same labeled sample count as the investigation. ModelGuard cross-checks the run's server-recomputed metric against the investigation's persisted metric before it can issue `eligible_for_approval`.
 
 This is intentionally stricter than investigation creation: unsigned evidence can still be useful for monitoring and operator diagnosis, but it cannot authorize retraining. An explicitly disabled deployment policy is evaluated first and remains non-overridable by request fields.
+
+## Paired uncertainty in candidate qualification
+
+Candidate comparisons use per-observation records aligned by unique cohort-member fingerprints. The API computes a paired percentile-bootstrap interval for candidate-minus-incumbent accuracy or MAE (95% confidence and 2,000 resamples by default; both are configurable on the candidate-validation request). The bootstrap seed is deterministic for the ordered evaluation-run IDs.
+
+For accuracy, negative differences are regressions; for MAE, positive differences are regressions. If the entire confidence interval exceeds the configured regression tolerance, the candidate is rejected. If the interval overlaps the tolerance boundary, the result is inconclusive. A point estimate that passes a threshold is not sufficient to override uncertainty.
+
+This paired method is used only when both evaluation runs have trusted signatures, matching contracts and evaluator runtimes, and exactly the same unique cohort-member set. Missing, duplicated or mismatched member identities fail closed. The bootstrap assumes independent cohort members; it does not correct temporal dependence, clustered sampling, distribution shift or multiple-testing effects. It is not a block bootstrap and should not be interpreted as a universal statistical guarantee.
