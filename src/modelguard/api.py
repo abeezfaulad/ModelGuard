@@ -2045,6 +2045,24 @@ def create_app(
             evidence = investigation.get("evidence", {})
             if evidence.get("provenance") != "server_recomputed_from_persisted_event_store_snapshot":
                 raise LifecyclePolicyError("investigation evidence is not server-recomputed")
+            if not retraining_policy.enabled:
+                disabled_performance = evidence.get("performance", {})
+                disabled_result = lifecycle_ledger.authorize_retraining(
+                    request_id=payload.request_id, workspace_id=principal.workspace_id,
+                    model_id=payload.model_id, investigation_id=payload.investigation_id,
+                    requested_by=principal.credential_id, policy=retraining_policy,
+                    investigation_status=investigation["status"],
+                    performance_status=disabled_performance.get("decision_state", "unknown"),
+                    labeled_samples=disabled_performance.get("labeled_count", 0),
+                    last_retraining_at=lifecycle_ledger.last_approved_retraining_at(
+                        workspace_id=principal.workspace_id, model_id=payload.model_id,
+                    ),
+                )
+                return {
+                    "request_id": payload.request_id, "status": disabled_result.status,
+                    "reasons": disabled_result.reasons, "policy_id": disabled_result.policy_id,
+                    "policy_version": disabled_result.policy_version,
+                }
             contract_evidence = evidence.get("evaluation_contract", {})
             if (
                 contract_evidence.get("status") != "bound"
