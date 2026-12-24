@@ -9,6 +9,8 @@ import sqlite3
 import tempfile
 import uuid
 from pathlib import Path
+from threading import RLock
+from functools import wraps
 from typing import Any
 
 from modelguard.validation import MetricConstraint, validate_candidate as evaluate_candidate
@@ -16,6 +18,14 @@ from modelguard.validation import MetricConstraint, validate_candidate as evalua
 
 class DeploymentError(RuntimeError):
     """A deployment or rollback safety check failed."""
+
+
+def _serialized(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
 
 
 class DeploymentController:
@@ -29,7 +39,11 @@ class DeploymentController:
         self.root = Path(root).resolve()
         self.artifacts = self.root / "artifacts"
         self.artifacts.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(self.root / "deployments.sqlite3"), timeout=5.0)
+        self._lock = RLock()
+        self.db = sqlite3.connect(
+            str(self.root / "deployments.sqlite3"), timeout=5.0,
+            check_same_thread=False,
+        )
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
@@ -61,9 +75,17 @@ class DeploymentController:
                 model_id TEXT NOT NULL, version TEXT NOT NULL,
                 status TEXT NOT NULL, reasons_json TEXT NOT NULL,
                 comparisons_json TEXT NOT NULL, validated_by TEXT NOT NULL,
+                evidence_refs_json TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY(model_id, version)
             );
         """)
+        validation_columns = {
+            row["name"] for row in self.db.execute("PRAGMA table_info(candidate_validations)")
+        }
+        if "evidence_refs_json" not in validation_columns:
+            self.db.execute(
+                "ALTER TABLE candidate_validations ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '[]'"
+            )
 
     @staticmethod
     def _valid(value: str, label: str) -> str:
@@ -79,6 +101,7 @@ class DeploymentController:
                 h.update(chunk)
         return h.hexdigest()
 
+    @_serialized
     def register_artifact(self, model_id: str, version: str, source: str | Path,
                           *, config: dict[str, Any] | None = None) -> str:
         model_id = self._valid(model_id, "model_id")
@@ -113,11 +136,14 @@ class DeploymentController:
                     os.unlink(temporary)
         return digest
 
+    @_serialized
     def record_canary(
         self, model_id: str, version: str, *, deployment_id: str,
         checked_by: str, requests: int, errors: int, p95_latency_ms: float,
         regression: float, minimum_requests: int, maximum_error_rate: float,
         maximum_p95_latency_ms: float, maximum_regression: float = 0.0,
+        attestation_fingerprint: str | None = None,
+        window_start: str | None = None, window_end: str | None = None,
     ) -> dict[str, Any]:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
@@ -129,6 +155,12 @@ class DeploymentController:
                 or maximum_p95_latency_ms < 0 or not 0 <= regression <= 1
                 or p95_latency_ms < 0):
             raise ValueError("invalid canary thresholds or metrics")
+        if attestation_fingerprint is not None and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", attestation_fingerprint,
+        ):
+            raise ValueError("invalid canary attestation fingerprint")
+        if (window_start is None) != (window_end is None):
+            raise ValueError("canary telemetry window boundaries must be supplied together")
         if requests < minimum_requests:
             status, reasons = "inconclusive", ["insufficient_canary_traffic"]
         else:
@@ -147,7 +179,9 @@ class DeploymentController:
                                   "maximum_error_rate": maximum_error_rate,
                                   "maximum_p95_latency_ms": maximum_p95_latency_ms,
                                   "maximum_regression": maximum_regression},
-                   "reasons": reasons}
+                   "reasons": reasons,
+                   "telemetry_attestation_fingerprint": attestation_fingerprint,
+                   "window_start": window_start, "window_end": window_end}
         metrics_json = json.dumps(metrics, allow_nan=False, sort_keys=True)
         checked_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
         with self.db:
@@ -166,9 +200,16 @@ class DeploymentController:
                     (deployment_id, model_id, version, status, metrics_json,
                      checked_by, checked_at),
                 )
+                self.db.execute(
+                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (model_id, "canary", None, version, checked_by,
+                     status + ":" + ",".join(reasons)),
+                )
         return {"deployment_id": deployment_id, "status": status,
                 "reasons": reasons, **metrics}
 
+    @_serialized
     def validate_candidate(
         self, model_id: str, version: str, *,
         incumbent_metrics: dict[str, float], candidate_metrics: dict[str, float],
@@ -213,9 +254,11 @@ class DeploymentController:
                     raise DeploymentError("candidate validation is immutable for this artifact version")
             else:
                 self.db.execute(
-                    "INSERT INTO candidate_validations VALUES(?,?,?,?,?,?)",
+                    "INSERT INTO candidate_validations "
+                    "(model_id,version,status,reasons_json,comparisons_json,validated_by,evidence_refs_json) "
+                    "VALUES(?,?,?,?,?,?,?)",
                     (model_id, version, result.status, reasons_json,
-                     comparisons_json, validated_by),
+                     comparisons_json, validated_by, "[]"),
                 )
                 self.db.execute(
                     "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)",
@@ -225,6 +268,59 @@ class DeploymentController:
         return {"status": result.status, "reasons": result.reasons,
                 "comparisons": result.comparisons}
 
+    @_serialized
+    def record_verified_candidate_validation(
+        self, model_id: str, version: str, *, status: str,
+        reasons: tuple[str, ...], comparisons: dict[str, Any],
+        evidence_refs: tuple[str, ...], validated_by: str,
+    ) -> None:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        if status != "approved":
+            raise DeploymentError("only an approved trusted evaluation may be registered for deployment")
+        if (
+            not isinstance(evidence_refs, tuple) or len(evidence_refs) != 2
+            or any(not isinstance(value, str) or not value.strip() for value in evidence_refs)
+            or len(set(evidence_refs)) != 2
+        ):
+            raise DeploymentError("two distinct immutable evaluation run IDs are required")
+        if not isinstance(validated_by, str) or not validated_by.strip():
+            raise ValueError("validated_by is required")
+        artifact = self.db.execute(
+            "SELECT sha256 FROM artifacts WHERE model_id=? AND version=?",
+            (model_id, version),
+        ).fetchone()
+        if artifact is None:
+            raise DeploymentError("candidate artifact is not registered")
+        reasons_json = json.dumps(reasons, separators=(",", ":"))
+        comparisons_json = json.dumps(comparisons, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        refs_json = json.dumps(evidence_refs, separators=(",", ":"))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute(
+                "SELECT status,reasons_json,comparisons_json,validated_by,evidence_refs_json "
+                "FROM candidate_validations WHERE model_id=? AND version=?",
+                (model_id, version),
+            ).fetchone()
+            expected = (status, reasons_json, comparisons_json, validated_by, refs_json)
+            if existing is not None:
+                if tuple(existing) != expected:
+                    raise DeploymentError("candidate validation is immutable for this artifact version")
+                return
+            self.db.execute(
+                "INSERT INTO candidate_validations "
+                "(model_id,version,status,reasons_json,comparisons_json,validated_by,evidence_refs_json) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (model_id, version, status, reasons_json, comparisons_json, validated_by, refs_json),
+            )
+            self.db.execute(
+                "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                "VALUES(?,?,?,?,?,?)",
+                (model_id, "validate", None, version, validated_by,
+                 "approved trusted evaluation runs:" + ",".join(evidence_refs)),
+            )
+
+    @_serialized
     def approve_candidate(
         self, model_id: str, version: str, *,
         canary_deployment_id: str, approved_by: str, reason: str,
@@ -242,17 +338,23 @@ class DeploymentController:
             if artifact is None or self._digest(Path(artifact["path"])) != artifact["sha256"]:
                 raise DeploymentError("candidate artifact is missing or fails checksum verification")
             validation = self.db.execute(
-                "SELECT status FROM candidate_validations WHERE model_id=? AND version=?",
+                "SELECT status,evidence_refs_json FROM candidate_validations WHERE model_id=? AND version=?",
                 (model_id, version),
             ).fetchone()
-            if validation is None or validation["status"] != "approved":
-                raise DeploymentError("candidate has no persisted passing validation")
+            if (
+                validation is None or validation["status"] != "approved"
+                or len(json.loads(validation["evidence_refs_json"])) != 2
+            ):
+                raise DeploymentError("candidate has no persisted trusted evaluation-run validation")
             canary = self.db.execute(
-                "SELECT status FROM deployment_canaries WHERE deployment_id=? AND model_id=? AND version=?",
+                "SELECT status,metrics_json FROM deployment_canaries WHERE deployment_id=? AND model_id=? AND version=?",
                 (canary_deployment_id, model_id, version),
             ).fetchone()
-            if canary is None or canary["status"] != "passed":
-                raise DeploymentError("candidate has no passing canary evidence")
+            if (
+                canary is None or canary["status"] != "passed"
+                or not json.loads(canary["metrics_json"]).get("telemetry_attestation_fingerprint")
+            ):
+                raise DeploymentError("candidate has no passing signed canary telemetry evidence")
             approval_id = uuid.uuid4().hex
             self.db.execute(
                 "INSERT INTO deployment_approvals VALUES(?,?,?,?,?,?,NULL)",
@@ -264,6 +366,7 @@ class DeploymentController:
             )
             return approval_id
 
+    @_serialized
     def promote(self, model_id: str, version: str, *, approval_id: str) -> dict[str, str | None]:
         model_id = self._valid(model_id, "model_id")
         version = self._valid(version, "version")
@@ -303,6 +406,7 @@ class DeploymentController:
             )
         return {"model_id": model_id, "current_version": version, "rollback_version": previous}
 
+    @_serialized
     def rollback(self, model_id: str, *, approved_by: str, reason: str = "operator rollback") -> dict[str, str | None]:
         model_id = self._valid(model_id, "model_id")
         if not approved_by.strip():
@@ -320,6 +424,47 @@ class DeploymentController:
             self.db.execute("INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)", (model_id,"rollback",current,target,approved_by,reason))
         return {"model_id": model_id, "current_version": target, "rollback_version": current}
 
+    @_serialized
+    def artifact_digest(self, model_id: str, version: str) -> str | None:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        row = self.db.execute(
+            "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
+            (model_id, version),
+        ).fetchone()
+        if row is None:
+            return None
+        path = Path(row["path"])
+        if not path.is_file() or self._digest(path) != row["sha256"]:
+            raise DeploymentError("artifact is missing or fails checksum verification")
+        return row["sha256"]
+
+    @_serialized
+    def has_artifact(self, model_id: str, version: str) -> bool:
+        model_id = self._valid(model_id, "model_id")
+        version = self._valid(version, "version")
+        row = self.db.execute(
+            "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
+            (model_id, version),
+        ).fetchone()
+        return bool(
+            row is not None and Path(row["path"]).is_file()
+            and self._digest(Path(row["path"])) == row["sha256"]
+        )
+
+    @_serialized
+    def list_audit(self, model_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        model_id = self._valid(model_id, "model_id")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        rows = self.db.execute(
+            "SELECT action,from_version,to_version,actor,reason "
+            "FROM deployment_audit WHERE model_id=? ORDER BY id DESC LIMIT ?",
+            (model_id, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @_serialized
     def current(self, model_id: str) -> dict[str, Any] | None:
         row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
         if row is None:
@@ -329,5 +474,6 @@ class DeploymentController:
             raise DeploymentError("deployed artifact checksum verification failed")
         return {"model_id": model_id, "version": row["current_version"], "artifact_path": str(path), "sha256": row["sha256"], "config": json.loads(row["config_json"])}
 
+    @_serialized
     def close(self) -> None:
         self.db.close()

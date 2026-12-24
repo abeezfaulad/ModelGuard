@@ -212,16 +212,207 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert "trusted_execution_attestation_required" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
 
+    # Unsigned caller-supplied telemetry is not accepted as canary evidence.
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
-        "deployment_id": "deploy-1", "model_id": "risk",
+        "deployment_id": "deploy-1", "model_id": "risk", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z", "window_end": "2026-12-11T01:00:00Z",
         "minimum_requests": 100, "maximum_error_rate": 0.02,
         "maximum_p95_latency_ms": 200, "maximum_regression": 0.05,
         "requests": 20, "errors": 0, "p95_latency_ms": 50, "regression": 0,
     })
-    assert canary.status_code == 201
-    assert canary.json()["status"] == "inconclusive"
-    assert canary.json()["promotion_authorized"] is False
+    assert canary.status_code == 422
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
+
+def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import json
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from modelguard.attestation import canonical_attestation_message
+
+    client = client_for(tmp_path / "signed-local-deployment.db")
+    headers = setup_model(client)
+    assert client.post(
+        "/api/v1/models/risk/versions", headers=headers, json={"version": "2"},
+    ).status_code == 201
+
+    evaluation_key = Ed25519PrivateKey.generate()
+    evaluation_public = evaluation_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw,
+    )
+    monkeypatch.setenv("MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON", json.dumps({
+        "default": {"eval-key": base64.b64encode(evaluation_public).decode("ascii")}
+    }))
+    members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    contract = client.app.state.event_store.get_evaluation_contract(
+        workspace_id="default", model_id="risk", contract_id="eval-v1",
+    )
+    assert contract is not None
+
+    def create_run(version, run_id, predictions):
+        for index, prediction in enumerate(predictions):
+            prediction_id = f"{version}-prediction-{index}"
+            accepted = client.post("/api/v1/predictions", headers=headers, json={
+                "event_id": f"{version}-event-{index}",
+                "model_id": "risk", "model_version": version,
+                "prediction_id": prediction_id,
+                "occurred_at": f"2026-12-11T10:0{index}:00Z",
+                "prediction": prediction, "evaluation_contract_id": "eval-v1",
+                "cohort_member_fingerprint": members[index],
+            })
+            assert accepted.status_code == 200
+            labeled = client.post("/api/v1/labels", headers=headers, json={
+                "model_id": "risk", "prediction_id": prediction_id,
+                "label": 0, "observed_at": f"2026-12-12T10:0{index}:00Z",
+            })
+            assert labeled.status_code == 200
+
+        events = client.app.state.event_store.prediction_window(
+            model_id="risk", model_version=version,
+            start="2026-12-11T00:00:00Z", end="2026-12-12T00:00:00Z",
+            labels_as_of="2026-12-13T00:00:00Z",
+        )
+        labeled_events = [event for event in events if event["label"] is not None]
+        snapshot = [{
+            "event_id": event["event_id"],
+            "prediction_id": event["prediction_id"],
+            "occurred_at": event["occurred_at"],
+            "label_revision": event["label_revision"],
+            "label_observed_at": event["label_observed_at"],
+            "prediction": event["prediction"], "label": event["label"],
+            "contract_fingerprint": event["contract_fingerprint"],
+            "cohort_member_fingerprint": event["cohort_member_fingerprint"],
+        } for event in labeled_events]
+        snapshot_fingerprint = "sha256:" + hashlib.sha256(
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+        cohort_fingerprint = "sha256:" + hashlib.sha256(
+            json.dumps(sorted(members), separators=(",", ":")).encode()
+        ).hexdigest()
+        evaluator_version = "1.0.0"
+        evaluator_image_digest = "sha256:" + "a" * 64
+        fields = {
+            "schema_version": 1, "workspace_id": "default", "model_id": "risk",
+            "model_version": version, "run_id": run_id,
+            "contract_fingerprint": contract["fingerprint"],
+            "performance_kind": "classification",
+            "window_start": "2026-12-11T00:00:00Z",
+            "window_end": "2026-12-12T00:00:00Z",
+            "labels_as_of": "2026-12-13T00:00:00Z",
+            "sample_count": len(labeled_events),
+            "snapshot_fingerprint": snapshot_fingerprint,
+            "cohort_fingerprint": cohort_fingerprint,
+            "evaluator_version": evaluator_version,
+            "evaluator_image_digest": evaluator_image_digest,
+        }
+        signature = base64.b64encode(
+            evaluation_key.sign(canonical_attestation_message(fields))
+        ).decode("ascii")
+        response = client.post(
+            "/api/v1/models/risk/evaluation-runs", headers=headers,
+            json={
+                "run_id": run_id, "model_version": version,
+                "contract_id": "eval-v1", "performance_kind": "classification",
+                "window_start": "2026-12-11T00:00:00Z",
+                "window_end": "2026-12-12T00:00:00Z",
+                "labels_as_of": "2026-12-13T00:00:00Z",
+                "minimum_sample_size": 4,
+                "execution_attestation": {
+                    "key_id": "eval-key", "signature": signature,
+                    "evaluator_version": evaluator_version,
+                    "evaluator_image_digest": evaluator_image_digest,
+                },
+            },
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["run"]["execution_attestation_verified"] is True
+
+    create_run("1", "incumbent-run", [1, 0, 1, 0])
+    create_run("2", "candidate-run", [0, 0, 0, 0])
+    validation = client.post("/api/v1/lifecycle/candidates/validate", headers=headers, json={
+        "candidate_id": "risk-v2-trusted", "model_id": "risk",
+        "incumbent_run_id": "incumbent-run", "candidate_run_id": "candidate-run",
+        "constraints": {"accuracy": {"minimum": 0.9, "max_regression": 0.05}},
+        "minimum_sample_size": 4,
+    })
+    assert validation.status_code == 201, validation.text
+    assert validation.json()["status"] == "approved"
+
+    uploaded = client.post(
+        "/api/v1/models/risk/versions/2/artifact",
+        headers={**headers, "Content-Type": "application/octet-stream"},
+        content=b"trusted-candidate-artifact-v2",
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    artifact_digest = uploaded.json()["sha256"]
+
+    canary_key = Ed25519PrivateKey.generate()
+    canary_public = canary_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw,
+    )
+    monkeypatch.setenv("MODELGUARD_CANARY_TRUSTED_KEYS_JSON", json.dumps({
+        "default": {"canary-agent": base64.b64encode(canary_public).decode("ascii")}
+    }))
+    from datetime import datetime, timedelta, timezone
+    canary_end = datetime.now(timezone.utc).replace(microsecond=0)
+    canary_start = canary_end - timedelta(hours=1)
+    canary_window_start = canary_start.isoformat().replace("+00:00", "Z")
+    canary_window_end = canary_end.isoformat().replace("+00:00", "Z")
+    telemetry_fields = {
+        "schema_version": 1, "workspace_id": "default",
+        "deployment_id": "risk-v2-canary", "model_id": "risk", "model_version": "2",
+        "window_start": canary_window_start,
+        "window_end": canary_window_end,
+        "requests": 200, "errors": 0, "p95_latency_ms": 50.0, "regression": 0.0,
+        "minimum_requests": 100, "maximum_error_rate": 0.02,
+        "maximum_p95_latency_ms": 200.0, "maximum_regression": 0.05,
+        "agent_version": "1.0.0", "agent_image_digest": "sha256:" + "b" * 64,
+        "artifact_sha256": artifact_digest,
+    }
+    telemetry_signature = base64.b64encode(
+        canary_key.sign(canonical_attestation_message(telemetry_fields))
+    ).decode("ascii")
+    canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
+        "deployment_id": "risk-v2-canary", "model_id": "risk", "model_version": "2",
+        "window_start": telemetry_fields["window_start"],
+        "window_end": telemetry_fields["window_end"],
+        "minimum_requests": 100, "maximum_error_rate": 0.02,
+        "maximum_p95_latency_ms": 200, "maximum_regression": 0.05,
+        "requests": 200, "errors": 0, "p95_latency_ms": 50, "regression": 0,
+        "telemetry_attestation": {
+            "key_id": "canary-agent", "signature": telemetry_signature,
+            "agent_version": "1.0.0", "agent_image_digest": "sha256:" + "b" * 64,
+        },
+    })
+    assert canary.status_code == 201, canary.text
+    assert canary.json()["status"] == "passed"
+    assert canary.json()["telemetry_attestation_verified"] is True
+
+    approved = client.post("/api/v1/lifecycle/deployments/approve", headers=headers, json={
+        "candidate_id": "risk-v2-trusted", "model_id": "risk", "model_version": "2",
+        "canary_deployment_id": "risk-v2-canary",
+        "reason": "signed candidate evaluation and canary evidence passed",
+    })
+    assert approved.status_code == 201, approved.text
+    promoted = client.post("/api/v1/lifecycle/deployments/promote", headers=headers, json={
+        "model_id": "risk", "model_version": "2",
+        "approval_id": approved.json()["approval_id"],
+    })
+    assert promoted.status_code == 201, promoted.text
+    assert promoted.json()["serving_runtime_changed"] is False
+    state = client.get("/api/v1/lifecycle/deployments/risk", headers=headers)
+    assert state.status_code == 200
+    assert state.json()["current"]["version"] == "2"
+    assert "artifact_path" not in state.json()["current"]
+    deployment_audit = client.get(
+        "/api/v1/lifecycle/deployments/risk/audit", headers=headers,
+    )
+    assert deployment_audit.status_code == 200
+    assert {event["action"] for event in deployment_audit.json()["events"]} >= {
+        "validate", "canary", "approve", "promote",
+    }
+
 
 def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_path):
     """Exercise the real ingestion -> evaluation -> authorization API path."""
@@ -352,14 +543,14 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     assert validation.json()["status"] == "inconclusive"
     assert "trusted_execution_attestation_required" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
-    canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
-        "deployment_id": "risk-canary-e2e", "model_id": "risk",
+    unsigned_canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
+        "deployment_id": "risk-canary-e2e", "model_id": "risk", "model_version": "1",
+        "window_start": "2026-12-11T00:00:00Z", "window_end": "2026-12-11T01:00:00Z",
         "minimum_requests": 100, "maximum_error_rate": 0.02,
         "maximum_p95_latency_ms": 200, "maximum_regression": 0.05,
         "requests": 100, "errors": 0, "p95_latency_ms": 50, "regression": 0,
     })
-    assert canary.status_code == 201
-    assert canary.json()["promotion_authorized"] is False
+    assert unsigned_canary.status_code == 422
 
     # Drift without task-performance degradation must not authorize retraining.
     drift_window = add_window(

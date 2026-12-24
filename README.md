@@ -31,11 +31,15 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | API | Optional FastAPI registry, ingestion, historical performance, drift, operations, policy-backed investigations and audit verification |
 | SDK | Standard-library synchronous Python client |
 | Decisions | Evidence-aware conservative intervention policy |
-| Candidate gate | Metric thresholds, regression tolerances and minimum sample size |
-| Local deployment | Immutable SHA-256 artifacts, explicit promotion, audit history and exact rollback |
+| Candidate gate | Immutable server-recomputed evaluation runs, trusted Ed25519 evaluator attestations, contract/cohort comparability and independent sample sufficiency |
+| Retraining | Persisted investigation evidence, contract-bound authorization and approval-time revalidation |
+| Canary gate | Workspace-trusted Ed25519 telemetry attestations bound to the exact artifact digest and telemetry window |
+| Local deployment | Size-limited artifact upload, immutable SHA-256 storage, one-use approval, explicit local pointer promotion, audit history and exact checksum-verified rollback |
 | CI | Python 3.10–3.12 test, compile and lint matrix |
 
 Statistical outputs are measurements, not universal thresholds. The KS implementation returns the statistic only; it does not claim a p-value. PSI thresholds must be configured for the application and validated against its operating conditions.
+
+The deployment controller is a **single-host local artifact pointer**, not a serving runtime or distributed orchestrator. Promotion and rollback do not switch live inference traffic. See [local deployment workflow and trust configuration](docs/LOCAL_DEPLOYMENT.md) before enabling the deployment endpoints.
 
 ## Quick start: core library
 

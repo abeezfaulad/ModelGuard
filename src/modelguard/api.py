@@ -7,6 +7,8 @@ import re
 import sqlite3
 import hashlib
 import time
+import tempfile
+import shutil
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -30,6 +32,7 @@ from modelguard.security import (
 )
 from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
+from modelguard.deployment import DeploymentController, DeploymentError
 from modelguard.evaluation import assess_window_contract_comparability
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
@@ -235,9 +238,19 @@ class CandidateValidationIn(BaseModel):
     minimum_sample_size: int = Field(default=30, ge=1)
 
 
+class CanaryTelemetryAttestationIn(BaseModel):
+    key_id: str = Field(min_length=1, max_length=128)
+    signature: str = Field(min_length=1, max_length=256)
+    agent_version: str = Field(min_length=1, max_length=128)
+    agent_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
 class CanaryCheckIn(BaseModel):
     deployment_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    window_start: str = Field(min_length=1, max_length=64)
+    window_end: str = Field(min_length=1, max_length=64)
     minimum_requests: int = Field(ge=1)
     maximum_error_rate: float = Field(ge=0, le=1)
     maximum_p95_latency_ms: float = Field(ge=0)
@@ -246,6 +259,25 @@ class CanaryCheckIn(BaseModel):
     errors: int = Field(ge=0)
     p95_latency_ms: float = Field(ge=0)
     regression: float = Field(ge=0, le=1)
+    telemetry_attestation: CanaryTelemetryAttestationIn
+
+
+class DeploymentApprovalIn(BaseModel):
+    candidate_id: str = Field(min_length=1, max_length=200)
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    canary_deployment_id: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class DeploymentPromotionIn(BaseModel):
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    approval_id: str = Field(min_length=1, max_length=200)
+
+
+class DeploymentRollbackIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
 
 
 def create_app(
@@ -322,6 +354,15 @@ def create_app(
     notification_service = NotificationService(database)
     lifecycle_database = ":memory:" if database == ":memory:" else f"{database}.lifecycle"
     lifecycle_ledger = LifecycleLedger(lifecycle_database)
+    deployment_temp_root = None
+    deployment_root = os.environ.get("MODELGUARD_DEPLOYMENT_ROOT")
+    if not deployment_root:
+        if database == ":memory:":
+            deployment_temp_root = tempfile.mkdtemp(prefix="modelguard-deployments-")
+            deployment_root = deployment_temp_root
+        else:
+            deployment_root = f"{database}.deployments"
+    deployment_controller = DeploymentController(deployment_root)
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
     # accepted from an authorization request. Change its version when changing values.
     retraining_policy = RetrainingPolicy(
@@ -342,12 +383,26 @@ def create_app(
         yield
         lifecycle_ledger.close()
         notification_service.close()
+        deployment_controller.close()
+        if deployment_temp_root is not None:
+            shutil.rmtree(deployment_temp_root, ignore_errors=True)
         store.close()
 
     app = FastAPI(title="ModelGuard API", version="0.2.0", lifespan=lifespan)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
     app.state.notification_service = notification_service
+    app.state.deployment_controller = deployment_controller
+
+    def deployment_model_key(selected_workspace: str, selected_model: str) -> str:
+        workspace_digest = hashlib.sha256(selected_workspace.encode("utf-8")).hexdigest()[:16]
+        model_digest = hashlib.sha256(selected_model.encode("utf-8")).hexdigest()[:24]
+        return f"{workspace_digest}-{model_digest}"
+
+    def deployment_object_key(selected_workspace: str, value: str) -> str:
+        workspace_digest = hashlib.sha256(selected_workspace.encode("utf-8")).hexdigest()[:16]
+        object_digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+        return f"{workspace_digest}-{object_digest}"
 
     def authenticate_bearer(
         supplied: str, selected_workspace: str | None,
@@ -2231,6 +2286,57 @@ def create_app(
                 "evaluation_run_ids": list(evidence_refs),
                 "deployment_authorized": False}
 
+    @app.post("/api/v1/models/{model_id}/versions/{model_version}/artifact", status_code=201)
+    async def register_deployment_artifact(
+        model_id: str, model_version: str, request: Request,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+            model_id=model_id,
+        )
+        if not store.has_model_version(model_id=model_id, version=model_version):
+            raise HTTPException(status_code=404, detail="model version not found")
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/octet-stream":
+            raise HTTPException(status_code=415, detail="artifact uploads require application/octet-stream")
+        declared_length = request.headers.get("content-length")
+        if declared_length is not None:
+            try:
+                if int(declared_length) > 256 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="artifact exceeds 256 MiB limit")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="invalid content-length") from exc
+        fd, temporary_path = tempfile.mkstemp(prefix=".artifact-upload-", dir=deployment_controller.root)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as output:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > 256 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="artifact exceeds 256 MiB limit")
+                    output.write(chunk)
+            if size == 0:
+                raise HTTPException(status_code=422, detail="artifact body is empty")
+            scoped_model = deployment_model_key(principal.workspace_id, model_id)
+            digest = deployment_controller.register_artifact(
+                scoped_model, model_version, temporary_path,
+                config={"workspace_id": principal.workspace_id, "model_id": model_id},
+            )
+        except DeploymentError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+        return {
+            "model_id": model_id, "model_version": model_version,
+            "sha256": digest, "size_bytes": size,
+            "deployment_mode": "local_artifact_pointer_only",
+        }
+
     @app.post("/api/v1/lifecycle/canary/check", status_code=201)
     def check_deployment_canary(
         payload: CanaryCheckIn,
@@ -2242,7 +2348,57 @@ def create_app(
             model_id=payload.model_id,
         )
         try:
-            result = lifecycle_ledger.record_canary(
+            start = datetime.fromisoformat(payload.window_start.replace("Z", "+00:00"))
+            end = datetime.fromisoformat(payload.window_end.replace("Z", "+00:00"))
+            if start.tzinfo is None or end.tzinfo is None or start >= end:
+                raise ValueError("canary telemetry window must be timezone-aware and ordered")
+            max_age_seconds = int(os.environ.get("MODELGUARD_CANARY_MAX_AGE_SECONDS", "86400"))
+            if max_age_seconds < 1:
+                raise ValueError("MODELGUARD_CANARY_MAX_AGE_SECONDS must be positive")
+            now_utc = datetime.now(timezone.utc)
+            age_seconds = (now_utc - end.astimezone(timezone.utc)).total_seconds()
+            duration_seconds = (end - start).total_seconds()
+            if age_seconds > max_age_seconds or age_seconds < -300:
+                raise ValueError("canary telemetry window is stale or future-dated")
+            if duration_seconds > max_age_seconds:
+                raise ValueError("canary telemetry window exceeds the configured maximum age")
+            if not all(isfinite(value) for value in (
+                payload.maximum_error_rate, payload.maximum_p95_latency_ms,
+                payload.maximum_regression, payload.p95_latency_ms, payload.regression,
+            )):
+                raise ValueError("canary metrics and thresholds must be finite")
+            from modelguard.attestation import verify_canary_attestation
+            attestation = payload.telemetry_attestation
+            signed_fields = {
+                "schema_version": 1,
+                "workspace_id": principal.workspace_id,
+                "deployment_id": payload.deployment_id,
+                "model_id": payload.model_id,
+                "model_version": payload.model_version,
+                "window_start": payload.window_start,
+                "window_end": payload.window_end,
+                "requests": payload.requests,
+                "errors": payload.errors,
+                "p95_latency_ms": payload.p95_latency_ms,
+                "regression": payload.regression,
+                "minimum_requests": payload.minimum_requests,
+                "maximum_error_rate": payload.maximum_error_rate,
+                "maximum_p95_latency_ms": payload.maximum_p95_latency_ms,
+                "maximum_regression": payload.maximum_regression,
+                "agent_version": attestation.agent_version,
+                "agent_image_digest": attestation.agent_image_digest,
+            }
+            scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
+            artifact_digest = deployment_controller.artifact_digest(scoped_model, payload.model_version)
+            if artifact_digest is None:
+                raise HTTPException(status_code=404, detail="candidate artifact is not registered")
+            signed_fields["artifact_sha256"] = artifact_digest
+            # The signature must cover the exact immutable artifact being tested.
+            attestation_fingerprint = verify_canary_attestation(
+                workspace_id=principal.workspace_id, key_id=attestation.key_id,
+                signature=attestation.signature, fields=signed_fields,
+            )
+            lifecycle_result = lifecycle_ledger.record_canary(
                 deployment_id=payload.deployment_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, checked_by=principal.credential_id,
                 policy=CanaryPolicy(
@@ -2254,13 +2410,190 @@ def create_app(
                 requests=payload.requests, errors=payload.errors,
                 p95_latency_ms=payload.p95_latency_ms, regression=payload.regression,
             )
-        except (ValueError, LifecyclePolicyError) as exc:
+            deployment_result = deployment_controller.record_canary(
+                scoped_model, payload.model_version,
+                deployment_id=deployment_object_key(principal.workspace_id, payload.deployment_id),
+                checked_by=principal.credential_id,
+                requests=payload.requests, errors=payload.errors,
+                p95_latency_ms=payload.p95_latency_ms, regression=payload.regression,
+                minimum_requests=payload.minimum_requests,
+                maximum_error_rate=payload.maximum_error_rate,
+                maximum_p95_latency_ms=payload.maximum_p95_latency_ms,
+                maximum_regression=payload.maximum_regression,
+                attestation_fingerprint=attestation_fingerprint,
+                window_start=payload.window_start, window_end=payload.window_end,
+            )
+            if deployment_result["status"] != lifecycle_result.status:
+                raise LifecyclePolicyError("canary decision mismatch between lifecycle and deployment stores")
+        except HTTPException:
+            raise
+        except (ValueError, LifecyclePolicyError, DeploymentError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"deployment_id": payload.deployment_id, "status": result.status,
-                "reasons": result.reasons, "requests": result.requests,
-                "error_rate": result.error_rate, "p95_latency_ms": result.p95_latency_ms,
-                "regression": result.regression,
-                "promotion_authorized": False}
+        return {
+            "deployment_id": payload.deployment_id,
+            "status": lifecycle_result.status,
+            "reasons": lifecycle_result.reasons,
+            "requests": lifecycle_result.requests,
+            "error_rate": lifecycle_result.error_rate,
+            "p95_latency_ms": lifecycle_result.p95_latency_ms,
+            "regression": lifecycle_result.regression,
+            "telemetry_attestation_verified": True,
+            "attestation_fingerprint": attestation_fingerprint,
+            "promotion_authorized": False,
+            "deployment_mode": "local_artifact_pointer_only",
+        }
+
+    @app.post("/api/v1/lifecycle/deployments/approve", status_code=201)
+    def approve_deployment_candidate(
+        payload: DeploymentApprovalIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=payload.model_id,
+        )
+        validation = lifecycle_ledger.get_candidate_validation(
+            payload.candidate_id, workspace_id=principal.workspace_id,
+        )
+        if validation is None or validation["model_id"] != payload.model_id:
+            raise HTTPException(status_code=404, detail="candidate validation not found in workspace")
+        if validation["status"] != "approved" or len(validation["evidence_refs"]) != 2:
+            raise HTTPException(status_code=409, detail="candidate has no approved trusted evaluation evidence")
+        incumbent = store.get_evaluation_run(
+            workspace_id=principal.workspace_id, run_id=validation["evidence_refs"][0],
+        )
+        candidate = store.get_evaluation_run(
+            workspace_id=principal.workspace_id, run_id=validation["evidence_refs"][1],
+        )
+        if (
+            incumbent is None or candidate is None
+            or candidate["model_id"] != payload.model_id
+            or candidate["model_version"] != payload.model_version
+            or incumbent["model_version"] == candidate["model_version"]
+            or incumbent["execution_attestation_verified"] is not True
+            or candidate["execution_attestation_verified"] is not True
+            or incumbent["cohort_identity_verified"] is not True
+            or candidate["cohort_identity_verified"] is not True
+        ):
+            raise HTTPException(status_code=409, detail="trusted candidate evaluation evidence no longer satisfies deployment gates")
+        scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
+        try:
+            deployment_controller.record_verified_candidate_validation(
+                scoped_model, payload.model_version, status="approved",
+                reasons=tuple(validation["reasons"]),
+                comparisons=validation["comparisons"],
+                evidence_refs=tuple(validation["evidence_refs"]),
+                validated_by=principal.credential_id,
+            )
+            approval_id = deployment_controller.approve_candidate(
+                scoped_model, payload.model_version,
+                canary_deployment_id=deployment_object_key(
+                    principal.workspace_id, payload.canary_deployment_id,
+                ),
+                approved_by=principal.credential_id, reason=payload.reason,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "approval_id": approval_id, "candidate_id": payload.candidate_id,
+            "model_id": payload.model_id, "model_version": payload.model_version,
+            "approved": True, "promotion_authorized": True,
+            "deployment_mode": "local_artifact_pointer_only",
+        }
+
+    @app.post("/api/v1/lifecycle/deployments/promote", status_code=201)
+    def promote_deployment_candidate(
+        payload: DeploymentPromotionIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=payload.model_id,
+        )
+        try:
+            result = deployment_controller.promote(
+                deployment_model_key(principal.workspace_id, payload.model_id),
+                payload.model_version, approval_id=payload.approval_id,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "model_id": payload.model_id, "model_version": result["current_version"],
+            "rollback_version": result["rollback_version"],
+            "deployment_mode": "local_artifact_pointer_only",
+            "serving_runtime_changed": False,
+        }
+
+    @app.post("/api/v1/lifecycle/deployments/{model_id}/rollback", status_code=201)
+    def rollback_deployment(
+        model_id: str, payload: DeploymentRollbackIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="deployment:approve",
+            model_id=model_id,
+        )
+        try:
+            result = deployment_controller.rollback(
+                deployment_model_key(principal.workspace_id, model_id),
+                approved_by=principal.credential_id, reason=payload.reason,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "model_id": model_id, "model_version": result["current_version"],
+            "rollback_version": result["rollback_version"],
+            "deployment_mode": "local_artifact_pointer_only",
+            "serving_runtime_changed": False,
+        }
+
+    @app.get("/api/v1/lifecycle/deployments/{model_id}")
+    def get_deployment_state(
+        model_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+            model_id=model_id,
+        )
+        try:
+            current = deployment_controller.current(
+                deployment_model_key(principal.workspace_id, model_id),
+            )
+        except DeploymentError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        public_current = None if current is None else {
+            "model_id": model_id, "version": current["version"],
+            "sha256": current["sha256"], "config": current["config"],
+        }
+        return {
+            "model_id": model_id, "current": public_current,
+            "deployment_mode": "local_artifact_pointer_only",
+            "serving_runtime_changed": False,
+        }
+
+    @app.get("/api/v1/lifecycle/deployments/{model_id}/audit")
+    def list_deployment_audit(
+        model_id: str, limit: int = 100,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+            model_id=model_id,
+        )
+        try:
+            events = deployment_controller.list_audit(
+                deployment_model_key(principal.workspace_id, model_id), limit,
+            )
+        except (ValueError, DeploymentError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"events": events, "deployment_mode": "local_artifact_pointer_only"}
+
 
     @app.get("/api/v1/lifecycle/audit/verify")
     def verify_lifecycle_audit(
