@@ -191,6 +191,13 @@ class DeploymentController:
             minimum_sample_size=minimum_sample_size,
             baseline_sample_size=baseline_sample_size,
         )
+        # The local controller has no immutable, server-attested evaluation-run
+        # records. Caller-supplied aggregates cannot establish execution provenance.
+        result = type(result)(
+            "inconclusive",
+            tuple(dict.fromkeys((*result.reasons, "evaluation_execution_provenance_unverified"))),
+            result.comparisons,
+        )
         reasons_json = json.dumps(result.reasons)
         comparisons_json = json.dumps(result.comparisons, sort_keys=True, allow_nan=False)
         with self.db:
