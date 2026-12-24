@@ -2,6 +2,7 @@ import base64
 import os
 import socket
 import ssl
+import urllib.error
 
 import pytest
 
