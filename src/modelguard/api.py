@@ -412,6 +412,7 @@ def create_app(
     app.state.lifecycle_ledger = lifecycle_ledger
     app.state.notification_service = notification_service
     app.state.deployment_controller = deployment_controller
+    app.state.deployment_controller_for = deployment_controller_for
 
     def authenticate_bearer(
         supplied: str, selected_workspace: str | None,
