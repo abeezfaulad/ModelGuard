@@ -63,3 +63,21 @@ def test_candidate_validation_rejects_boolean_metrics():
     )
     assert result.status == "inconclusive"
     assert result.reasons == ("invalid_metric_value:f1",)
+
+
+def test_candidate_validation_requires_at_least_one_metric_constraint():
+    result = validate_candidate(
+        {"f1": 0.9}, {"f1": 0.95}, {},
+        candidate_sample_size=100, minimum_sample_size=10, baseline_sample_size=100,
+    )
+    assert result.status == "inconclusive"
+    assert result.reasons == ("no_metric_constraints_configured",)
+
+
+def test_candidate_validation_rejects_boolean_policy_thresholds():
+    import pytest
+    with pytest.raises(ValueError, match="invalid constraint"):
+        validate_candidate(
+            {"f1": 0.9}, {"f1": 0.95}, {"f1": MetricConstraint(max_regression=True)},
+            candidate_sample_size=100, minimum_sample_size=10, baseline_sample_size=100,
+        )
