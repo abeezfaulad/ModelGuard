@@ -79,3 +79,33 @@ def sign_evaluation_attestation(
         "key_id": key_id,
         "signature": base64.b64encode(signature).decode("ascii"),
     }
+
+def verify_canary_attestation(
+    *, workspace_id: str, key_id: str, signature: str,
+    fields: Mapping[str, Any],
+) -> str:
+    """Verify signed serving telemetry against an operator-provisioned workspace key.
+
+    MODELGUARD_CANARY_TRUSTED_KEYS_JSON uses the same workspace/key mapping as
+    evaluation attestations, but has an independent trust root.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", key_id):
+        raise ValueError("invalid telemetry key_id")
+    try:
+        trusted = json.loads(os.environ.get("MODELGUARD_CANARY_TRUSTED_KEYS_JSON", "{}"))
+        encoded_key = trusted[workspace_id][key_id]
+        public_key_bytes = base64.b64decode(encoded_key, validate=True)
+        signature_bytes = base64.b64decode(signature, validate=True)
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("telemetry key is not trusted for this workspace") from exc
+    if len(public_key_bytes) != 32 or len(signature_bytes) != 64:
+        raise ValueError("invalid Ed25519 telemetry key or signature length")
+    message = canonical_attestation_message(fields)
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(public_key_bytes).verify(signature_bytes, message)
+    except ImportError as exc:  # pragma: no cover - API extra includes cryptography
+        raise RuntimeError("install ModelGuard API dependencies to verify telemetry attestations") from exc
+    except Exception as exc:
+        raise ValueError("canary telemetry attestation signature is invalid") from exc
+    return "sha256:" + hashlib.sha256(message).hexdigest()
