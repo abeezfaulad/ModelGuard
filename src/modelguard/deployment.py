@@ -200,6 +200,12 @@ class DeploymentController:
                     (deployment_id, model_id, version, status, metrics_json,
                      checked_by, checked_at),
                 )
+                self.db.execute(
+                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (model_id, "canary", None, version, checked_by,
+                     status + ":" + ",".join(reasons)),
+                )
         return {"deployment_id": deployment_id, "status": status,
                 "reasons": reasons, **metrics}
 
