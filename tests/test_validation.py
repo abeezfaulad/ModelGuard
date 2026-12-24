@@ -41,3 +41,25 @@ def test_candidate_validation_missing_incumbent_sample_count_fails_closed():
     )
     assert result.status == "inconclusive"
     assert result.reasons == ("baseline_sample_size_missing_or_invalid",)
+
+
+def test_candidate_validation_rejects_boolean_and_non_integer_sample_counts():
+    import pytest
+    for kwargs in (
+        {"candidate_sample_size": True, "baseline_sample_size": 100, "minimum_sample_size": 10},
+        {"candidate_sample_size": 100, "baseline_sample_size": True, "minimum_sample_size": 10},
+        {"candidate_sample_size": 100, "baseline_sample_size": 100, "minimum_sample_size": True},
+    ):
+        with pytest.raises(ValueError, match="sample sizes"):
+            validate_candidate(
+                {"f1": 0.9}, {"f1": 0.95}, {"f1": MetricConstraint()}, **kwargs,
+            )
+
+
+def test_candidate_validation_rejects_boolean_metrics():
+    result = validate_candidate(
+        {"f1": True}, {"f1": 0.95}, {"f1": MetricConstraint()},
+        candidate_sample_size=100, minimum_sample_size=10, baseline_sample_size=100,
+    )
+    assert result.status == "inconclusive"
+    assert result.reasons == ("invalid_metric_value:f1",)
