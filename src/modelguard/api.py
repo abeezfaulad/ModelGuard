@@ -2307,7 +2307,8 @@ def create_app(
                             continue
                         member = event.get("cohort_member_fingerprint")
                         if (
-                            not isinstance(member, str) or not member.startswith("sha256:")
+                            not isinstance(member, str)
+                            or re.fullmatch(r"sha256:[0-9a-f]{64}", member) is None
                             or member in indexed
                         ):
                             return None
