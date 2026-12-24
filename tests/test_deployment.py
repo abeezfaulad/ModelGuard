@@ -49,8 +49,7 @@ def test_promotion_requires_approval_and_rollback_restores_exact_artifact(tmp_pa
     assert _canary(controller,"2.0","canary-2")["status"]=="passed"
     with pytest.raises(DeploymentError):
         _approve(controller,"2.0","canary-2")
-    with pytest.raises(DeploymentError):
-        controller.current("fraud")
+    assert controller.current("fraud") is None
 
 
 def test_failed_or_inconclusive_canary_blocks_approval(tmp_path):
