@@ -121,3 +121,10 @@ Prediction ingestion may optionally include a `cohort_member_fingerprint`: a low
 Candidate validation may reference an incumbent run and a candidate run. The API rejects mismatched model, contract, task, time-window, label-cutoff or cohort identities and stores both run IDs in the lifecycle audit. A matching cohort fingerprint is still caller-declared, not independently verified. Candidate results therefore remain `inconclusive` with `cohort_identity_caller_declared_unverified` and `evaluation_execution_provenance_unverified` until trusted cohort identity and preprocessing execution attestation exist. A passing aggregate comparison or canary cannot bypass that gate.
 
 This is server-recomputed evidence from persisted prediction/label events, not cryptographic proof that the model or preprocessing pipeline executed exactly as declared. It does not authorize deployment.
+
+
+## Investigation and retraining evidence binding
+
+`POST /api/v1/investigations/evaluate` now requires a registered `contract_id`. The contract's task kind and metric must match the selected performance evaluator, and every prediction in the evaluation window must be bound to that exact fingerprint before performance metrics can influence the investigation decision. Missing, legacy-unbound or mixed-contract windows remain insufficient performance evidence.
+
+The evidence bundle records the contract ID/fingerprint and whether the full window was bound. Retraining authorization checks that persisted contract-binding result again; it rejects investigations whose performance evidence was computed from unbound or mixed-contract events. Contract binding is still a declared ingestion relationship, not cryptographic proof that preprocessing executed as declared.
