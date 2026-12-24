@@ -138,6 +138,8 @@ class SQLiteEventStore:
                 metrics_json TEXT NOT NULL,
                 snapshot_fingerprint TEXT NOT NULL,
                 cohort_fingerprint TEXT,
+                attestation_key_id TEXT,
+                attestation_fingerprint TEXT,
                 created_at TEXT NOT NULL,
                 created_by TEXT NOT NULL,
                 PRIMARY KEY(workspace_id, run_id),
@@ -337,6 +339,14 @@ class SQLiteEventStore:
             if "cohort_fingerprint" not in run_columns:
                 self._connection.execute(
                     "ALTER TABLE evaluation_runs ADD COLUMN cohort_fingerprint TEXT"
+                )
+            if "attestation_key_id" not in run_columns:
+                self._connection.execute(
+                    "ALTER TABLE evaluation_runs ADD COLUMN attestation_key_id TEXT"
+                )
+            if "attestation_fingerprint" not in run_columns:
+                self._connection.execute(
+                    "ALTER TABLE evaluation_runs ADD COLUMN attestation_fingerprint TEXT"
                 )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_models_workspace ON models(workspace_id, model_id)"
@@ -970,6 +980,8 @@ class SQLiteEventStore:
         metrics: dict[str, Any], snapshot_fingerprint: str,
         created_at: str, created_by: str,
         cohort_fingerprint: str | None = None,
+        attestation_key_id: str | None = None,
+        attestation_fingerprint: str | None = None,
     ) -> bool:
         """Persist an immutable evaluation result recomputed from stored prediction/label events."""
         identity = (workspace_id, run_id, model_id, model_version, performance_kind,
@@ -987,6 +999,13 @@ class SQLiteEventStore:
             r"sha256:[0-9a-f]{64}", cohort_fingerprint,
         ):
             raise ValueError("invalid cohort fingerprint")
+        if (attestation_key_id is None) != (attestation_fingerprint is None):
+            raise ValueError("attestation key and fingerprint must be supplied together")
+        if attestation_key_id is not None and (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", attestation_key_id)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", attestation_fingerprint or "")
+        ):
+            raise ValueError("invalid evaluator attestation metadata")
         if type(sample_count) is not int or sample_count < 1:
             raise ValueError("sample_count must be a positive integer")
         if performance_kind not in {"classification", "regression"}:
@@ -1018,12 +1037,14 @@ class SQLiteEventStore:
             values = (
                 model_id, model_version, contract_fingerprint, performance_kind,
                 metric_name, window_start, window_end, labels_as_of, sample_count,
-                metrics_json, snapshot_fingerprint, cohort_fingerprint, created_by,
+                metrics_json, snapshot_fingerprint, cohort_fingerprint,
+                attestation_key_id, attestation_fingerprint, created_by,
             )
             existing = self._connection.execute(
                 "SELECT model_id, model_version, contract_fingerprint, performance_kind, "
                 "metric_name, window_start, window_end, labels_as_of, sample_count, "
-                "metrics_json, snapshot_fingerprint, cohort_fingerprint, created_by "
+                "metrics_json, snapshot_fingerprint, cohort_fingerprint, "
+                "attestation_key_id, attestation_fingerprint, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1035,13 +1056,14 @@ class SQLiteEventStore:
                 "INSERT INTO evaluation_runs "
                 "(workspace_id, run_id, model_id, model_version, contract_fingerprint, "
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
-                "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, created_at, created_by) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, "
+                "attestation_key_id, attestation_fingerprint, created_at, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     workspace_id, run_id, model_id, model_version, contract_fingerprint,
                     performance_kind, metric_name, window_start, window_end, labels_as_of,
                     sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint,
-                    created_at, created_by,
+                    attestation_key_id, attestation_fingerprint, created_at, created_by,
                 ),
             )
             self._append_security_audit_event_locked(
@@ -1056,6 +1078,8 @@ class SQLiteEventStore:
                     "sample_count": sample_count,
                     "snapshot_fingerprint": snapshot_fingerprint,
                     "cohort_fingerprint": cohort_fingerprint,
+                    "attestation_key_id": attestation_key_id,
+                    "attestation_fingerprint": attestation_fingerprint,
                 },
             )
         return True
@@ -1068,7 +1092,8 @@ class SQLiteEventStore:
             row = self._connection.execute(
                 "SELECT run_id, model_id, model_version, contract_fingerprint, "
                 "performance_kind, metric_name, window_start, window_end, labels_as_of, "
-                "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, created_at, created_by "
+                "sample_count, metrics_json, snapshot_fingerprint, cohort_fingerprint, "
+                "attestation_key_id, attestation_fingerprint, created_at, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
@@ -1088,10 +1113,16 @@ class SQLiteEventStore:
                 "caller_declared_member_fingerprints"
                 if row["cohort_fingerprint"] is not None else "missing"
             ),
-            "cohort_identity_verified": False,
+            "attestation_key_id": row["attestation_key_id"],
+            "attestation_fingerprint": row["attestation_fingerprint"],
+            "execution_attestation_verified": row["attestation_fingerprint"] is not None,
+            "cohort_identity_verified": (
+                row["attestation_fingerprint"] is not None
+                and row["cohort_fingerprint"] is not None
+            ),
             "created_at": row["created_at"], "created_by": row["created_by"],
             "provenance": "server_recomputed_from_persisted_prediction_label_events",
-            "contract_execution_verified": False,
+            "contract_execution_verified": row["attestation_fingerprint"] is not None,
         }
 
     def register_model_version(
