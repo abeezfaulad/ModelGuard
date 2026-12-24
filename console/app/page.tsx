@@ -432,6 +432,7 @@ export default function Home() {
           <label>Promotion request (JSON)<textarea rows={4} value={deploymentPromotionPayload} onChange={e=>setDeploymentPromotionPayload(e.target.value)} /></label>
           <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Promote local deployment",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/${encodeURIComponent(deploymentVersion)}/promote`,deploymentPromotionPayload)}>Promote local pointer</button>
           <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void runGetOperation("Inspect current deployment",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/current`)}>Inspect current deployment</button>
+          <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void runGetOperation("Inspect deployment audit",`/api/v1/deployments/${encodeURIComponent(deploymentModelId)}/audit`)}>Inspect deployment audit</button>
 
           <div className="subsection-heading"><div className="eyebrow">RECOVERY</div><h3>Rollback to the previous version</h3></div>
           <label>Rollback request (JSON)<textarea rows={4} value={deploymentRollbackPayload} onChange={e=>setDeploymentRollbackPayload(e.target.value)} /></label>
