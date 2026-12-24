@@ -397,6 +397,26 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
     assert canary.json()["status"] == "passed"
     assert canary.json()["telemetry_attestation_verified"] is True
 
+    deployment_controller = client.app.state.deployment_controller
+    workspace_digest = hashlib.sha256(b"default").hexdigest()[:16]
+    model_digest = hashlib.sha256(b"risk").hexdigest()[:24]
+    scoped_model = f"{workspace_digest}-{model_digest}"
+    artifact_row = deployment_controller.db.execute(
+        "SELECT path FROM artifacts WHERE model_id=? AND version=?",
+        (scoped_model, "2"),
+    ).fetchone()
+    from pathlib import Path
+    artifact_path = Path(artifact_row["path"])
+    original_artifact = artifact_path.read_bytes()
+    artifact_path.write_bytes(b"tampered-artifact")
+    rejected_tamper = client.post("/api/v1/lifecycle/deployments/approve", headers=headers, json={
+        "candidate_id": "risk-v2-trusted", "model_id": "risk", "model_version": "2",
+        "canary_deployment_id": "risk-v2-canary",
+        "reason": "attempt with tampered candidate bytes",
+    })
+    assert rejected_tamper.status_code == 409
+    artifact_path.write_bytes(original_artifact)
+
     approved = client.post("/api/v1/lifecycle/deployments/approve", headers=headers, json={
         "candidate_id": "risk-v2-trusted", "model_id": "risk", "model_version": "2",
         "canary_deployment_id": "risk-v2-canary",
