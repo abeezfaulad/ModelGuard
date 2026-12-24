@@ -1000,12 +1000,12 @@ class SQLiteEventStore:
             values = (
                 model_id, model_version, contract_fingerprint, performance_kind,
                 metric_name, window_start, window_end, labels_as_of, sample_count,
-                metrics_json, snapshot_fingerprint, created_at, created_by,
+                metrics_json, snapshot_fingerprint, created_by,
             )
             existing = self._connection.execute(
                 "SELECT model_id, model_version, contract_fingerprint, performance_kind, "
                 "metric_name, window_start, window_end, labels_as_of, sample_count, "
-                "metrics_json, snapshot_fingerprint, created_at, created_by "
+                "metrics_json, snapshot_fingerprint, created_by "
                 "FROM evaluation_runs WHERE workspace_id = ? AND run_id = ?",
                 (workspace_id, run_id),
             ).fetchone()
