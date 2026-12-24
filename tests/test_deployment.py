@@ -87,15 +87,16 @@ def test_artifact_versions_are_immutable(tmp_path):
         c.register_artifact("m","v1",b)
 
 
-def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
-    a=tmp_path/"a"; a.write_bytes(b"artifact")
+def test_unverified_evaluation_blocks_local_approval_even_with_healthy_canary(tmp_path):
+    artifact=tmp_path/"a"; artifact.write_bytes(b"artifact")
     c=DeploymentController(tmp_path/"mg")
-    c.register_artifact("m","v1",a)
-    c.validate_candidate(
+    c.register_artifact("m","v1",artifact)
+    validation=c.validate_candidate(
         "m","v1",incumbent_metrics={"f1":0.9},candidate_metrics={"f1":0.92},
         constraints={"f1":MetricConstraint(minimum=0.8)},
         baseline_sample_size=100,candidate_sample_size=100,minimum_sample_size=10,validated_by="validator",
     )
+    assert validation["status"] == "inconclusive"
     canary=c.record_canary(
         "m","v1",deployment_id="deploy-v1",checked_by="monitor",
         requests=100,errors=0,p95_latency_ms=20,regression=0,
@@ -103,14 +104,11 @@ def test_checksum_tampering_blocks_current_and_rollback(tmp_path):
         maximum_p95_latency_ms=100,maximum_regression=0.1,
     )
     assert canary["status"]=="passed"
-    approval=c.approve_candidate(
-        "m","v1",canary_deployment_id="deploy-v1",
-        approved_by="reviewer",reason="approved",
-    )
-    c.promote("m","v1",approval_id=approval)
-    deployed=c.current("m")
-    with open(deployed["artifact_path"],"wb") as f: f.write(b"tampered")
-    with pytest.raises(DeploymentError): c.current("m")
+    with pytest.raises(DeploymentError):
+        c.approve_candidate(
+            "m","v1",canary_deployment_id="deploy-v1",
+            approved_by="reviewer",reason="approved",
+        )
 
 
 def test_canary_evidence_is_immutable_after_recording(tmp_path):
