@@ -189,3 +189,43 @@ def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path, re
         controller.close()
         ledger.close()
         store.close()
+
+
+
+def test_backup_bundle_cleans_staging_directory_after_component_failure(tmp_path, monkeypatch):
+    store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
+    target = tmp_path / "failed-backup"
+    def fail_backup(_destination):
+        raise OSError("simulated destination filesystem full")
+    monkeypatch.setattr(ledger, "backup_to", fail_backup)
+    try:
+        with pytest.raises(OSError, match="filesystem full"):
+            create_backup_bundle(
+                store, ledger, deployment_root, target,
+                writes_quiesced=True, instance_id="failure-injection",
+            )
+        assert not target.exists()
+        assert not list(tmp_path.glob(".failed-backup.*"))
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
+
+
+def test_bundle_refuses_symlinked_deployment_artifact_tree(tmp_path):
+    store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
+    outside = tmp_path / "outside-secret"
+    outside.write_text("must not be copied")
+    link = deployment_root / "artifacts" / "risk" / "v2" / "linked-secret"
+    link.symlink_to(outside)
+    try:
+        with pytest.raises(BackupBundleError, match="symbolic links"):
+            create_backup_bundle(
+                store, ledger, deployment_root, tmp_path / "symlink-backup",
+                writes_quiesced=True, instance_id="symlink-injection",
+            )
+        assert not (tmp_path / "symlink-backup").exists()
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
