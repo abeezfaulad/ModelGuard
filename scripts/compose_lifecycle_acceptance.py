@@ -37,6 +37,11 @@ def prepare(env_file: Path, keys_file: Path) -> None:
         "MODELGUARD_API_KEY='" + api_key + "'\n"
         "MODELGUARD_CONSOLE_PORT=3000\n"
         "MODELGUARD_DEPLOYMENT_ROOT=/data/deployments\n"
+        "MODELGUARD_RETRAINING_POLICY_ID=compose-acceptance\n"
+        "MODELGUARD_RETRAINING_POLICY_VERSION=1\n"
+        "MODELGUARD_RETRAINING_ENABLED=true\n"
+        "MODELGUARD_RETRAINING_MIN_LABELED_SAMPLES=4\n"
+        "MODELGUARD_RETRAINING_COOLDOWN_SECONDS=0\n"
         "MODELGUARD_EVALUATION_TRUSTED_KEYS_JSON='"
         + json.dumps({"default": {"compose-evaluator": public(evaluator)}}, separators=(",", ":"))
         + "'\nMODELGUARD_CANARY_TRUSTED_KEYS_JSON='"
@@ -108,6 +113,80 @@ def run(base: str, keys_file: Path) -> None:
         {"contract_id": "eval-v1", "contract": contract},
     )
     contract_fingerprint = registered["fingerprint"]
+
+    # Exercise the monitoring/investigation and retraining-authorization path
+    # independently of candidate promotion. Drift/performance evidence is
+    # recomputed by the service from persisted predictions, labels and operations.
+    investigation_policy = {
+        "policy_id": "compose-investigation-v1",
+        "policy_version": "1",
+        "min_labeled_samples": 4,
+        "min_operational_events": 1,
+        "min_drift_samples": 1,
+        "drift_warning_psi": 0.1,
+        "drift_critical_psi": 0.25,
+        "failure_rate_warning": 0.05,
+        "failure_rate_critical": 0.2,
+        "max_p95_latency_ms": 1000,
+        "classification_min_accuracy": 0.9,
+    }
+    request(base, api_key, "POST",
+            "/api/v1/models/risk/versions/1/investigation-policies",
+            investigation_policy)
+    baseline_features = {
+        "amount": {"kind": "numeric", "edges": [0, 10, 20], "counts": [50, 50]},
+    }
+    request(base, api_key, "POST",
+            "/api/v1/models/risk/versions/1/reference-profiles",
+            {"profile_id": "compose-baseline", "features": baseline_features})
+    for index, (prediction, label) in enumerate(zip([1, 0, 1, 0], [0, 1, 0, 1])):
+        prediction_id = f"investigation-prediction-{index}"
+        request(base, api_key, "POST", "/api/v1/predictions", {
+            "event_id": f"investigation-event-{index}",
+            "model_id": "risk", "model_version": "1",
+            "prediction_id": prediction_id,
+            "occurred_at": f"2026-12-14T10:0{index}:00Z",
+            "prediction": prediction, "evaluation_contract_id": "eval-v1",
+        })
+        request(base, api_key, "POST", "/api/v1/labels", {
+            "model_id": "risk", "prediction_id": prediction_id,
+            "label": label, "observed_at": f"2026-12-15T10:0{index}:00Z",
+        })
+    request(base, api_key, "POST", "/api/v1/operational-events", {
+        "event_id": "investigation-operation",
+        "model_id": "risk", "model_version": "1",
+        "component": "inference", "status": "ok",
+        "occurred_at": "2026-12-14T11:00:00Z", "latency_ms": 30,
+    })
+    _, investigation = request(
+        base, api_key, "POST", "/api/v1/investigations/evaluate", {
+            "investigation_id": "compose-degraded-investigation",
+            "model_id": "risk", "model_version": "1",
+            "policy_id": "compose-investigation-v1", "policy_version": "1",
+            "profile_id": "compose-baseline", "contract_id": "eval-v1",
+            "performance_kind": "classification",
+            "window_start": "2026-12-14T00:00:00Z",
+            "window_end": "2026-12-15T00:00:00Z",
+            "labels_as_of": "2026-12-16T00:00:00Z",
+            "current_features": baseline_features,
+        },
+    )
+    assert investigation["status"] == "degraded", investigation
+    _, retraining = request(
+        base, api_key, "POST", "/api/v1/lifecycle/retraining/authorize", {
+            "request_id": "compose-retraining-request",
+            "model_id": "risk", "model_version": "1",
+            "investigation_id": "compose-degraded-investigation",
+            "policy_id": "compose-acceptance", "policy_version": "1",
+            "enabled": True, "min_labeled_samples": 4, "cooldown_seconds": 0,
+        },
+    )
+    assert retraining["status"] == "eligible_for_approval", retraining
+    request(
+        base, api_key, "POST",
+        "/api/v1/lifecycle/retraining/compose-retraining-request/approve",
+        {"reason": "clean Compose acceptance: approve persisted degraded evidence"},
+    )
 
     artifact_digests = {}
     for version, content in (
