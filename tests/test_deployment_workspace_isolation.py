@@ -203,3 +203,33 @@ def test_legacy_shared_controller_migration_copies_only_selected_workspace(tmp_p
     assert legacy.artifact_digest(workspace_a_key, "v1") == digest_a
     assert legacy.artifact_digest(workspace_b_key, "v1") is not None
     legacy.close()
+
+
+
+def test_legacy_workspace_migration_fails_closed_on_corrupt_artifact(tmp_path):
+    import hashlib
+
+    legacy_root = tmp_path / "legacy-controller"
+    legacy = DeploymentController(legacy_root)
+    model_key = (
+        hashlib.sha256(b"workspace-a").hexdigest()[:16] + "-"
+        + hashlib.sha256(b"risk").hexdigest()[:24]
+    )
+    artifact = tmp_path / "artifact.bin"
+    artifact.write_bytes(b"expected")
+    legacy.register_artifact(model_key, "v1", artifact)
+    row = legacy.db.execute(
+        "SELECT path FROM artifacts WHERE model_id=? AND version=?", (model_key, "v1"),
+    ).fetchone()
+    legacy._artifact_path(row["path"]).write_bytes(b"tampered")
+
+    target = tmp_path / "isolated-workspace"
+    try:
+        with pytest.raises(DeploymentError, match="missing or corrupt"):
+            migrate_legacy_workspace_model(legacy_root, target, model_key)
+        assert not target.exists()
+        assert legacy.db.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE model_id=?", (model_key,),
+        ).fetchone()[0] == 1
+    finally:
+        legacy.close()
