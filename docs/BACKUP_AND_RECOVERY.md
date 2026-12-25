@@ -1,6 +1,6 @@
 # Backup, restore and recovery runbook
 
-**Status:** The event store and lifecycle ledger each expose an integrity-checked atomic SQLite backup primitive, with functional restore tests. The two databases must be backed up and restored as a coordinated application snapshot while writes are quiesced. Scheduled/off-host backup, automated restore orchestration, PostgreSQL recovery, and measured RPO/RTO are not yet implemented or qualified. Do not treat this document as a production disaster-recovery
+**Status:** The event store and lifecycle ledger each expose an integrity-checked atomic SQLite backup primitive, with functional restore tests. Deployment state adds a third backup component: the complete deployment root, including the default controller database, every hashed per-workspace controller database, and every immutable artifact tree. All three components must be backed up and restored as one coordinated application snapshot while API and worker writes are quiesced. Scheduled/off-host backup, automated restore orchestration, PostgreSQL recovery, and measured RPO/RTO are not yet implemented or qualified. Do not treat this document as a production disaster-recovery
 certification.
 
 ## Supported primitive
@@ -20,8 +20,12 @@ not crash-injection or operational recovery drills.
 1. Stop API and worker writers to obtain a coordinated snapshot across both databases.
    Do not copy live SQLite databases with ordinary file copy.
 2. Call `SQLiteEventStore.backup_to(...)` for the configured `MODELGUARD_DATABASE`
-   and `LifecycleLedger.backup_to(...)` for the sibling `.lifecycle` database. Keep the
-   two backup artifacts together under one manifest and timestamp.
+   and `LifecycleLedger.backup_to(...)` for the sibling `.lifecycle` database. Also
+   preserve the complete `MODELGUARD_DEPLOYMENT_ROOT` tree (or its documented default
+   sibling directory), including `deployments.sqlite3`, the `artifacts/` tree, and all
+   `workspaces/<sha256(workspace_id)>/` subdirectories. Deployment pointers and audit
+   records refer to artifacts in that tree; a database-only deployment backup is not
+   restorable. Keep all components together under one manifest and timestamp.
 3. Create copies on a separate filesystem or host. Encrypt them at rest and restrict
    access to the ModelGuard service/operator identity.
 4. Preserve a dated manifest containing the ModelGuard version, schema version, backup
@@ -32,8 +36,10 @@ not crash-injection or operational recovery drills.
 6. Restore both selected backups to a new path, then verify:
    - `PRAGMA integrity_check` returns exactly `ok`;
    - `PRAGMA foreign_key_check` returns no rows;
-   - the application opens both restored databases and the event-store and lifecycle audit
-     verifiers report `valid: true`;
+   - the application opens the restored event store, lifecycle ledger and every
+     workspace deployment controller; event-store/lifecycle audit verifiers report
+     `valid: true`, and every artifact referenced by a deployment pointer/approval is
+     present and passes its recorded SHA-256 check;
    - expected workspace/model counts and a known prediction/label sample are present;
    - API authentication and workspace-scoped reads work in an isolated test instance.
 7. Only after verification, point the service at the restored database and restart it.
@@ -50,7 +56,7 @@ PRAGMA foreign_key_check;
 
 ## Required qualification before production
 
-- Automated scheduled backups with failure alerts.
+- Automated scheduled backups with failure alerts and a manifest covering event store, lifecycle ledger, every workspace deployment database and all artifact bytes.
 - Encrypted, off-host copies and tested key recovery.
 - Retention/rotation for backup artifacts and protection against ransomware deletion.
 - Crash-injection tests during writes and during backup replacement.
