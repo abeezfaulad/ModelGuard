@@ -1,0 +1,53 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from modelguard.api import create_app
+from modelguard.deployment import DeploymentError
+
+
+API_KEY = "workspace-deployment-isolation-test-key-32-characters"
+
+
+def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
+    app = create_app(str(tmp_path / "workspace-deployment.db"), api_key=API_KEY)
+    with TestClient(app):
+        workspace_a = app.state.deployment_controller_for("workspace-a")
+        workspace_b = app.state.deployment_controller_for("workspace-b")
+
+        digest = workspace_a.register_artifact_bytes(
+            "risk", "candidate", b"workspace-a-artifact",
+        )
+        assert len(digest) == 64
+        assert workspace_a.current("risk") is None
+        assert workspace_b.current("risk") is None
+        assert workspace_a.db.execute(
+            "SELECT COUNT(*) FROM artifacts"
+        ).fetchone()[0] == 1
+        assert workspace_b.db.execute(
+            "SELECT COUNT(*) FROM artifacts"
+        ).fetchone()[0] == 0
+        assert workspace_a.root != workspace_b.root
+        assert workspace_a.root.parent == workspace_b.root.parent
+
+        workspace_a.record_candidate_validation_result(
+            "risk", "candidate", status="approved", reasons=(),
+            comparisons={}, validated_by="workspace-a-operator",
+        )
+        workspace_a.record_canary(
+            "risk", "candidate", deployment_id="workspace-a-canary",
+            checked_by="workspace-a-operator", requests=20, errors=0,
+            p95_latency_ms=40, regression=0, minimum_requests=10,
+            maximum_error_rate=0.05, maximum_p95_latency_ms=200,
+            maximum_regression=0.05,
+        )
+        approval_id = workspace_a.approve_candidate(
+            "risk", "candidate", canary_deployment_id="workspace-a-canary",
+            approved_by="workspace-a-operator", reason="workspace A approval",
+        )
+        with pytest.raises(DeploymentError):
+            workspace_b.promote("risk", "candidate", approval_id=approval_id)
+        promoted = workspace_a.promote(
+            "risk", "candidate", approval_id=approval_id,
+        )
+        assert promoted["current_version"] == "candidate"
+        assert workspace_b.current("risk") is None
