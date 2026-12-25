@@ -641,6 +641,19 @@ def test_candidate_validation_requires_explicit_temporal_and_family_policy(tmp_p
     assert "multiple_testing_family_id" in missing_family.json()["detail"]
 
 
+    boolean_confidence = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "confidence": True},
+    )
+    assert boolean_confidence.status_code == 422
+
+    boolean_resamples = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "bootstrap_resamples": True},
+    )
+    assert boolean_resamples.status_code == 422
+
+
 def test_candidate_validation_uses_ordered_paired_block_bootstrap_and_family_adjustment(
     tmp_path, monkeypatch,
 ):
