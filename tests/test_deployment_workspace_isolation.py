@@ -42,7 +42,7 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
             "SELECT path FROM artifacts WHERE model_id=? AND version=?",
             ("risk", "candidate"),
         ).fetchone()[0]
-        assert stat.S_IMODE(Path(artifact_path).stat().st_mode) == 0o600
+        assert stat.S_IMODE(workspace_a._artifact_path(artifact_path).stat().st_mode) == 0o600
 
         workspace_a.record_verified_candidate_validation(
             "risk", "candidate", status="approved", reasons=(),
