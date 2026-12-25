@@ -84,7 +84,9 @@ def compare_paired_block_bootstrap(
     count = len(baseline)
     if block_length > count:
         raise ValueError("block_length cannot exceed the paired sample count")
-    if resamples * count > 20_000_000:
+    blocks_per_sample = ceil(count / block_length)
+    actual_draws = blocks_per_sample * block_length
+    if resamples * actual_draws > 20_000_000:
         raise ValueError("bootstrap workload exceeds the 20 million draw safety limit")
     differences = [new - old for old, new in zip(baseline, candidate, strict=True)]
     if any(not isfinite(value) for value in differences):
@@ -93,7 +95,6 @@ def compare_paired_block_bootstrap(
     baseline_mean = _mean(baseline)
     candidate_mean = _mean(candidate)
     rng = Random(seed)
-    blocks_per_sample = ceil(count / block_length)
     samples: list[float] = []
     for _ in range(resamples):
         drawn: list[float] = []
