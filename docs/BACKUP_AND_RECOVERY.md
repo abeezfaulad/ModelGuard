@@ -33,7 +33,7 @@ not crash-injection or operational recovery drills.
    include API keys, bearer tokens or feature payloads in the manifest.
 5. Before restore, preserve the failed database as read-only evidence. Never overwrite
    the only available copy.
-6. Restore the event store and lifecycle ledger to their selected new paths. Restore the deployment root at the same absolute path recorded in its controller database: current artifact rows store absolute artifact paths, so relocating `MODELGUARD_DEPLOYMENT_ROOT` is not supported without a separately verified path-rewrite migration. Then verify:
+6. Restore the event store and lifecycle ledger to their selected paths and restore the complete deployment root. New controller databases store artifact paths relative to the deployment root and can be relocated with the full artifact tree. For a legacy database that still stores absolute paths, first open it once at its original root so startup migrates in-root paths to relative form; direct relocation of an unmigrated legacy backup is not supported. Then verify:
    - `PRAGMA integrity_check` returns exactly `ok`;
    - `PRAGMA foreign_key_check` returns no rows;
    - the application opens the restored event store, lifecycle ledger and every
@@ -61,7 +61,7 @@ PRAGMA foreign_key_check;
 - Encrypted, off-host copies and tested key recovery.
 - Retention/rotation for backup artifacts and protection against ransomware deletion.
 - Crash-injection tests during writes and during backup replacement.
-- Restore drills from both recent and older backups, including schema migrations and deployment-root relocation/path-rewrite qualification.
+- Restore drills from both recent and older backups, including schema migrations, legacy absolute-path migration, deployment-root relocation and clean-host verification.
 - Concurrent writer/backup testing and disk-full/permission-failure testing.
 - Documented and measured recovery point objective (RPO) and recovery time objective
   (RTO), including the maximum accepted loss window.
