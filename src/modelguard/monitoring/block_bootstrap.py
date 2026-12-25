@@ -71,8 +71,8 @@ def compare_paired_block_bootstrap(
     confidence = float(confidence)
     if not isfinite(confidence) or not 0.5 <= confidence <= 0.999:
         raise ValueError("confidence must be a finite number between 0.5 and 0.999")
-    if type(block_length) is not int or block_length < 2:
-        raise ValueError("block_length must be an integer of at least two")
+    if type(block_length) is not int or block_length < 1:
+        raise ValueError("block_length must be a positive integer")
     if type(resamples) is not int or not 200 <= resamples <= 100000:
         raise ValueError("resamples must be an integer between 200 and 100000")
     if type(seed) is not int:
