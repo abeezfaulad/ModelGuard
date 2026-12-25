@@ -31,9 +31,10 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
         assert workspace_a.root != workspace_b.root
         assert workspace_a.root.parent == workspace_b.root.parent
 
-        workspace_a.record_candidate_validation_result(
+        workspace_a.record_verified_candidate_validation(
             "risk", "candidate", status="approved", reasons=(),
-            comparisons={}, validated_by="workspace-a-operator",
+            comparisons={}, evidence_refs=("incumbent-run", "candidate-run"),
+            validated_by="workspace-a-operator",
         )
         workspace_a.record_canary(
             "risk", "candidate", deployment_id="workspace-a-canary",
