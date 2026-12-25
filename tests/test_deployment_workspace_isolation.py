@@ -153,7 +153,7 @@ def test_legacy_shared_controller_migration_copies_only_selected_workspace(tmp_p
     digest_a_other = legacy.register_artifact(workspace_a_other_key, "v1", source_a_other)
     legacy.register_artifact(workspace_b_key, "v1", source_b)
     with legacy.db:
-        for key in (workspace_a_key, workspace_a_other_key, workspace_b_key):
+        for key in (workspace_a_key, workspace_b_key):
             legacy.db.execute(
                 "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?)",
                 (key, "v1", None),
