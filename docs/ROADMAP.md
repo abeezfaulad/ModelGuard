@@ -71,12 +71,12 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [ ] MFA enforcement/step-up claims, SAML/SCIM, multi-issuer trust, distributed ingress abuse controls and production secret-manager integration.
 
 ## Stage 6 — Release qualification
-- [ ] End-to-end reliability experiment across the complete deployed workflow, including external evaluator/telemetry agents and recovery from operational faults.
-- [x] Adversarial workspace, concurrency, audit-chain, atomic investigation failure-injection, and functional backup/restore regression tests (not a full disaster-recovery drill).
-- [ ] Broader failure injection, resource-limit tests, and coordinated recovery qualification with measured RPO/RTO; current atomic investigation failure injection and functional backup/restore tests are narrower.
-- [ ] Independent security and dependency review.
+- [ ] Pass the live clean-Compose lifecycle acceptance journey, including external evaluator/telemetry signing, investigation, retraining authorization, candidate promotion, rollback and audit verification. CI now runs this journey; exact-head qualification is pending.
+- [x] Adversarial workspace, artifact path/tamper, local file-permission, concurrency, audit-chain, webhook SSRF/secret-redaction, backup symlink/tamper and atomic failure-cleanup regression tests.
+- [ ] Finish clean-host coordinated recovery, crash/disk-full/resource-limit drills, off-host/key recovery and production RPO/RTO qualification. A coordinated bundle/restore primitive now covers event store, lifecycle ledger, workspace deployment DBs and artifacts; tests record an injected 10-second RPO window and measured local RTO.
+- [ ] Complete the internal adversarial security qualification and obtain independent external security review. Exact-head strict pip-audit is in CI; see docs/SECURITY_QUALIFICATION.md for verified controls and remaining gaps.
 - [x] Clean Docker Compose installation and API/console health smoke test in CI.
-- [ ] Upgrade-path, off-host backup, coordinated restore automation, and independent release-readiness report.
+- [ ] Run all legacy workspace/model migrations and clean-host restore; qualify off-host backup/key recovery and publish the exact-head release-readiness report.
 
 ## Stage 7 — Advanced
 - [ ] Text/embedding and multimodal monitoring.
