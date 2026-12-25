@@ -81,7 +81,7 @@ def _ingest_window(
             "event_id": f"{tag}-event-{index}",
             "model_id": "risk", "model_version": version,
             "prediction_id": f"{tag}-prediction-{index}",
-            "occurred_at": f"{start_day}T10:{index:02d}:00Z",
+            "occurred_at": f"{start_day}T{index // 3600:02d}:{(index // 60) % 60:02d}:{index % 60:02d}Z",
             "prediction": prediction,
         }
         if bound:
@@ -91,7 +91,7 @@ def _ingest_window(
         assert client.post("/api/v1/predictions", json=event, headers=headers).status_code == 200
         assert client.post("/api/v1/labels", json={
             "model_id": "risk", "prediction_id": event["prediction_id"],
-            "label": label, "observed_at": f"{end_day}T10:{index:02d}:00Z",
+            "label": label, "observed_at": f"{end_day}T{index // 3600:02d}:{(index // 60) % 60:02d}:{index % 60:02d}Z",
         }, headers=headers).status_code == 200
 
 
