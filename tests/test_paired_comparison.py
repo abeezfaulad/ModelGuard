@@ -34,3 +34,13 @@ def test_paired_bootstrap_rejects_invalid_pairs_and_workload():
         compare_paired_accuracy([1, True], [1, 0])
     with pytest.raises(ValueError, match="non-negative"):
         compare_paired_mae([0.2, -0.1], [0.1, 0.1])
+
+
+
+def test_paired_bootstrap_rejects_boolean_confidence_and_excessive_workload():
+    with pytest.raises(ValueError, match="confidence"):
+        compare_paired_accuracy([1, 0], [1, 1], confidence=True)
+    with pytest.raises(ValueError, match="workload"):
+        compare_paired_accuracy(
+            [1] * 201, [1] * 201, resamples=100000,
+        )
