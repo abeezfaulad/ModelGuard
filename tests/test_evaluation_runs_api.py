@@ -603,3 +603,63 @@ def test_attested_historical_comparison_rejects_different_cohorts(tmp_path, monk
     assert response.json()["status"] == "incomparable"
     assert response.json()["degradation_supported"] is None
     assert response.json()["reason"] == "attested_population_artifact_or_evaluator_identity_differs"
+
+
+def test_candidate_validation_is_inconclusive_when_paired_interval_crosses_tolerance(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path / "paired-candidate-uncertainty.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    contract_fingerprint = _setup(client, headers)
+    members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    _upload_model_artifact(client, headers, "incumbent")
+    _upload_model_artifact(client, headers, "candidate")
+    _ingest_window(
+        client, headers, version="incumbent",
+        cohort_member_fingerprints=members,
+    )
+    _ingest_window(
+        client, headers, version="candidate",
+        predictions=[(1, 1), (0, 0), (1, 0), (1, 0)],
+        cohort_member_fingerprints=members,
+    )
+    incumbent_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract_fingerprint,
+        run_id="uncertain-incumbent", version="incumbent",
+        cohort_members=members, monkeypatch=monkeypatch,
+    )
+    candidate_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract_fingerprint,
+        run_id="uncertain-candidate", version="candidate",
+        cohort_members=members, monkeypatch=monkeypatch,
+    )
+    assert _create_run(
+        client, headers, "uncertain-incumbent",
+        execution_attestation=incumbent_attestation,
+    ).status_code == 201
+    assert _create_run(
+        client, headers, "uncertain-candidate", version="candidate",
+        execution_attestation=candidate_attestation,
+    ).status_code == 201
+
+    validated = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={
+            "candidate_id": "risk-v2-uncertain", "model_id": "risk",
+            "incumbent_run_id": "uncertain-incumbent",
+            "candidate_run_id": "uncertain-candidate",
+            "constraints": {"accuracy": {"minimum": 0.4, "max_regression": 0.3}},
+            "minimum_sample_size": 4, "confidence": 0.95,
+            "bootstrap_resamples": 1000,
+        },
+    )
+    assert validated.status_code == 201, validated.text
+    assert validated.json()["status"] == "inconclusive"
+    assert (
+        "statistical_uncertainty_overlaps_regression_tolerance:accuracy"
+        in validated.json()["reasons"]
+    )
+    comparison = validated.json()["comparisons"]["accuracy"]
+    assert comparison["confidence_lower"] < -0.3
+    assert comparison["confidence_upper"] >= -0.3
+    assert comparison["paired_sample_count"] == 4
