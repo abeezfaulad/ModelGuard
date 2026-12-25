@@ -22,9 +22,6 @@ def _fixture(tmp_path):
     lifecycle_path = tmp_path / "modelguard.sqlite3.lifecycle"
     deployment_root = tmp_path / "deployments"
     event_store = SQLiteEventStore(event_path)
-    event_store.create_workspace(
-        workspace_id="default", name="Default", created_at="2026-12-25T00:00:00Z",
-    )
     ledger = LifecycleLedger(lifecycle_path)
     ledger.record_canary(
         deployment_id="canary-1", workspace_id="default", model_id="risk",
