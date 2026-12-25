@@ -75,8 +75,8 @@ jobs:
           git checkout --detach FETCH_HEAD
       - name: Validate Compose configuration
         run: |
-          printf 'MODELGUARD_API_KEY=%s\\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" > .env
-          printf 'MODELGUARD_CONSOLE_PORT=3000\\n' >> .env
+          printf 'MODELGUARD_API_KEY=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" > .env
+          printf 'MODELGUARD_CONSOLE_PORT=3000\n' >> .env
           docker compose config --quiet
       - name: Build and start clean self-hosted stack
         run: docker compose up --build -d
