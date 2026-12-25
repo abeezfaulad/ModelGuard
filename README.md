@@ -31,11 +31,11 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | API | Optional FastAPI registry, ingestion, historical performance, drift, operations, policy-backed investigations and audit verification |
 | SDK | Standard-library synchronous Python client |
 | Decisions | Evidence-aware conservative intervention policy |
-| Candidate gate | Immutable server-recomputed evaluation runs, trusted Ed25519 attestations bound to exact model artifact digests, contract/cohort comparability and independent sample sufficiency |
+| Candidate gate | Trusted artifact-bound evaluation runs, exact cohort pairing, independent or ordered-block bootstrap uncertainty, and predeclared Bonferroni family adjustment |
 | Retraining | Persisted investigation evidence, contract-bound authorization and approval-time revalidation |
 | Canary gate | Workspace-trusted Ed25519 telemetry attestations bound to the exact artifact digest and telemetry window |
 | Local deployment | Size-limited artifact upload, immutable SHA-256 storage, one-use approval, explicit local pointer promotion, audit history and exact checksum-verified rollback |
-| CI | Python 3.10–3.12 test, compile and lint matrix |
+| CI | Python 3.12–3.14 test, compile and lint matrix plus strict dependency audit |
 
 Statistical outputs are measurements, not universal thresholds. The KS implementation returns the statistic only; it does not claim a p-value. PSI thresholds must be configured for the application and validated against its operating conditions.
 
@@ -43,7 +43,7 @@ The deployment controller is a **single-host local artifact pointer**, not a ser
 
 ## Quick start: core library
 
-Python 3.10 or newer:
+Python 3.12 or newer:
 
 ```bash
 python -m venv .venv
@@ -224,5 +224,7 @@ choose an evaluation window and positive label appropriate to their task.
 
 A starter Next.js console and Docker Compose profile are included for a single-host
 SQLite deployment. See [the installation and qualification guide](docs/SELF_HOSTED_DOCKER.md).
-The console uses the authenticated registry and security-audit APIs; it does not yet
-provide the full investigation, model-training or deployment-operator experience.
+The console provides authenticated registry, monitoring/investigation, evaluation,
+retraining authorization, candidate validation, artifact registration, signed canary,
+explicit approval, local pointer promotion, audit inspection and rollback workflows.
+It does not execute model training or control live inference traffic.

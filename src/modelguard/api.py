@@ -9,6 +9,7 @@ import hashlib
 import time
 import tempfile
 import shutil
+import threading
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -34,6 +35,7 @@ from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
 from modelguard.deployment import DeploymentController, DeploymentError
 from modelguard.evaluation import assess_window_contract_comparability
+from modelguard.monitoring.block_bootstrap import compare_paired_block_bootstrap
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
@@ -236,6 +238,12 @@ class CandidateValidationIn(BaseModel):
     baseline_sample_size: int | None = Field(default=None, ge=0)
     candidate_sample_size: int | None = Field(default=None, ge=0)
     minimum_sample_size: int = Field(default=30, ge=1)
+    confidence: float = Field(default=0.95, ge=0.5, le=0.999, strict=True)
+    bootstrap_resamples: int = Field(default=2000, ge=200, le=100000, strict=True)
+    temporal_policy: str = Field(default="independent_pairs", min_length=1, max_length=40, strict=True)
+    block_length: int | None = Field(default=None, ge=2, le=100000, strict=True)
+    multiple_testing_family_id: str | None = Field(default=None, min_length=1, max_length=200, strict=True)
+    multiple_testing_family_size: int = Field(default=1, ge=1, le=20, strict=True)
 
 
 class CanaryTelemetryAttestationIn(BaseModel):
@@ -363,6 +371,21 @@ def create_app(
         else:
             deployment_root = f"{database}.deployments"
     deployment_controller = DeploymentController(deployment_root)
+    deployment_controllers = {"default": deployment_controller}
+    deployment_controllers_lock = threading.RLock()
+
+    def deployment_controller_for(workspace_id: str) -> DeploymentController:
+        # Physically isolate artifacts, approvals, canaries, pointers and audit
+        # databases by workspace. Hash opaque IDs before using them in filesystem paths.
+        with deployment_controllers_lock:
+            controller = deployment_controllers.get(workspace_id)
+            if controller is None:
+                workspace_digest = hashlib.sha256(workspace_id.encode("utf-8")).hexdigest()
+                controller = DeploymentController(
+                    os.path.join(deployment_root, "workspaces", workspace_digest)
+                )
+                deployment_controllers[workspace_id] = controller
+            return controller
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
     # accepted from an authorization request. Change its version when changing values.
     retraining_policy = RetrainingPolicy(
@@ -383,7 +406,9 @@ def create_app(
         yield
         lifecycle_ledger.close()
         notification_service.close()
-        deployment_controller.close()
+        with deployment_controllers_lock:
+            for controller in deployment_controllers.values():
+                controller.close()
         if deployment_temp_root is not None:
             shutil.rmtree(deployment_temp_root, ignore_errors=True)
         store.close()
@@ -393,6 +418,7 @@ def create_app(
     app.state.lifecycle_ledger = lifecycle_ledger
     app.state.notification_service = notification_service
     app.state.deployment_controller = deployment_controller
+    app.state.deployment_controller_for = deployment_controller_for
 
     def deployment_model_key(selected_workspace: str, selected_model: str) -> str:
         workspace_digest = hashlib.sha256(selected_workspace.encode("utf-8")).hexdigest()[:16]
@@ -767,8 +793,9 @@ def create_app(
                     cohort_json.encode("utf-8")
                 ).hexdigest()
             scoped_model_key = deployment_model_key(principal.workspace_id, model_id)
+            controller = deployment_controller_for(principal.workspace_id)
             try:
-                artifact_digest = deployment_controller.artifact_digest(
+                artifact_digest = controller.artifact_digest(
                     scoped_model_key, payload.model_version,
                 )
                 model_artifact_sha256 = (
@@ -2313,6 +2340,14 @@ def create_app(
             model_id=payload.model_id,
         )
         try:
+            if payload.temporal_policy not in {"independent_pairs", "ordered_blocks"}:
+                raise ValueError("temporal_policy must be independent_pairs or ordered_blocks")
+            if payload.temporal_policy == "ordered_blocks" and payload.block_length is None:
+                raise ValueError("ordered_blocks requires an explicit block_length")
+            if payload.temporal_policy == "independent_pairs" and payload.block_length is not None:
+                raise ValueError("block_length is only valid with ordered_blocks")
+            if payload.multiple_testing_family_size > 1 and not payload.multiple_testing_family_id:
+                raise ValueError("multiple_testing_family_id is required when family_size exceeds one")
             constraints = {
                 name: MetricConstraint(**rule)
                 for name, rule in payload.constraints.items()
@@ -2366,6 +2401,215 @@ def create_app(
                         minimum_sample_size=payload.minimum_sample_size,
                         baseline_sample_size=incumbent_run["sample_count"],
                     )
+                    expected_direction = incumbent_run["metric_name"] == "accuracy"
+                    if (incumbent_run["metric_name"] in {"accuracy", "mae"}
+                            and constraints[incumbent_run["metric_name"]].higher_is_better is not expected_direction):
+                        result = ValidationResult(
+                            "inconclusive", ("metric_direction_policy_mismatch",), result.comparisons,
+                        )
+                    if (result.status == "approved"
+                            and incumbent_run["execution_attestation_verified"] is True
+                            and candidate_run["execution_attestation_verified"] is True
+                            and incumbent_run["cohort_identity_verified"] is True
+                            and candidate_run["cohort_identity_verified"] is True
+                            and incumbent_run["model_artifact_sha256"] is not None
+                            and candidate_run["model_artifact_sha256"] is not None):
+                        baseline_events = store.prediction_window(
+                            model_id=payload.model_id,
+                            model_version=incumbent_run["model_version"],
+                            start=incumbent_run["window_start"],
+                            end=incumbent_run["window_end"],
+                            labels_as_of=incumbent_run["labels_as_of"],
+                        )
+                        candidate_events = store.prediction_window(
+                            model_id=payload.model_id,
+                            model_version=candidate_run["model_version"],
+                            start=candidate_run["window_start"],
+                            end=candidate_run["window_end"],
+                            labels_as_of=candidate_run["labels_as_of"],
+                        )
+                        def index_members(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
+                            indexed: dict[str, dict[str, Any]] = {}
+                            for event in events:
+                                if event.get("label") is None:
+                                    continue
+                                member = event.get("cohort_member_fingerprint")
+                                if (
+                                    not isinstance(member, str)
+                                    or re.fullmatch(r"sha256:[0-9a-f]{64}", member) is None
+                                    or member in indexed
+                                ):
+                                    return None
+                                indexed[member] = event
+                            return indexed
+
+                        baseline_by_member = index_members(baseline_events)
+                        candidate_by_member = index_members(candidate_events)
+                        if (
+                            baseline_by_member is None or candidate_by_member is None
+                            or not baseline_by_member
+                            or set(baseline_by_member) != set(candidate_by_member)
+                            or len(baseline_by_member) != incumbent_run["sample_count"]
+                            or len(candidate_by_member) != candidate_run["sample_count"]
+                        ):
+                            result = ValidationResult(
+                                "inconclusive",
+                                ("paired_cohort_members_missing_duplicated_mismatched_or_count_inconsistent",),
+                                result.comparisons,
+                            )
+                        else:
+                            def event_instant(event: dict[str, Any]) -> datetime:
+                                parsed = datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00"))
+                                if parsed.tzinfo is None:
+                                    raise ValueError("paired event timestamps must be timezone-aware")
+                                return parsed.astimezone(timezone.utc)
+
+                            baseline_order = sorted(
+                                baseline_by_member,
+                                key=lambda member: (event_instant(baseline_by_member[member]), member),
+                            )
+                            candidate_order = sorted(
+                                candidate_by_member,
+                                key=lambda member: (event_instant(candidate_by_member[member]), member),
+                            )
+                            same_member_times = all(
+                                event_instant(baseline_by_member[member])
+                                == event_instant(candidate_by_member[member])
+                                for member in baseline_order
+                            )
+                            if baseline_order != candidate_order or not same_member_times:
+                                result = ValidationResult(
+                                    "inconclusive", ("paired_temporal_order_or_timestamp_mismatch",),
+                                    result.comparisons,
+                                )
+                            else:
+                                metric_name = incumbent_run["metric_name"]
+                                baseline_values = []
+                                candidate_values = []
+                                invalid_reason = None
+                                for member in baseline_order:
+                                    baseline_event = baseline_by_member[member]
+                                    candidate_event = candidate_by_member[member]
+                                    old_label = baseline_event["label"]
+                                    new_label = candidate_event["label"]
+                                    if type(old_label) is not type(new_label) or old_label != new_label:
+                                        invalid_reason = "paired_ground_truth_label_mismatch"
+                                        break
+
+                                    if metric_name == "accuracy":
+                                        old_prediction = baseline_event["prediction"]
+                                        new_prediction = candidate_event["prediction"]
+                                        scalar_types = (str, int, float, bool)
+                                        if (
+                                            type(old_prediction) not in scalar_types
+                                            or type(new_prediction) not in scalar_types
+                                            or type(old_prediction) is not type(old_label)
+                                            or type(new_prediction) is not type(new_label)
+                                            or (isinstance(old_prediction, float) and not isfinite(old_prediction))
+                                            or (isinstance(new_prediction, float) and not isfinite(new_prediction))
+                                        ):
+                                            invalid_reason = "paired_classification_values_invalid"
+                                            break
+                                        baseline_values.append(float(old_prediction == old_label))
+                                        candidate_values.append(float(new_prediction == new_label))
+                                    elif metric_name == "mae":
+                                        raw_values = (
+                                            baseline_event["prediction"], old_label,
+                                            candidate_event["prediction"], new_label,
+                                        )
+                                        if any(
+                                            isinstance(value, bool) or not isinstance(value, (int, float))
+                                            for value in raw_values
+                                        ):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        try:
+                                            old_prediction, old_label_value, new_prediction, new_label_value = (
+                                                float(value) for value in raw_values
+                                            )
+                                        except (OverflowError, TypeError, ValueError):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        if any(not isfinite(value) for value in (
+                                            old_prediction, old_label_value, new_prediction, new_label_value,
+                                        )):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        old_error = abs(old_prediction - old_label_value)
+                                        new_error = abs(new_prediction - new_label_value)
+                                        if not isfinite(old_error) or not isfinite(new_error):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        baseline_values.append(old_error)
+                                        candidate_values.append(new_error)
+                                    else:
+                                        raise ValueError(
+                                            "paired uncertainty supports only accuracy and mae evaluation runs"
+                                        )
+
+                                if invalid_reason is not None:
+                                    result = ValidationResult(
+                                        "inconclusive", (invalid_reason,), result.comparisons,
+                                    )
+                                elif result.status == "approved":
+                                    effective_confidence = (
+                                        1 - (1 - payload.confidence) / payload.multiple_testing_family_size
+                                    )
+                                    if effective_confidence > 0.999:
+                                        raise ValueError(
+                                            "multiple-testing correction exceeds supported confidence"
+                                        )
+                                    block_length = payload.block_length or 1
+                                    seed = int.from_bytes(
+                                        hashlib.sha256(
+                                            (payload.incumbent_run_id + "\0" + payload.candidate_run_id).encode()
+                                        ).digest()[:8],
+                                        "big",
+                                    )
+                                    paired = compare_paired_block_bootstrap(
+                                        baseline_values, candidate_values, block_length=block_length,
+                                        confidence=effective_confidence,
+                                        resamples=payload.bootstrap_resamples, seed=seed,
+                                    )
+                                    tolerance = constraints[metric_name].max_regression
+                                    confirmed = (
+                                        paired.upper < -tolerance if metric_name == "accuracy"
+                                        else paired.lower > tolerance
+                                    )
+                                    uncertain = (
+                                        paired.lower < -tolerance <= paired.upper if metric_name == "accuracy"
+                                        else paired.lower <= tolerance < paired.upper
+                                    )
+                                    comparisons = {
+                                        key: dict(value) for key, value in result.comparisons.items()
+                                    }
+                                    comparisons.setdefault(metric_name, {}).update({
+                                        "paired_difference": paired.difference,
+                                        "confidence_lower": paired.lower,
+                                        "confidence_upper": paired.upper,
+                                        "confidence": paired.confidence,
+                                        "paired_sample_count": float(paired.sample_count),
+                                        "bootstrap_resamples": float(paired.resamples),
+                                        "block_length": float(paired.block_length),
+                                        "multiple_testing_family_size": float(payload.multiple_testing_family_size),
+                                        "method": paired.method,
+                                    })
+                                    reasons = list(result.reasons)
+                                    if payload.multiple_testing_family_id:
+                                        reasons.append("multiple_testing_family:" + payload.multiple_testing_family_id)
+                                    if confirmed:
+                                        reasons.append("statistically_confirmed_regression:" + metric_name)
+                                        status = "rejected"
+                                    elif uncertain:
+                                        reasons.append(
+                                            "statistical_uncertainty_overlaps_regression_tolerance:" + metric_name
+                                        )
+                                        status = "inconclusive"
+                                    else:
+                                        status = result.status
+                                    result = ValidationResult(
+                                        status, tuple(dict.fromkeys(reasons)), comparisons,
+                                    )
             else:
                 if any(value is None for value in (
                     payload.incumbent_metrics, payload.candidate_metrics,
@@ -2442,7 +2686,8 @@ def create_app(
                     raise HTTPException(status_code=413, detail="artifact exceeds 256 MiB limit")
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="invalid content-length") from exc
-        fd, temporary_path = tempfile.mkstemp(prefix=".artifact-upload-", dir=deployment_controller.root)
+        controller = deployment_controller_for(principal.workspace_id)
+        fd, temporary_path = tempfile.mkstemp(prefix=".artifact-upload-", dir=controller.root)
         size = 0
         try:
             with os.fdopen(fd, "wb") as output:
@@ -2454,7 +2699,7 @@ def create_app(
             if size == 0:
                 raise HTTPException(status_code=422, detail="artifact body is empty")
             scoped_model = deployment_model_key(principal.workspace_id, model_id)
-            digest = deployment_controller.register_artifact(
+            digest = controller.register_artifact(
                 scoped_model, model_version, temporary_path,
                 config={"workspace_id": principal.workspace_id, "model_id": model_id},
             )
@@ -2481,6 +2726,7 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=payload.model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
             start = datetime.fromisoformat(payload.window_start.replace("Z", "+00:00"))
             end = datetime.fromisoformat(payload.window_end.replace("Z", "+00:00"))
@@ -2523,7 +2769,7 @@ def create_app(
                 "agent_image_digest": attestation.agent_image_digest,
             }
             scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
-            artifact_digest = deployment_controller.artifact_digest(scoped_model, payload.model_version)
+            artifact_digest = controller.artifact_digest(scoped_model, payload.model_version)
             if artifact_digest is None:
                 raise HTTPException(status_code=404, detail="candidate artifact is not registered")
             signed_fields["artifact_sha256"] = "sha256:" + artifact_digest
@@ -2544,7 +2790,7 @@ def create_app(
                 requests=payload.requests, errors=payload.errors,
                 p95_latency_ms=payload.p95_latency_ms, regression=payload.regression,
             )
-            deployment_result = deployment_controller.record_canary(
+            deployment_result = controller.record_canary(
                 scoped_model, payload.model_version,
                 deployment_id=deployment_object_key(principal.workspace_id, payload.deployment_id),
                 checked_by=principal.credential_id,
@@ -2587,6 +2833,7 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=payload.model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         validation = lifecycle_ledger.get_candidate_validation(
             payload.candidate_id, workspace_id=principal.workspace_id,
         )
@@ -2602,10 +2849,10 @@ def create_app(
         )
         scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
         try:
-            incumbent_artifact_digest = deployment_controller.artifact_digest(
+            incumbent_artifact_digest = controller.artifact_digest(
                 scoped_model, incumbent["model_version"],
             ) if incumbent is not None else None
-            candidate_artifact_digest = deployment_controller.artifact_digest(
+            candidate_artifact_digest = controller.artifact_digest(
                 scoped_model, payload.model_version,
             )
             incumbent_artifact_digest = (
@@ -2634,14 +2881,14 @@ def create_app(
         ):
             raise HTTPException(status_code=409, detail="trusted candidate evaluation evidence is not bound to the registered immutable artifacts")
         try:
-            deployment_controller.record_verified_candidate_validation(
+            controller.record_verified_candidate_validation(
                 scoped_model, payload.model_version, status="approved",
                 reasons=tuple(validation["reasons"]),
                 comparisons=validation["comparisons"],
                 evidence_refs=tuple(validation["evidence_refs"]),
                 validated_by=principal.credential_id,
             )
-            approval_id = deployment_controller.approve_candidate(
+            approval_id = controller.approve_candidate(
                 scoped_model, payload.model_version,
                 canary_deployment_id=deployment_object_key(
                     principal.workspace_id, payload.canary_deployment_id,
@@ -2667,8 +2914,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=payload.model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            result = deployment_controller.promote(
+            result = controller.promote(
                 deployment_model_key(principal.workspace_id, payload.model_id),
                 payload.model_version, approval_id=payload.approval_id,
             )
@@ -2691,8 +2939,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            result = deployment_controller.rollback(
+            result = controller.rollback(
                 deployment_model_key(principal.workspace_id, model_id),
                 approved_by=principal.credential_id, reason=payload.reason,
             )
@@ -2715,8 +2964,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
             model_id=model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            current = deployment_controller.current(
+            current = controller.current(
                 deployment_model_key(principal.workspace_id, model_id),
             )
         except DeploymentError as exc:
@@ -2741,8 +2991,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
             model_id=model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            events = deployment_controller.list_audit(
+            events = controller.list_audit(
                 deployment_model_key(principal.workspace_id, model_id), limit,
             )
         except (ValueError, DeploymentError) as exc:

@@ -46,7 +46,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
-- [ ] Complete paired candidate-vs-incumbent uncertainty qualification: trusted paired per-observation bootstrap exists in a separate draft branch but is not yet integrated into this release stack; temporal dependence/block-bootstrap policy and broad metric coverage remain open.
+- [x] Trusted same-cohort candidate-vs-incumbent accuracy/MAE qualification supports paired percentile bootstrap with explicit independent-pair or ordered circular-block policy and predeclared Bonferroni family size. Block length and family membership remain caller-declared; adaptive repeated looks, broader metric coverage and non-stationarity controls remain open.
 - [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
 - [x] Candidate validation with metric constraints and independent incumbent/candidate minimum-sample sufficiency; missing baseline sample counts fail closed, and passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
@@ -63,7 +63,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Operator workflows for outbound alert delivery, artifact management, signed canary evidence, explicit local approval, local artifact-pointer promotion and checksum-verified rollback. These do not orchestrate live serving traffic.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
-- [x] API-boundary workspace isolation for model registry and model-bound routes.
+- [x] API-boundary workspace isolation for model registry and model-bound routes, with physically separate deployment artifact, approval, canary, pointer and audit stores per workspace.
 - [x] Workspace-scoped append-only security audit events for workspace and credential lifecycle actions.
 - [x] SQLite-backed fixed-window request limits per credential and unauthenticated client IP.
 - [x] Optional OIDC RS256 access-token verification against configured HTTPS issuer, audience and JWKS.
@@ -71,12 +71,12 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [ ] MFA enforcement/step-up claims, SAML/SCIM, multi-issuer trust, distributed ingress abuse controls and production secret-manager integration.
 
 ## Stage 6 — Release qualification
-- [ ] End-to-end reliability experiment across the complete deployed workflow, including external evaluator/telemetry agents and recovery from operational faults.
-- [x] Adversarial workspace, concurrency, audit-chain, atomic investigation failure-injection, and functional backup/restore regression tests (not a full disaster-recovery drill).
-- [ ] Broader failure injection, resource-limit tests, and coordinated recovery qualification with measured RPO/RTO; current atomic investigation failure injection and functional backup/restore tests are narrower.
-- [ ] Independent security and dependency review.
+- [ ] Pass the live clean-Compose lifecycle acceptance journey, including external evaluator/telemetry signing, investigation, retraining authorization, candidate promotion, rollback and audit verification. CI now runs this journey; exact-head qualification is pending.
+- [x] Adversarial workspace, artifact path/tamper, local file-permission, concurrency, audit-chain, webhook SSRF/secret-redaction, backup symlink/tamper and atomic failure-cleanup regression tests.
+- [ ] Finish clean-host coordinated recovery, crash/disk-full/resource-limit drills, off-host/key recovery and production RPO/RTO qualification. A coordinated bundle/restore primitive now covers event store, lifecycle ledger, workspace deployment DBs and artifacts; tests record an injected 10-second RPO window and measured local RTO.
+- [ ] Complete the internal adversarial security qualification and obtain independent external security review. Exact-head strict pip-audit is in CI; see docs/SECURITY_QUALIFICATION.md for verified controls and remaining gaps.
 - [x] Clean Docker Compose installation and API/console health smoke test in CI.
-- [ ] Upgrade-path, off-host backup, coordinated restore automation, and independent release-readiness report.
+- [ ] Run all legacy workspace/model migrations and clean-host restore; qualify off-host backup/key recovery and publish the exact-head release-readiness report.
 
 ## Stage 7 — Advanced
 - [ ] Text/embedding and multimodal monitoring.

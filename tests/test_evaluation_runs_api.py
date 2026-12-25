@@ -432,11 +432,20 @@ def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path,
             "candidate_run_id": "attested-candidate",
             "constraints": {"accuracy": {"minimum": 0.7, "max_regression": 0.05}},
             "minimum_sample_size": 4,
+            "temporal_policy": "ordered_blocks",
+            "block_length": 2,
+            "multiple_testing_family_id": "release-candidate-family",
+            "multiple_testing_family_size": 2,
         },
     )
     assert validated.status_code == 201, validated.text
     assert validated.json()["status"] == "approved"
     assert validated.json()["deployment_authorized"] is False
+    comparison = validated.json()["comparisons"]["accuracy"]
+    assert comparison["block_length"] == 2.0
+    assert comparison["multiple_testing_family_size"] == 2.0
+    assert comparison["confidence"] == pytest.approx(0.975)
+    assert "multiple_testing_family:release-candidate-family" in validated.json()["reasons"]
 
 
 def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path, monkeypatch):
@@ -603,3 +612,104 @@ def test_attested_historical_comparison_rejects_different_cohorts(tmp_path, monk
     assert response.json()["status"] == "incomparable"
     assert response.json()["degradation_supported"] is None
     assert response.json()["reason"] == "attested_population_artifact_or_evaluator_identity_differs"
+
+
+def test_candidate_validation_requires_explicit_temporal_and_family_policy(tmp_path):
+    client = _client(tmp_path / "candidate-temporal-policy.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    base = {
+        "candidate_id": "risk-v2-policy", "model_id": "risk",
+        "incumbent_metrics": {"accuracy": 0.8},
+        "candidate_metrics": {"accuracy": 0.85},
+        "baseline_sample_size": 40, "candidate_sample_size": 40,
+        "constraints": {"accuracy": {"minimum": 0.7}},
+        "minimum_sample_size": 4,
+    }
+    missing_block = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "temporal_policy": "ordered_blocks"},
+    )
+    assert missing_block.status_code == 422
+    assert "explicit block_length" in missing_block.json()["detail"]
+
+    missing_family = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "multiple_testing_family_size": 2},
+    )
+    assert missing_family.status_code == 422
+    assert "multiple_testing_family_id" in missing_family.json()["detail"]
+
+
+    boolean_confidence = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "confidence": True},
+    )
+    assert boolean_confidence.status_code == 422
+
+    boolean_resamples = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "bootstrap_resamples": True},
+    )
+    assert boolean_resamples.status_code == 422
+
+
+def test_candidate_validation_uses_ordered_paired_block_bootstrap_and_family_adjustment(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path / "paired-block-candidate.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    contract_fingerprint = _setup(client, headers)
+    members = ["sha256:" + f"{index + 1:064x}" for index in range(4)]
+    _upload_model_artifact(client, headers, "incumbent")
+    _upload_model_artifact(client, headers, "candidate")
+    _ingest_window(client, headers, version="incumbent", cohort_member_fingerprints=members)
+    _ingest_window(
+        client, headers, version="candidate",
+        predictions=[(1, 1), (0, 0), (1, 0), (1, 0)],
+        cohort_member_fingerprints=members,
+    )
+    incumbent_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract_fingerprint,
+        run_id="block-incumbent", version="incumbent",
+        cohort_members=members, monkeypatch=monkeypatch,
+    )
+    candidate_attestation = _trusted_attestation(
+        client, contract_fingerprint=contract_fingerprint,
+        run_id="block-candidate", version="candidate",
+        cohort_members=members, monkeypatch=monkeypatch,
+    )
+    assert _create_run(
+        client, headers, "block-incumbent",
+        execution_attestation=incumbent_attestation,
+    ).status_code == 201
+    assert _create_run(
+        client, headers, "block-candidate", version="candidate",
+        execution_attestation=candidate_attestation,
+    ).status_code == 201
+
+    validated = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={
+            "candidate_id": "risk-v2-block", "model_id": "risk",
+            "incumbent_run_id": "block-incumbent",
+            "candidate_run_id": "block-candidate",
+            "constraints": {"accuracy": {"minimum": 0.4, "max_regression": 0.3}},
+            "minimum_sample_size": 4, "confidence": 0.95,
+            "bootstrap_resamples": 1000,
+            "temporal_policy": "ordered_blocks", "block_length": 2,
+            "multiple_testing_family_id": "candidate-release-v1",
+            "multiple_testing_family_size": 2,
+        },
+    )
+    assert validated.status_code == 201, validated.text
+    assert validated.json()["status"] == "inconclusive"
+    assert (
+        "statistical_uncertainty_overlaps_regression_tolerance:accuracy"
+        in validated.json()["reasons"]
+    )
+    comparison = validated.json()["comparisons"]["accuracy"]
+    assert comparison["method"] == "paired_circular_block_percentile_bootstrap"
+    assert comparison["block_length"] == 2
+    assert comparison["confidence"] == pytest.approx(0.975)
+    assert comparison["paired_sample_count"] == 4

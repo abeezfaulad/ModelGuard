@@ -30,6 +30,8 @@ class SQLiteEventStore:
     def __init__(self, database: str | Path = ":memory:") -> None:
         self._database_path = str(database)
         self._connection = sqlite3.connect(str(database), timeout=5.0, check_same_thread=False)
+        if self._database_path != ":memory:":
+            os.chmod(self._database_path, 0o600)
         self._connection.row_factory = sqlite3.Row
         self._lock = RLock()
         self._connection.execute("PRAGMA foreign_keys = ON")
