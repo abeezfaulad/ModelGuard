@@ -116,7 +116,11 @@ def _normalize_and_verify_deployment_databases(
 
 def verify_backup_bundle(bundle: str | Path) -> dict[str, Any]:
     root = Path(bundle).expanduser().resolve(strict=True)
+    # Reject symlinked entries before opening even the manifest.
+    tree_files = _safe_tree(root)
     manifest_path = root / "manifest.json"
+    if manifest_path not in tree_files:
+        raise BackupBundleError("backup manifest must be a regular file")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -136,7 +140,7 @@ def verify_backup_bundle(bundle: str | Path) -> dict[str, Any]:
         expected_by_path[relative.as_posix()] = item
     actual = {
         path.relative_to(root).as_posix()
-        for path in _safe_tree(root)
+        for path in tree_files
         if path != manifest_path
     }
     if actual != set(expected_by_path):
@@ -233,6 +237,7 @@ def restore_backup_bundle(bundle: str | Path, destination: str | Path) -> Path:
         shutil.copy2(source / "lifecycle-ledger.sqlite3", stage / "lifecycle-ledger.sqlite3")
         shutil.copytree(source / "deployments", stage / "deployments")
         shutil.copy2(source / "manifest.json", stage / "manifest.json")
+        verify_backup_bundle(stage)
         _integrity_check(stage / "event-store.sqlite3")
         _integrity_check(stage / "lifecycle-ledger.sqlite3")
         _normalize_and_verify_deployment_databases(stage / "deployments")
