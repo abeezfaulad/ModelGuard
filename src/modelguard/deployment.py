@@ -97,12 +97,12 @@ class DeploymentController:
         # restoration to a different root portable without trusting arbitrary paths.
         with self.db:
             for row in self.db.execute("SELECT model_id,version,path FROM artifacts").fetchall():
-                stored_path = self._artifact_path(row["path"])
+                stored_path = Path(row["path"])
                 if not stored_path.is_absolute():
                     continue
                 try:
                     relative_path = stored_path.resolve().relative_to(self.root)
-                except ValueError:
+                except (OSError, ValueError):
                     continue
                 if relative_path.parts and relative_path.parts[0] == "artifacts":
                     self.db.execute(
