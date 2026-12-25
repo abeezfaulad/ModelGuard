@@ -2387,14 +2387,6 @@ def create_app(
                         result = ValidationResult(
                             "inconclusive", ("metric_direction_policy_mismatch",), result.comparisons,
                         )
-                    if payload.temporal_policy not in {"independent_pairs", "ordered_blocks"}:
-                        raise ValueError("temporal_policy must be independent_pairs or ordered_blocks")
-                    if payload.temporal_policy == "ordered_blocks" and payload.block_length is None:
-                        raise ValueError("ordered_blocks requires an explicit block_length")
-                    if payload.temporal_policy == "independent_pairs" and payload.block_length is not None:
-                        raise ValueError("block_length is only valid with ordered_blocks")
-                    if payload.multiple_testing_family_size > 1 and not payload.multiple_testing_family_id:
-                        raise ValueError("multiple_testing_family_id is required when family_size exceeds one")
                     if (result.status == "approved"
                             and incumbent_run["execution_attestation_verified"] is True
                             and candidate_run["execution_attestation_verified"] is True
