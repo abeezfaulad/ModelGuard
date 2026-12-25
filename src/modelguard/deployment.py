@@ -37,13 +37,18 @@ class DeploymentController:
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.root, 0o700)
         self.artifacts = self.root / "artifacts"
-        self.artifacts.mkdir(parents=True, exist_ok=True)
+        self.artifacts.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.artifacts, 0o700)
         self._lock = RLock()
+        database_path = self.root / "deployments.sqlite3"
         self.db = sqlite3.connect(
-            str(self.root / "deployments.sqlite3"), timeout=5.0,
+            str(database_path), timeout=5.0,
             check_same_thread=False,
         )
+        os.chmod(database_path, 0o600)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
@@ -110,8 +115,12 @@ class DeploymentController:
         if not source_path.is_file():
             raise ValueError("artifact source must be a regular file")
         config_json = json.dumps(config or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        destination_dir = self.artifacts / model_id / version
-        destination_dir.mkdir(parents=True, exist_ok=True)
+        model_dir = self.artifacts / model_id
+        model_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(model_dir, 0o700)
+        destination_dir = model_dir / version
+        destination_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(destination_dir, 0o700)
         destination = destination_dir / "model.artifact"
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -129,6 +138,7 @@ class DeploymentController:
                 if self._digest(copied) != digest:
                     raise DeploymentError("artifact checksum changed during copy")
                 os.replace(copied, destination)
+                os.chmod(destination, 0o600)
                 self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?)",
                                 (model_id, version, str(destination), digest, config_json))
             finally:
