@@ -48,3 +48,11 @@ def test_block_length_one_is_paired_iid_bootstrap():
     )
     assert result.block_length == 1
     assert result.sample_count == 4
+
+
+
+def test_block_bootstrap_rejects_boolean_confidence():
+    with pytest.raises(ValueError, match="confidence"):
+        compare_paired_block_bootstrap(
+            [0.0, 1.0], [1.0, 1.0], block_length=1, confidence=True,
+        )
