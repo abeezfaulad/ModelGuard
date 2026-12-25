@@ -6,7 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from modelguard.api import create_app
-from modelguard.deployment import DeploymentController, DeploymentError
+from modelguard.deployment import (
+    DeploymentController, DeploymentError, migrate_legacy_workspace_model,
+)
 
 
 API_KEY = "workspace-deployment-isolation-test-key-32-characters"
@@ -121,3 +123,83 @@ def test_legacy_absolute_artifact_paths_migrate_and_survive_root_relocation(tmp_
         assert restored.current("risk")["version"] == "candidate"
     finally:
         restored.close()
+
+
+
+def test_legacy_shared_controller_migration_copies_only_selected_workspace(tmp_path):
+    import hashlib
+
+    legacy_root = tmp_path / "legacy-shared-controller"
+    legacy = DeploymentController(legacy_root)
+    workspace_a_key = (
+        hashlib.sha256(b"workspace-a").hexdigest()[:16] + "-"
+        + hashlib.sha256(b"risk").hexdigest()[:24]
+    )
+    workspace_b_key = (
+        hashlib.sha256(b"workspace-b").hexdigest()[:16] + "-"
+        + hashlib.sha256(b"risk").hexdigest()[:24]
+    )
+    source_a = tmp_path / "workspace-a.bin"
+    source_b = tmp_path / "workspace-b.bin"
+    source_a.write_bytes(b"workspace-a-model")
+    source_b.write_bytes(b"workspace-b-model")
+    digest_a = legacy.register_artifact(workspace_a_key, "v1", source_a)
+    legacy.register_artifact(workspace_b_key, "v1", source_b)
+    with legacy.db:
+        for key in (workspace_a_key, workspace_b_key):
+            legacy.db.execute(
+                "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?)",
+                (key, "v1", None),
+            )
+            legacy.db.execute(
+                "INSERT INTO deployment_canaries VALUES(?,?,?,?,?,?,?)",
+                (f"canary-{key}", key, "v1", "passed", "{}", "operator", "2026-12-25T00:00:00Z"),
+            )
+            legacy.db.execute(
+                "INSERT INTO deployment_approvals VALUES(?,?,?,?,?,?,?)",
+                (f"approval-{key}", key, "v1", "operator", "legacy approval", f"canary-{key}", None),
+            )
+            legacy.db.execute(
+                "INSERT INTO candidate_validations "
+                "(model_id,version,status,reasons_json,comparisons_json,validated_by,evidence_refs_json) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (key, "v1", "approved", "[]", "{}", "operator", '["base","candidate"]'),
+            )
+            legacy.db.execute(
+                "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                "VALUES(?,?,?,?,?,?)",
+                (key, "promote", None, "v1", "operator", "legacy deployment"),
+            )
+
+    target_root = tmp_path / "isolated" / "workspace-a"
+    result = migrate_legacy_workspace_model(legacy_root, target_root, workspace_a_key)
+    assert result["artifact_count"] == 1
+    assert result["record_count"] == 5
+    assert result["source_preserved"] is True
+
+    migrated = DeploymentController(target_root)
+    try:
+        assert migrated.artifact_digest(workspace_a_key, "v1") == digest_a
+        assert migrated.current(workspace_a_key)["version"] == "v1"
+        assert migrated.db.execute(
+            "SELECT COUNT(*) FROM deployment_canaries"
+        ).fetchone()[0] == 1
+        assert migrated.db.execute(
+            "SELECT COUNT(*) FROM deployment_approvals"
+        ).fetchone()[0] == 1
+        assert migrated.db.execute(
+            "SELECT COUNT(*) FROM candidate_validations"
+        ).fetchone()[0] == 1
+        assert migrated.db.execute(
+            "SELECT COUNT(*) FROM deployment_audit"
+        ).fetchone()[0] == 1
+        assert migrated.db.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE model_id=?", (workspace_b_key,),
+        ).fetchone()[0] == 0
+    finally:
+        migrated.close()
+
+    # Migration is copy-first: the legacy shared controller remains recoverable.
+    assert legacy.artifact_digest(workspace_a_key, "v1") == digest_a
+    assert legacy.artifact_digest(workspace_b_key, "v1") is not None
+    legacy.close()
