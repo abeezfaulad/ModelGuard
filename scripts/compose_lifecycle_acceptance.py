@@ -148,7 +148,6 @@ def run(base: str, keys_file: Path) -> None:
     evaluator_image = "sha256:" + "a" * 64
 
     def create_run(version: str, run_id: str, predictions: list[int]) -> None:
-        snapshot = []
         for index, prediction in enumerate(predictions):
             occurred = f"2026-12-11T10:0{index}:00Z"
             observed = f"2026-12-12T10:0{index}:00Z"
@@ -164,17 +163,34 @@ def run(base: str, keys_file: Path) -> None:
                 "model_id": "risk", "prediction_id": prediction_id,
                 "label": 0, "observed_at": observed,
             })
-            snapshot.append({
-                "event_id": f"{version}-event-{index}",
-                "prediction_id": prediction_id,
-                "occurred_at": occurred,
-                "label_revision": 1,
-                "label_observed_at": observed,
-                "prediction": prediction,
-                "label": 0,
-                "contract_fingerprint": contract_fingerprint,
-                "cohort_member_fingerprint": members[index],
-            })
+        # Build the signature from the actual persisted rows, including the
+        # globally allocated label_revision IDs, rather than guessing metadata.
+        connection = sqlite3.connect("file:/data/modelguard.db?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+        try:
+            rows = connection.execute(
+                "SELECT p.event_id,p.prediction_id,p.occurred_at,l.revision_id AS label_revision,"
+                "l.observed_at AS label_observed_at,p.prediction_json,l.label_json,"
+                "p.contract_fingerprint,p.cohort_member_fingerprint "
+                "FROM prediction_events p JOIN label_revisions l ON l.event_id=p.event_id "
+                "WHERE p.model_id=? AND p.model_version=? AND p.occurred_at>=? AND p.occurred_at<? "
+                "AND l.observed_at<=? ORDER BY p.occurred_at,p.event_id",
+                ("risk", version, window_start, window_end, labels_as_of),
+            ).fetchall()
+        finally:
+            connection.close()
+        assert len(rows) == 4, f"persisted cohort unexpectedly contains {len(rows)} rows"
+        snapshot = [{
+            "event_id": row["event_id"],
+            "prediction_id": row["prediction_id"],
+            "occurred_at": row["occurred_at"],
+            "label_revision": row["label_revision"],
+            "label_observed_at": row["label_observed_at"],
+            "prediction": json.loads(row["prediction_json"]),
+            "label": json.loads(row["label_json"]),
+            "contract_fingerprint": row["contract_fingerprint"],
+            "cohort_member_fingerprint": row["cohort_member_fingerprint"],
+        } for row in rows]
         snapshot_fingerprint = "sha256:" + hashlib.sha256(
             json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         ).hexdigest()
