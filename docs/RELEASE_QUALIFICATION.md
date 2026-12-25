@@ -16,7 +16,7 @@ The following capabilities have implementation and exact-head CI evidence in the
 - Historical degradation conclusions remain descriptive-only without trusted paired runs; attested comparisons require exact model, window, cutoff, contract, cohort, evaluator and artifact identity.
 - Retraining authorization rechecks persisted investigation evidence and trusted evaluation attestations; explicit approval remains a separate transition.
 - Candidate validation is fail-closed for missing, mismatched or untrusted evidence. Trusted same-cohort accuracy/MAE comparisons use paired independent or ordered-block bootstrap intervals with optional predeclared Bonferroni adjustment. Passing validation does not itself authorize deployment.
-- Signed canary telemetry, explicit one-use local deployment approval, checksum-verified artifact-pointer promotion and rollback.
+- Signed canary telemetry, explicit one-use local deployment approval, checksum-verified artifact-pointer promotion and rollback; deployment artifacts, approvals, canaries, pointers and audit databases are physically isolated by workspace.
 - Investigation, alert, audit and eligible notification intent are committed atomically for the supported shared file-backed SQLite configuration. Tests inject failures at each insert boundary and cover restart, replay and concurrent connections.
 - Webhook URL credential redaction, bounded failure diagnostics, DNS answer validation and pinned HTTPS socket connections with hostname-based TLS verification.
 - Self-hosted Compose build and API/console health checks in CI.
@@ -29,7 +29,7 @@ The following capabilities have implementation and exact-head CI evidence in the
 - [ ] Perform security tests against the deployed configuration: workspace isolation, key rotation/custody, webhook DNS rebinding, secret redaction, authentication/session boundaries, rate limits and dependency review.
 - [ ] Exercise backup and restore of the event store and lifecycle ledger as a coordinated snapshot; record checksums, audit verification, recovery duration and accepted data-loss window.
 - [ ] Verify persistent volumes, encryption keys, trusted evaluator/canary public keys, API credentials and restore procedures from a clean host.
-- [ ] Verify installation, upgrade/migration, startup, health checks, graceful shutdown and worker recovery.
+- [ ] Verify installation, upgrade/migration, startup, health checks, graceful shutdown and worker recovery. In particular, non-default workspace records from any prior shared deployment database are not automatically migrated into the new per-workspace roots.
 - [ ] Complete the operator documentation, known-limitations page and release notes.
 
 ## Explicit product boundaries — do not overclaim
