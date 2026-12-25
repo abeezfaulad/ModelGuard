@@ -285,7 +285,7 @@ def run(base: str, keys_file: Path) -> None:
             "labels_as_of": labels_as_of, "sample_count": 4,
             "snapshot_fingerprint": snapshot_fingerprint,
             "cohort_fingerprint": cohort_fingerprint,
-            "model_artifact_sha256": "sha256:" + artifact_digests[version],
+            "model_artifact_sha256": artifact_digests[version],
             "evaluator_version": evaluator_version,
             "evaluator_image_digest": evaluator_image,
         }
