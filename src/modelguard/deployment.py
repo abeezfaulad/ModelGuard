@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from threading import RLock
 from functools import wraps
-from typing import Any
+from typing import Any, Sequence
 
 from modelguard.validation import MetricConstraint, validate_candidate as evaluate_candidate
 
@@ -519,141 +519,190 @@ class DeploymentController:
 
 
 
+
 def migrate_legacy_workspace_model(
     legacy_root: str | Path,
     target_root: str | Path,
-    model_key: str,
+    model_keys: str | Sequence[str],
 ) -> dict[str, Any]:
-    """Copy one workspace/model namespace out of a legacy shared controller.
+    """Copy one workspace's model namespaces out of a legacy shared controller.
 
-    The legacy database and artifacts are left untouched for rollback. The new
-    workspace root is published only after every referenced artifact is copied
-    and checksum-verified. The caller derives model_key from the exact workspace
-    and model identifiers using the API's deployment_model_key algorithm.
+    Pass one or more deployment model keys belonging to the same workspace.
+    The legacy database is opened read-only and the original root is untouched.
+    The new workspace root is published only after every referenced artifact,
+    pointer and copied record has been verified.
     """
-    model_key = DeploymentController._valid(model_key, "model_key")
+    keys = (model_keys,) if isinstance(model_keys, str) else tuple(model_keys)
+    if not keys:
+        raise ValueError("at least one model key is required")
+    keys = tuple(DeploymentController._valid(key, "model_key") for key in keys)
+    if len(set(keys)) != len(keys):
+        raise ValueError("model keys must be unique")
+    workspace_prefixes = {key.split("-", 1)[0] for key in keys}
+    if len(workspace_prefixes) != 1:
+        raise ValueError("all model keys must belong to the same workspace")
+
     source_root = Path(legacy_root).expanduser().resolve(strict=True)
+    source_database = source_root / "deployments.sqlite3"
+    if not source_database.is_file():
+        raise FileNotFoundError(source_database)
+    source = sqlite3.connect(f"file:{source_database}?mode=ro", uri=True)
+    source.row_factory = sqlite3.Row
     target = Path(target_root).expanduser().resolve()
     if target.exists():
+        source.close()
         raise FileExistsError(target)
-    source = DeploymentController(source_root)
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{target.name}.migration-", dir=parent))
     destination = DeploymentController(stage)
     copied_artifacts = 0
+    copied_records = 0
+    verification_rows: dict[str, list[sqlite3.Row]] = {}
     try:
-        source_artifacts = source.db.execute(
-            "SELECT model_id,version,path,sha256,config_json FROM artifacts WHERE model_id=? ORDER BY version",
-            (model_key,),
-        ).fetchall()
-        source_deployment = source.db.execute(
-            "SELECT model_id,current_version,rollback_version FROM deployments WHERE model_id=?",
-            (model_key,),
-        ).fetchone()
-        source_canaries = source.db.execute(
-            "SELECT deployment_id,model_id,version,status,metrics_json,checked_by,checked_at "
-            "FROM deployment_canaries WHERE model_id=?",
-            (model_key,),
-        ).fetchall()
-        source_approvals = source.db.execute(
-            "SELECT approval_id,model_id,version,approved_by,reason,canary_deployment_id,consumed_at "
-            "FROM deployment_approvals WHERE model_id=?",
-            (model_key,),
-        ).fetchall()
-        source_validations = source.db.execute(
-            "SELECT * FROM candidate_validations WHERE model_id=?",
-            (model_key,),
-        ).fetchall()
-        source_audit = source.db.execute(
-            "SELECT model_id,action,from_version,to_version,actor,reason "
-            "FROM deployment_audit WHERE model_id=? ORDER BY id",
-            (model_key,),
-        ).fetchall()
+        for model_key in keys:
+            source_artifacts = source.execute(
+                "SELECT model_id,version,path,sha256,config_json FROM artifacts WHERE model_id=? ORDER BY version",
+                (model_key,),
+            ).fetchall()
+            source_deployment = source.execute(
+                "SELECT model_id,current_version,rollback_version FROM deployments WHERE model_id=?",
+                (model_key,),
+            ).fetchone()
+            source_canaries = source.execute(
+                "SELECT deployment_id,model_id,version,status,metrics_json,checked_by,checked_at "
+                "FROM deployment_canaries WHERE model_id=?",
+                (model_key,),
+            ).fetchall()
+            source_approvals = source.execute(
+                "SELECT approval_id,model_id,version,approved_by,reason,canary_deployment_id,consumed_at "
+                "FROM deployment_approvals WHERE model_id=?",
+                (model_key,),
+            ).fetchall()
+            source_validations = source.execute(
+                "SELECT * FROM candidate_validations WHERE model_id=?",
+                (model_key,),
+            ).fetchall()
+            source_audit = source.execute(
+                "SELECT model_id,action,from_version,to_version,actor,reason "
+                "FROM deployment_audit WHERE model_id=? ORDER BY id",
+                (model_key,),
+            ).fetchall()
+            if not any((source_artifacts, source_deployment, source_canaries,
+                        source_approvals, source_validations, source_audit)):
+                raise DeploymentError(f"legacy controller has no records for model key {model_key}")
 
-        for artifact in source_artifacts:
-            source_path = source._artifact_path(artifact["path"])
-            if not source_path.is_file() or source._digest(source_path) != artifact["sha256"]:
-                raise DeploymentError(
-                    f"legacy artifact is missing or corrupt: {model_key}@{artifact['version']}"
+            for artifact in source_artifacts:
+                stored_path = Path(artifact["path"])
+                candidate = stored_path if stored_path.is_absolute() else source_root / stored_path
+                source_path = candidate.resolve()
+                try:
+                    source_path.relative_to(source_root)
+                except ValueError as exc:
+                    raise DeploymentError("legacy artifact path escapes the shared controller root") from exc
+                if (
+                    not source_path.is_file()
+                    or DeploymentController._digest(source_path) != artifact["sha256"]
+                ):
+                    raise DeploymentError(
+                        f"legacy artifact is missing or corrupt: {model_key}@{artifact['version']}"
+                    )
+                digest = destination.register_artifact(
+                    model_key, artifact["version"], source_path,
+                    config=json.loads(artifact["config_json"]),
                 )
-            digest = destination.register_artifact(
-                model_key, artifact["version"], source_path,
-                config=json.loads(artifact["config_json"]),
+                if digest != artifact["sha256"]:
+                    raise DeploymentError("artifact digest changed during workspace migration")
+                copied_artifacts += 1
+
+            with destination.db:
+                if source_deployment is not None:
+                    destination.db.execute(
+                        "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?)",
+                        (model_key, source_deployment["current_version"], source_deployment["rollback_version"]),
+                    )
+                for row in source_canaries:
+                    destination.db.execute(
+                        "INSERT INTO deployment_canaries VALUES(?,?,?,?,?,?,?)",
+                        tuple(row[key] for key in (
+                            "deployment_id", "model_id", "version", "status",
+                            "metrics_json", "checked_by", "checked_at",
+                        )),
+                    )
+                for row in source_approvals:
+                    destination.db.execute(
+                        "INSERT INTO deployment_approvals VALUES(?,?,?,?,?,?,?)",
+                        tuple(row[key] for key in (
+                            "approval_id", "model_id", "version", "approved_by",
+                            "reason", "canary_deployment_id", "consumed_at",
+                        )),
+                    )
+                validation_columns = {
+                    row["name"] for row in source.execute(
+                        "PRAGMA table_info(candidate_validations)"
+                    )
+                }
+                for row in source_validations:
+                    evidence_refs = (
+                        row["evidence_refs_json"]
+                        if "evidence_refs_json" in validation_columns else "[]"
+                    )
+                    destination.db.execute(
+                        "INSERT INTO candidate_validations "
+                        "(model_id,version,status,reasons_json,comparisons_json,validated_by,evidence_refs_json) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (
+                            row["model_id"], row["version"], row["status"],
+                            row["reasons_json"], row["comparisons_json"],
+                            row["validated_by"], evidence_refs,
+                        ),
+                    )
+                for row in source_audit:
+                    destination.db.execute(
+                        "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
+                        "VALUES(?,?,?,?,?,?)",
+                        tuple(row[key] for key in (
+                            "model_id", "action", "from_version", "to_version", "actor", "reason",
+                        )),
+                    )
+            copied_records += (
+                (1 if source_deployment is not None else 0)
+                + len(source_canaries) + len(source_approvals)
+                + len(source_validations) + len(source_audit)
             )
-            if digest != artifact["sha256"]:
-                raise DeploymentError("artifact digest changed during workspace migration")
-            copied_artifacts += 1
+            verification_rows[model_key] = source_artifacts
 
-        with destination.db:
-            if source_deployment is not None:
-                destination.db.execute(
-                    "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?)",
-                    (model_key, source_deployment["current_version"], source_deployment["rollback_version"]),
-                )
-            for row in source_canaries:
-                destination.db.execute(
-                    "INSERT INTO deployment_canaries VALUES(?,?,?,?,?,?,?)",
-                    tuple(row[key] for key in (
-                        "deployment_id", "model_id", "version", "status",
-                        "metrics_json", "checked_by", "checked_at",
-                    )),
-                )
-            for row in source_approvals:
-                destination.db.execute(
-                    "INSERT INTO deployment_approvals VALUES(?,?,?,?,?,?,?)",
-                    tuple(row[key] for key in (
-                        "approval_id", "model_id", "version", "approved_by",
-                        "reason", "canary_deployment_id", "consumed_at",
-                    )),
-                )
-            validation_columns = {
-                row["name"] for row in source.db.execute(
-                    "PRAGMA table_info(candidate_validations)"
-                )
-            }
-            for row in source_validations:
-                evidence_refs = row["evidence_refs_json"] if "evidence_refs_json" in validation_columns else "[]"
-                destination.db.execute(
-                    "INSERT INTO candidate_validations "
-                    "(model_id,version,status,reasons_json,comparisons_json,validated_by,evidence_refs_json) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (
-                        row["model_id"], row["version"], row["status"],
-                        row["reasons_json"], row["comparisons_json"],
-                        row["validated_by"], evidence_refs,
-                    ),
-                )
-            for row in source_audit:
-                destination.db.execute(
-                    "INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) "
-                    "VALUES(?,?,?,?,?,?)",
-                    tuple(row[key] for key in (
-                        "model_id", "action", "from_version", "to_version", "actor", "reason",
-                    )),
-                )
-        copied_records = (
-            (1 if source_deployment is not None else 0)
-            + len(source_canaries) + len(source_approvals)
-            + len(source_validations) + len(source_audit)
-        )
         destination.close()
         destination = None
-        # Verify the complete staged target before publishing the new workspace root.
+        # Verify every model namespace before publishing the workspace root.
         verification = DeploymentController(stage)
         try:
-            for artifact in source_artifacts:
-                if verification.artifact_digest(model_key, artifact["version"]) != artifact["sha256"]:
-                    raise DeploymentError("migrated artifact failed post-copy verification")
-            if source_deployment is not None:
-                current = verification.current(model_key)
-                if current is None or current["version"] != source_deployment["current_version"]:
-                    raise DeploymentError("migrated deployment pointer differs from legacy state")
+            for model_key, artifacts in verification_rows.items():
+                for artifact in artifacts:
+                    if verification.artifact_digest(model_key, artifact["version"]) != artifact["sha256"]:
+                        raise DeploymentError("migrated artifact failed post-copy verification")
+                source_pointer = source.execute(
+                    "SELECT current_version FROM deployments WHERE model_id=?", (model_key,),
+                ).fetchone()
+                if source_pointer is not None:
+                    current = verification.current(model_key)
+                    if current is None or current["version"] != source_pointer["current_version"]:
+                        raise DeploymentError("migrated deployment pointer differs from legacy state")
         finally:
             verification.close()
+        (stage / "workspace-migration.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "model_keys": list(keys),
+                "artifact_count": copied_artifacts,
+                "record_count": copied_records,
+                "source_preserved": True,
+            }, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
         os.replace(stage, target)
         return {
-            "model_key": model_key,
+            "model_keys": list(keys),
             "artifact_count": copied_artifacts,
             "record_count": copied_records,
             "source_preserved": True,
