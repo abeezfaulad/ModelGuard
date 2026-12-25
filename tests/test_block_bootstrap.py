@@ -24,7 +24,7 @@ def test_block_bootstrap_rejects_mismatched_and_invalid_inputs():
     with pytest.raises(ValueError, match="equal paired lengths"):
         compare_paired_block_bootstrap([1, 2], [1, 2, 3], block_length=2)
     with pytest.raises(ValueError, match="block_length"):
-        compare_paired_block_bootstrap([1, 2], [1, 2], block_length=1)
+        compare_paired_block_bootstrap([1, 2], [1, 2], block_length=0)
     with pytest.raises(ValueError, match="cannot exceed"):
         compare_paired_block_bootstrap([1, 2], [1, 2], block_length=3)
     with pytest.raises(ValueError, match="booleans"):
@@ -39,3 +39,12 @@ def test_block_bootstrap_rejects_unsafe_workload():
             [0.0] * 201, [1.0] * 201,
             block_length=2, resamples=100000,
         )
+
+
+def test_block_length_one_is_paired_iid_bootstrap():
+    result = compare_paired_block_bootstrap(
+        [0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 0.0],
+        block_length=1, resamples=200, seed=7,
+    )
+    assert result.block_length == 1
+    assert result.sample_count == 4
