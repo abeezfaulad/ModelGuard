@@ -237,12 +237,12 @@ class CandidateValidationIn(BaseModel):
     baseline_sample_size: int | None = Field(default=None, ge=0)
     candidate_sample_size: int | None = Field(default=None, ge=0)
     minimum_sample_size: int = Field(default=30, ge=1)
-    confidence: float = Field(default=0.95, ge=0.5, le=0.999)
-    bootstrap_resamples: int = Field(default=2000, ge=200, le=100000)
-    temporal_policy: str = "independent_pairs"
-    block_length: int | None = Field(default=None, ge=2, le=100000)
-    multiple_testing_family_id: str | None = Field(default=None, min_length=1, max_length=200)
-    multiple_testing_family_size: int = Field(default=1, ge=1, le=20)
+    confidence: float = Field(default=0.95, ge=0.5, le=0.999, strict=True)
+    bootstrap_resamples: int = Field(default=2000, ge=200, le=100000, strict=True)
+    temporal_policy: str = Field(default="independent_pairs", min_length=1, max_length=40, strict=True)
+    block_length: int | None = Field(default=None, ge=2, le=100000, strict=True)
+    multiple_testing_family_id: str | None = Field(default=None, min_length=1, max_length=200, strict=True)
+    multiple_testing_family_size: int = Field(default=1, ge=1, le=20, strict=True)
 
 
 class CanaryTelemetryAttestationIn(BaseModel):
@@ -2422,55 +2422,165 @@ def create_app(
                                 if event.get("label") is None:
                                     continue
                                 member = event.get("cohort_member_fingerprint")
-                                if not isinstance(member, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", member) is None or member in indexed:
+                                if (
+                                    not isinstance(member, str)
+                                    or re.fullmatch(r"sha256:[0-9a-f]{64}", member) is None
+                                    or member in indexed
+                                ):
                                     return None
                                 indexed[member] = event
                             return indexed
+
                         baseline_by_member = index_members(baseline_events)
                         candidate_by_member = index_members(candidate_events)
-                        if (baseline_by_member is None or candidate_by_member is None
-                                or not baseline_by_member or set(baseline_by_member) != set(candidate_by_member)):
-                            result = ValidationResult("inconclusive", ("paired_cohort_members_missing_duplicated_or_mismatched",), result.comparisons)
+                        if (
+                            baseline_by_member is None or candidate_by_member is None
+                            or not baseline_by_member
+                            or set(baseline_by_member) != set(candidate_by_member)
+                            or len(baseline_by_member) != incumbent_run["sample_count"]
+                            or len(candidate_by_member) != candidate_run["sample_count"]
+                        ):
+                            result = ValidationResult(
+                                "inconclusive",
+                                ("paired_cohort_members_missing_duplicated_mismatched_or_count_inconsistent",),
+                                result.comparisons,
+                            )
                         else:
-                            baseline_order = sorted(baseline_by_member, key=lambda member: (baseline_by_member[member]["occurred_at"], member))
-                            candidate_order = sorted(candidate_by_member, key=lambda member: (candidate_by_member[member]["occurred_at"], member))
-                            if baseline_order != candidate_order:
-                                result = ValidationResult("inconclusive", ("paired_temporal_order_mismatch",), result.comparisons)
+                            def event_instant(event: dict[str, Any]) -> datetime:
+                                parsed = datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00"))
+                                if parsed.tzinfo is None:
+                                    raise ValueError("paired event timestamps must be timezone-aware")
+                                return parsed.astimezone(timezone.utc)
+
+                            baseline_order = sorted(
+                                baseline_by_member,
+                                key=lambda member: (event_instant(baseline_by_member[member]), member),
+                            )
+                            candidate_order = sorted(
+                                candidate_by_member,
+                                key=lambda member: (event_instant(candidate_by_member[member]), member),
+                            )
+                            same_member_times = all(
+                                event_instant(baseline_by_member[member])
+                                == event_instant(candidate_by_member[member])
+                                for member in baseline_order
+                            )
+                            if baseline_order != candidate_order or not same_member_times:
+                                result = ValidationResult(
+                                    "inconclusive", ("paired_temporal_order_or_timestamp_mismatch",),
+                                    result.comparisons,
+                                )
                             else:
                                 metric_name = incumbent_run["metric_name"]
-                                if metric_name == "accuracy":
-                                    baseline_values = [float(baseline_by_member[m]["prediction"] == baseline_by_member[m]["label"]) for m in baseline_order]
-                                    candidate_values = [float(candidate_by_member[m]["prediction"] == candidate_by_member[m]["label"]) for m in candidate_order]
-                                elif metric_name == "mae":
-                                    raw = [(baseline_by_member[m]["prediction"], baseline_by_member[m]["label"], candidate_by_member[m]["prediction"], candidate_by_member[m]["label"]) for m in baseline_order]
-                                    if any(any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(float(v)) for v in row) for row in raw):
-                                        result = ValidationResult("inconclusive", ("paired_regression_values_invalid",), result.comparisons)
-                                        raw = []
-                                    baseline_values = [abs(float(row[0]) - float(row[1])) for row in raw]
-                                    candidate_values = [abs(float(row[2]) - float(row[3])) for row in raw]
-                                else:
-                                    raise ValueError("paired uncertainty supports only accuracy and mae evaluation runs")
-                                if result.status == "approved":
-                                    effective_confidence = 1 - (1 - payload.confidence) / payload.multiple_testing_family_size
+                                baseline_values = []
+                                candidate_values = []
+                                invalid_reason = None
+                                for member in baseline_order:
+                                    baseline_event = baseline_by_member[member]
+                                    candidate_event = candidate_by_member[member]
+                                    old_label = baseline_event["label"]
+                                    new_label = candidate_event["label"]
+                                    if type(old_label) is not type(new_label) or old_label != new_label:
+                                        invalid_reason = "paired_ground_truth_label_mismatch"
+                                        break
+
+                                    if metric_name == "accuracy":
+                                        old_prediction = baseline_event["prediction"]
+                                        new_prediction = candidate_event["prediction"]
+                                        scalar_types = (str, int, float, bool)
+                                        if (
+                                            type(old_prediction) not in scalar_types
+                                            or type(new_prediction) not in scalar_types
+                                            or type(old_prediction) is not type(old_label)
+                                            or type(new_prediction) is not type(new_label)
+                                            or (isinstance(old_prediction, float) and not isfinite(old_prediction))
+                                            or (isinstance(new_prediction, float) and not isfinite(new_prediction))
+                                        ):
+                                            invalid_reason = "paired_classification_values_invalid"
+                                            break
+                                        baseline_values.append(float(old_prediction == old_label))
+                                        candidate_values.append(float(new_prediction == new_label))
+                                    elif metric_name == "mae":
+                                        raw_values = (
+                                            baseline_event["prediction"], old_label,
+                                            candidate_event["prediction"], new_label,
+                                        )
+                                        if any(
+                                            isinstance(value, bool) or not isinstance(value, (int, float))
+                                            for value in raw_values
+                                        ):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        try:
+                                            old_prediction, old_label_value, new_prediction, new_label_value = (
+                                                float(value) for value in raw_values
+                                            )
+                                        except (OverflowError, TypeError, ValueError):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        if any(not isfinite(value) for value in (
+                                            old_prediction, old_label_value, new_prediction, new_label_value,
+                                        )):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        old_error = abs(old_prediction - old_label_value)
+                                        new_error = abs(new_prediction - new_label_value)
+                                        if not isfinite(old_error) or not isfinite(new_error):
+                                            invalid_reason = "paired_regression_values_invalid"
+                                            break
+                                        baseline_values.append(old_error)
+                                        candidate_values.append(new_error)
+                                    else:
+                                        raise ValueError(
+                                            "paired uncertainty supports only accuracy and mae evaluation runs"
+                                        )
+
+                                if invalid_reason is not None:
+                                    result = ValidationResult(
+                                        "inconclusive", (invalid_reason,), result.comparisons,
+                                    )
+                                elif result.status == "approved":
+                                    effective_confidence = (
+                                        1 - (1 - payload.confidence) / payload.multiple_testing_family_size
+                                    )
                                     if effective_confidence > 0.999:
-                                        raise ValueError("multiple-testing correction exceeds supported confidence")
+                                        raise ValueError(
+                                            "multiple-testing correction exceeds supported confidence"
+                                        )
                                     block_length = payload.block_length or 1
-                                    seed = int.from_bytes(hashlib.sha256((payload.incumbent_run_id + "\\0" + payload.candidate_run_id).encode()).digest()[:8], "big")
+                                    seed = int.from_bytes(
+                                        hashlib.sha256(
+                                            (payload.incumbent_run_id + "\0" + payload.candidate_run_id).encode()
+                                        ).digest()[:8],
+                                        "big",
+                                    )
                                     paired = compare_paired_block_bootstrap(
                                         baseline_values, candidate_values, block_length=block_length,
-                                        confidence=effective_confidence, resamples=payload.bootstrap_resamples, seed=seed,
+                                        confidence=effective_confidence,
+                                        resamples=payload.bootstrap_resamples, seed=seed,
                                     )
                                     tolerance = constraints[metric_name].max_regression
-                                    confirmed = paired.upper < -tolerance if metric_name == "accuracy" else paired.lower > tolerance
-                                    uncertain = (paired.lower < -tolerance <= paired.upper) if metric_name == "accuracy" else (paired.lower <= tolerance < paired.upper)
-                                    comparisons = {key: dict(value) for key, value in result.comparisons.items()}
-                                    comparisons[metric_name].update({
-                                        "paired_difference": paired.difference, "confidence_lower": paired.lower,
-                                        "confidence_upper": paired.upper, "confidence": paired.confidence,
+                                    confirmed = (
+                                        paired.upper < -tolerance if metric_name == "accuracy"
+                                        else paired.lower > tolerance
+                                    )
+                                    uncertain = (
+                                        paired.lower < -tolerance <= paired.upper if metric_name == "accuracy"
+                                        else paired.lower <= tolerance < paired.upper
+                                    )
+                                    comparisons = {
+                                        key: dict(value) for key, value in result.comparisons.items()
+                                    }
+                                    comparisons.setdefault(metric_name, {}).update({
+                                        "paired_difference": paired.difference,
+                                        "confidence_lower": paired.lower,
+                                        "confidence_upper": paired.upper,
+                                        "confidence": paired.confidence,
                                         "paired_sample_count": float(paired.sample_count),
                                         "bootstrap_resamples": float(paired.resamples),
                                         "block_length": float(paired.block_length),
                                         "multiple_testing_family_size": float(payload.multiple_testing_family_size),
+                                        "method": paired.method,
                                     })
                                     reasons = list(result.reasons)
                                     if payload.multiple_testing_family_id:
@@ -2479,11 +2589,15 @@ def create_app(
                                         reasons.append("statistically_confirmed_regression:" + metric_name)
                                         status = "rejected"
                                     elif uncertain:
-                                        reasons.append("statistical_uncertainty_overlaps_regression_tolerance:" + metric_name)
+                                        reasons.append(
+                                            "statistical_uncertainty_overlaps_regression_tolerance:" + metric_name
+                                        )
                                         status = "inconclusive"
                                     else:
                                         status = result.status
-                                    result = ValidationResult(status, tuple(dict.fromkeys(reasons)), comparisons)
+                                    result = ValidationResult(
+                                        status, tuple(dict.fromkeys(reasons)), comparisons,
+                                    )
             else:
                 if any(value is None for value in (
                     payload.incumbent_metrics, payload.candidate_metrics,
