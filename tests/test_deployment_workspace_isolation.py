@@ -87,6 +87,11 @@ def test_legacy_absolute_artifact_paths_migrate_and_survive_root_relocation(tmp_
     expected_digest = controller.register_artifact(
         "risk", "candidate", artifact_source,
     )
+    controller.db.execute(
+        "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?)",
+        ("risk", "candidate", None),
+    )
+    controller.db.commit()
     artifact_path = original_root / "artifacts" / "risk" / "candidate" / "model.artifact"
 
     # Simulate a database created by the earlier absolute-path format.
@@ -113,6 +118,6 @@ def test_legacy_absolute_artifact_paths_migrate_and_survive_root_relocation(tmp_
     try:
         assert restored.artifact_digest("risk", "candidate") == expected_digest
         assert restored.has_artifact("risk", "candidate")
-        assert restored.current("risk") is None
+        assert restored.current("risk")["version"] == "candidate"
     finally:
         restored.close()
