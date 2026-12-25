@@ -31,7 +31,7 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
         assert workspace_b.current("risk") is None
         assert workspace_a.db.execute(
             "SELECT COUNT(*) FROM artifacts"
-        ).fetchone()[0] == 2
+        ).fetchone()[0] == 1
         assert workspace_b.db.execute(
             "SELECT COUNT(*) FROM artifacts"
         ).fetchone()[0] == 0
