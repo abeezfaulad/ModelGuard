@@ -88,10 +88,13 @@ jobs:
           CHECKOUT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$CHECKOUT_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Validate Compose configuration
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare ephemeral trusted keys and Compose environment
         run: |
-          printf 'MODELGUARD_API_KEY=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" > .env
-          printf 'MODELGUARD_CONSOLE_PORT=3000\n' >> .env
+          python -m pip install -e ".[api,identity]"
+          python scripts/compose_lifecycle_acceptance.py --prepare --env-file .env --keys-file /tmp/modelguard-compose-keys.json
           docker compose config --quiet
       - name: Build and start clean self-hosted stack
         run: docker compose up --build -d
@@ -103,6 +106,11 @@ jobs:
           done
           curl --fail --silent http://localhost:3000/ >/dev/null
           docker compose exec -T api python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/health').status == 200"
+      - name: Run complete signed lifecycle through the live Compose API
+        run: |
+          docker compose cp scripts/compose_lifecycle_acceptance.py api:/tmp/compose_lifecycle_acceptance.py
+          docker compose cp /tmp/modelguard-compose-keys.json api:/tmp/modelguard-compose-keys.json
+          docker compose exec -T api python /tmp/compose_lifecycle_acceptance.py --run --keys-file /tmp/modelguard-compose-keys.json
       - name: Show service diagnostics on failure
         if: failure()
         run: docker compose ps && docker compose logs --no-color --tail=200
