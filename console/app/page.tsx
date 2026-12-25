@@ -32,7 +32,7 @@ export default function Home() {
   const [modelId, setModelId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [retentionPayload, setRetentionPayload] = useState(JSON.stringify({data_class:"prediction_events",policy_version:"v1",retention_days:90,enabled:true},null,2));
-  const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id",policy_id:"production",policy_version:"1",enabled:true,min_labeled_samples:100,cooldown_seconds:86400},null,2));
+  const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id"},null,2));
   const [approvalRequestId, setApprovalRequestId] = useState("request-001");
   const [approvalReason, setApprovalReason] = useState("");
   const [evaluationContractPayload, setEvaluationContractPayload] = useState(JSON.stringify({
@@ -60,7 +60,7 @@ export default function Home() {
   const [candidatePayload, setCandidatePayload] = useState(JSON.stringify({
     candidate_id:"risk-v2",model_id:"risk",incumbent_run_id:"incumbent-run-001",
     candidate_run_id:"candidate-run-001",constraints:{accuracy:{minimum:0.85,max_regression:0.01}},
-    minimum_sample_size:100
+    minimum_sample_size:100,temporal_policy:"independent_pairs",confidence:0.95,bootstrap_resamples:2000
   },null,2));
   const [canaryPayload, setCanaryPayload] = useState(JSON.stringify({
     deployment_id:"deployment-001",model_id:"risk",model_version:"2",
@@ -94,6 +94,7 @@ export default function Home() {
   const [monitorResults, setMonitorResults] = useState<Record<string, unknown> | null>(null);
   const [investigationResults, setInvestigationResults] = useState<unknown>(null);
   const [auditEvents, setAuditEvents] = useState<unknown>(null);
+  const [deploymentAuditEvents, setDeploymentAuditEvents] = useState<unknown>(null);
   const [alertResults, setAlertResults] = useState<unknown>(null);
   const [alertId, setAlertId] = useState("");
   const [notificationDestinations, setNotificationDestinations] = useState<unknown>(null);
@@ -189,6 +190,23 @@ export default function Home() {
       setOperationBusy("");
     }
   };
+
+  const loadDeploymentAudit = async () => {
+    setOperationBusy("Load deployment audit");
+    try {
+      const result = await api(
+        \`/api/v1/lifecycle/deployments/\${encodeURIComponent(monitorModelId)}/audit\`,
+        key, workspace,
+      );
+      setDeploymentAuditEvents(result.events ?? result);
+      setOperationResult({title:"Deployment audit",data:result});
+    } catch (error) {
+      setOperationResult({title:"Load deployment audit failed",data:{error:error instanceof Error ? error.message : "Request failed"}});
+    } finally {
+      setOperationBusy("");
+    }
+  };
+
 
   const applyRetention = async () => {
     try {
@@ -513,9 +531,11 @@ export default function Home() {
           <div className="action-row">
             <button disabled={!connected || Boolean(operationBusy)} onClick={()=>void runJsonOperation("Promote candidate artifact pointer","/api/v1/lifecycle/deployments/promote",deploymentPromotionPayload)}>Promote approved artifact</button>
             <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void loadDeploymentState()}>Load current deployment</button>
+            <button className="quiet" disabled={!connected || Boolean(operationBusy)} onClick={()=>void loadDeploymentAudit()}>Load deployment audit</button>
           </div>
           <label>Rollback reason<input value={rollbackReason} onChange={e=>setRollbackReason(e.target.value)} /></label>
           <button className="quiet" disabled={!connected || Boolean(operationBusy) || !rollbackReason.trim()} onClick={()=>void runJsonOperation("Rollback deployment artifact pointer",`/api/v1/lifecycle/deployments/${encodeURIComponent(monitorModelId)}/rollback`,JSON.stringify({reason:rollbackReason}))}>Rollback to previous artifact</button>
+          {deploymentAuditEvents !== null && <div className="evidence-output"><h3>Deployment audit history</h3><pre>{JSON.stringify(deploymentAuditEvents,null,2)}</pre></div>}
           <p className="privacy-note">These operations update a workspace-isolated local artifact pointer and audit record. They do not change a live inference server; a serving adapter must consume the pointer explicitly.</p>
         </section>
 
