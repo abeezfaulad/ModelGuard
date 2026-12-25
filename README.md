@@ -224,5 +224,7 @@ choose an evaluation window and positive label appropriate to their task.
 
 A starter Next.js console and Docker Compose profile are included for a single-host
 SQLite deployment. See [the installation and qualification guide](docs/SELF_HOSTED_DOCKER.md).
-The console uses the authenticated registry and security-audit APIs; it does not yet
-provide the full investigation, model-training or deployment-operator experience.
+The console provides authenticated registry, monitoring/investigation, evaluation,
+retraining authorization, candidate validation, artifact registration, signed canary,
+explicit approval, local pointer promotion, audit inspection and rollback workflows.
+It does not execute model training or control live inference traffic.
