@@ -242,3 +242,68 @@ def test_legacy_workspace_migration_fails_closed_on_corrupt_artifact(tmp_path):
         ).fetchone()[0] == 1
     finally:
         legacy.close()
+
+
+
+def test_registry_driven_migration_places_each_workspace_in_api_root_layout(tmp_path):
+    import hashlib
+
+    from modelguard.storage import SQLiteEventStore
+    from scripts.migrate_legacy_deployments import migrate
+
+    event_database = tmp_path / "registry.sqlite3"
+    store = SQLiteEventStore(event_database)
+    store.create_workspace(
+        workspace_id="default", name="Default", created_at="2026-12-25T00:00:00Z",
+    )
+    store.create_workspace(
+        workspace_id="workspace-b", name="Workspace B", created_at="2026-12-25T00:00:00Z",
+    )
+    store.register_model(
+        model_id="risk", display_name="Default risk",
+        created_at="2026-12-25T00:00:00Z", workspace_id="default",
+    )
+    store.register_model(
+        model_id="risk", display_name="Workspace B risk",
+        created_at="2026-12-25T00:00:00Z", workspace_id="workspace-b",
+    )
+
+    legacy_root = tmp_path / "legacy"
+    legacy = DeploymentController(legacy_root)
+    default_key = (
+        hashlib.sha256(b"default").hexdigest()[:16] + "-"
+        + hashlib.sha256(b"risk").hexdigest()[:24]
+    )
+    workspace_b_key = (
+        hashlib.sha256(b"workspace-b").hexdigest()[:16] + "-"
+        + hashlib.sha256(b"risk").hexdigest()[:24]
+    )
+    default_source = tmp_path / "default.bin"
+    workspace_b_source = tmp_path / "workspace-b.bin"
+    default_source.write_bytes(b"default-artifact")
+    workspace_b_source.write_bytes(b"workspace-b-artifact")
+    default_digest = legacy.register_artifact(default_key, "v1", default_source)
+    workspace_b_digest = legacy.register_artifact(workspace_b_key, "v1", workspace_b_source)
+
+    target_root = tmp_path / "new-deployments"
+    try:
+        results = migrate(event_database, legacy_root, target_root)
+        assert len(results) == 2
+        default_controller = DeploymentController(target_root)
+        workspace_b_root = (
+            target_root / "workspaces" / hashlib.sha256(b"workspace-b").hexdigest()
+        )
+        workspace_b_controller = DeploymentController(workspace_b_root)
+        try:
+            assert default_controller.artifact_digest(default_key, "v1") == default_digest
+            assert workspace_b_controller.artifact_digest(workspace_b_key, "v1") == workspace_b_digest
+            assert default_controller.artifact_digest(workspace_b_key, "v1") is None
+            assert workspace_b_controller.artifact_digest(default_key, "v1") is None
+            assert (target_root / "workspace-migration.json").is_file()
+            assert (workspace_b_root / "workspace-migration.json").is_file()
+        finally:
+            default_controller.close()
+            workspace_b_controller.close()
+    finally:
+        legacy.close()
+        store.close()
