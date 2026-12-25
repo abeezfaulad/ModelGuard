@@ -55,7 +55,9 @@ def _integrity_check(database: Path) -> None:
         connection.close()
 
 
-def _normalize_and_verify_deployment_databases(deployment_root: Path) -> None:
+def _normalize_and_verify_deployment_databases(
+    deployment_root: Path, *, legacy_source_root: Path | None = None,
+) -> None:
     for database in sorted(deployment_root.rglob("deployments.sqlite3")):
         controller_root = database.parent.resolve()
         connection = sqlite3.connect(database)
@@ -75,8 +77,15 @@ def _normalize_and_verify_deployment_databases(deployment_root: Path) -> None:
                 for row in rows:
                     stored = Path(row["path"])
                     if stored.is_absolute():
+                        source_controller_root = controller_root
+                        if legacy_source_root is not None:
+                            try:
+                                controller_relative = controller_root.relative_to(deployment_root.resolve())
+                            except ValueError as exc:
+                                raise BackupBundleError("controller database escaped deployment root") from exc
+                            source_controller_root = legacy_source_root / controller_relative
                         try:
-                            relative = stored.resolve().relative_to(controller_root)
+                            relative = stored.resolve().relative_to(source_controller_root.resolve())
                         except (OSError, ValueError) as exc:
                             raise BackupBundleError(
                                 "legacy artifact path is outside its controller root"
@@ -179,7 +188,9 @@ def create_backup_bundle(
         lifecycle_ledger.backup_to(stage / "lifecycle-ledger.sqlite3")
         shutil.copytree(source_root, stage / "deployments", symlinks=True)
         _safe_tree(stage / "deployments")
-        _normalize_and_verify_deployment_databases(stage / "deployments")
+        _normalize_and_verify_deployment_databases(
+            stage / "deployments", legacy_source_root=source_root,
+        )
         _integrity_check(stage / "event-store.sqlite3")
         _integrity_check(stage / "lifecycle-ledger.sqlite3")
         files = []
