@@ -432,7 +432,6 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
         "SELECT path FROM artifacts WHERE model_id=? AND version=?",
         (scoped_model, "2"),
     ).fetchone()
-    from pathlib import Path
     artifact_path = deployment_controller._artifact_path(artifact_row["path"])
     original_artifact = artifact_path.read_bytes()
     artifact_path.write_bytes(b"tampered-artifact")
