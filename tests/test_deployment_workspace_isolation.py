@@ -216,8 +216,6 @@ def test_legacy_shared_controller_migration_copies_only_selected_workspace(tmp_p
 
 
 def test_legacy_workspace_migration_fails_closed_on_corrupt_artifact(tmp_path):
-    import hashlib
-
     legacy_root = tmp_path / "legacy-controller"
     legacy = DeploymentController(legacy_root)
     model_key = (
