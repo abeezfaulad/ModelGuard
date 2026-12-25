@@ -135,18 +135,25 @@ def test_legacy_shared_controller_migration_copies_only_selected_workspace(tmp_p
         hashlib.sha256(b"workspace-a").hexdigest()[:16] + "-"
         + hashlib.sha256(b"risk").hexdigest()[:24]
     )
+    workspace_a_other_key = (
+        hashlib.sha256(b"workspace-a").hexdigest()[:16] + "-"
+        + hashlib.sha256(b"credit").hexdigest()[:24]
+    )
     workspace_b_key = (
         hashlib.sha256(b"workspace-b").hexdigest()[:16] + "-"
         + hashlib.sha256(b"risk").hexdigest()[:24]
     )
     source_a = tmp_path / "workspace-a.bin"
+    source_a_other = tmp_path / "workspace-a-credit.bin"
     source_b = tmp_path / "workspace-b.bin"
     source_a.write_bytes(b"workspace-a-model")
+    source_a_other.write_bytes(b"workspace-a-credit-model")
     source_b.write_bytes(b"workspace-b-model")
     digest_a = legacy.register_artifact(workspace_a_key, "v1", source_a)
+    digest_a_other = legacy.register_artifact(workspace_a_other_key, "v1", source_a_other)
     legacy.register_artifact(workspace_b_key, "v1", source_b)
     with legacy.db:
-        for key in (workspace_a_key, workspace_b_key):
+        for key in (workspace_a_key, workspace_a_other_key, workspace_b_key):
             legacy.db.execute(
                 "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?)",
                 (key, "v1", None),
@@ -172,15 +179,17 @@ def test_legacy_shared_controller_migration_copies_only_selected_workspace(tmp_p
             )
 
     target_root = tmp_path / "isolated" / "workspace-a"
-    result = migrate_legacy_workspace_model(legacy_root, target_root, workspace_a_key)
-    assert result["artifact_count"] == 1
+    result = migrate_legacy_workspace_model(legacy_root, target_root, [workspace_a_key, workspace_a_other_key])
+    assert result["artifact_count"] == 2
     assert result["record_count"] == 5
     assert result["source_preserved"] is True
 
     migrated = DeploymentController(target_root)
     try:
         assert migrated.artifact_digest(workspace_a_key, "v1") == digest_a
+        assert migrated.artifact_digest(workspace_a_other_key, "v1") == digest_a_other
         assert migrated.current(workspace_a_key)["version"] == "v1"
+        assert migrated.current(workspace_a_other_key)["version"] == "v1"
         assert migrated.db.execute(
             "SELECT COUNT(*) FROM deployment_canaries"
         ).fetchone()[0] == 1
