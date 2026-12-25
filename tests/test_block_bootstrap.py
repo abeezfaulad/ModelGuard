@@ -36,5 +36,6 @@ def test_block_bootstrap_rejects_mismatched_and_invalid_inputs():
 def test_block_bootstrap_rejects_unsafe_workload():
     with pytest.raises(ValueError, match="20 million"):
         compare_paired_block_bootstrap(
-            [0.0, 1.0], [1.0, 2.0], block_length=2, resamples=100000,
+            [0.0] * 201, [1.0] * 201,
+            block_length=2, resamples=100000,
         )
