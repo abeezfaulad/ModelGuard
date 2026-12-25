@@ -639,8 +639,8 @@ def migrate_legacy_workspace_model(
         )
         destination.close()
         destination = None
-        os.replace(stage, target)
-        verification = DeploymentController(target)
+        # Verify the complete staged target before publishing the new workspace root.
+        verification = DeploymentController(stage)
         try:
             for artifact in source_artifacts:
                 if verification.artifact_digest(model_key, artifact["version"]) != artifact["sha256"]:
@@ -651,6 +651,7 @@ def migrate_legacy_workspace_model(
                     raise DeploymentError("migrated deployment pointer differs from legacy state")
         finally:
             verification.close()
+        os.replace(stage, target)
         return {
             "model_key": model_key,
             "artifact_count": copied_artifacts,
