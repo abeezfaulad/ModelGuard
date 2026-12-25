@@ -128,26 +128,26 @@ def test_backup_bundle_rejects_tampering_and_never_overwrites_restore_target(tmp
             store, ledger, deployment_root, tmp_path / "backup-bundle",
             writes_quiesced=True, instance_id="test-instance",
         )
-        artifact = bundle / "deployments" / "artifacts" / "risk" / "v2" / "model.artifact"
-        artifact.write_bytes(b"tampered")
-        with pytest.raises(BackupBundleError, match="checksum mismatch"):
-            verify_backup_bundle(bundle)
-
-        # Existing restore targets are never overwritten.
+        # Existing restore targets are never overwritten, even for valid bundles.
         target = tmp_path / "existing-target"
         target.mkdir()
         marker = target / "keep.txt"
         marker.write_text("preserve")
-        with pytest.raises(BackupBundleError):
+        with pytest.raises(FileExistsError):
             restore_backup_bundle(bundle, target)
         assert marker.read_text() == "preserve"
+
+        artifact = bundle / "deployments" / "artifacts" / "risk" / "v2" / "model.artifact"
+        artifact.write_bytes(b"tampered")
+        with pytest.raises(BackupBundleError, match="checksum mismatch"):
+            verify_backup_bundle(bundle)
     finally:
         controller.close()
         ledger.close()
         store.close()
 
 
-def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path):
+def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path, record_property):
     store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
     try:
         bundle = create_backup_bundle(
@@ -181,6 +181,8 @@ def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path):
             # The injected post-snapshot write is exactly ten seconds newer than
             # the snapshot and is therefore intentionally absent after restore.
             assert rpo_seconds == 10.0
+            record_property("measured_rpo_seconds", rpo_seconds)
+            record_property("measured_rto_seconds", rto_seconds)
         finally:
             restored_store.close()
     finally:
