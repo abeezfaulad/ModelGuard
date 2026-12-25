@@ -544,10 +544,14 @@ def migrate_legacy_workspace_model(
 
     source_root = Path(legacy_root).expanduser().resolve(strict=True)
     source_database = source_root / "deployments.sqlite3"
-    if not source_database.is_file():
+    if source_database.is_symlink() or not source_database.is_file():
         raise FileNotFoundError(source_database)
-    source = sqlite3.connect(f"file:{source_database}?mode=ro", uri=True)
+    source = sqlite3.connect(source_database.as_uri() + "?mode=ro", uri=True)
     source.row_factory = sqlite3.Row
+    integrity = source.execute("PRAGMA integrity_check").fetchone()
+    if integrity is None or integrity[0] != "ok":
+        source.close()
+        raise DeploymentError("legacy shared deployment database failed integrity_check")
     target = Path(target_root).expanduser().resolve()
     if target.exists():
         source.close()
@@ -588,10 +592,6 @@ def migrate_legacy_workspace_model(
                 "FROM deployment_audit WHERE model_id=? ORDER BY id",
                 (model_key,),
             ).fetchall()
-            if not any((source_artifacts, source_deployment, source_canaries,
-                        source_approvals, source_validations, source_audit)):
-                raise DeploymentError(f"legacy controller has no records for model key {model_key}")
-
             for artifact in source_artifacts:
                 stored_path = Path(artifact["path"])
                 candidate = stored_path if stored_path.is_absolute() else source_root / stored_path
