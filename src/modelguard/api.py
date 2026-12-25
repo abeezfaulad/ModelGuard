@@ -9,6 +9,7 @@ import hashlib
 import time
 import tempfile
 import shutil
+import threading
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -370,6 +371,21 @@ def create_app(
         else:
             deployment_root = f"{database}.deployments"
     deployment_controller = DeploymentController(deployment_root)
+    deployment_controllers = {"default": deployment_controller}
+    deployment_controllers_lock = threading.RLock()
+
+    def deployment_controller_for(workspace_id: str) -> DeploymentController:
+        # Physically isolate artifacts, approvals, canaries, pointers and audit
+        # databases by workspace. Hash opaque IDs before using them in filesystem paths.
+        with deployment_controllers_lock:
+            controller = deployment_controllers.get(workspace_id)
+            if controller is None:
+                workspace_digest = hashlib.sha256(workspace_id.encode("utf-8")).hexdigest()
+                controller = DeploymentController(
+                    os.path.join(deployment_root, "workspaces", workspace_digest)
+                )
+                deployment_controllers[workspace_id] = controller
+            return controller
     # Lifecycle policy is deployment-owned, frozen for this app process, and never
     # accepted from an authorization request. Change its version when changing values.
     retraining_policy = RetrainingPolicy(
@@ -390,7 +406,9 @@ def create_app(
         yield
         lifecycle_ledger.close()
         notification_service.close()
-        deployment_controller.close()
+        with deployment_controllers_lock:
+            for controller in deployment_controllers.values():
+                controller.close()
         if deployment_temp_root is not None:
             shutil.rmtree(deployment_temp_root, ignore_errors=True)
         store.close()
@@ -400,6 +418,7 @@ def create_app(
     app.state.lifecycle_ledger = lifecycle_ledger
     app.state.notification_service = notification_service
     app.state.deployment_controller = deployment_controller
+    app.state.deployment_controller_for = deployment_controller_for
 
     def deployment_model_key(selected_workspace: str, selected_model: str) -> str:
         workspace_digest = hashlib.sha256(selected_workspace.encode("utf-8")).hexdigest()[:16]
@@ -774,8 +793,9 @@ def create_app(
                     cohort_json.encode("utf-8")
                 ).hexdigest()
             scoped_model_key = deployment_model_key(principal.workspace_id, model_id)
+            controller = deployment_controller_for(principal.workspace_id)
             try:
-                artifact_digest = deployment_controller.artifact_digest(
+                artifact_digest = controller.artifact_digest(
                     scoped_model_key, payload.model_version,
                 )
                 model_artifact_sha256 = (
@@ -2666,7 +2686,8 @@ def create_app(
                     raise HTTPException(status_code=413, detail="artifact exceeds 256 MiB limit")
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="invalid content-length") from exc
-        fd, temporary_path = tempfile.mkstemp(prefix=".artifact-upload-", dir=deployment_controller.root)
+        controller = deployment_controller_for(principal.workspace_id)
+        fd, temporary_path = tempfile.mkstemp(prefix=".artifact-upload-", dir=controller.root)
         size = 0
         try:
             with os.fdopen(fd, "wb") as output:
@@ -2678,7 +2699,7 @@ def create_app(
             if size == 0:
                 raise HTTPException(status_code=422, detail="artifact body is empty")
             scoped_model = deployment_model_key(principal.workspace_id, model_id)
-            digest = deployment_controller.register_artifact(
+            digest = controller.register_artifact(
                 scoped_model, model_version, temporary_path,
                 config={"workspace_id": principal.workspace_id, "model_id": model_id},
             )
@@ -2705,6 +2726,7 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=payload.model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
             start = datetime.fromisoformat(payload.window_start.replace("Z", "+00:00"))
             end = datetime.fromisoformat(payload.window_end.replace("Z", "+00:00"))
@@ -2747,7 +2769,7 @@ def create_app(
                 "agent_image_digest": attestation.agent_image_digest,
             }
             scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
-            artifact_digest = deployment_controller.artifact_digest(scoped_model, payload.model_version)
+            artifact_digest = controller.artifact_digest(scoped_model, payload.model_version)
             if artifact_digest is None:
                 raise HTTPException(status_code=404, detail="candidate artifact is not registered")
             signed_fields["artifact_sha256"] = "sha256:" + artifact_digest
@@ -2768,7 +2790,7 @@ def create_app(
                 requests=payload.requests, errors=payload.errors,
                 p95_latency_ms=payload.p95_latency_ms, regression=payload.regression,
             )
-            deployment_result = deployment_controller.record_canary(
+            deployment_result = controller.record_canary(
                 scoped_model, payload.model_version,
                 deployment_id=deployment_object_key(principal.workspace_id, payload.deployment_id),
                 checked_by=principal.credential_id,
@@ -2811,6 +2833,7 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=payload.model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         validation = lifecycle_ledger.get_candidate_validation(
             payload.candidate_id, workspace_id=principal.workspace_id,
         )
@@ -2826,10 +2849,10 @@ def create_app(
         )
         scoped_model = deployment_model_key(principal.workspace_id, payload.model_id)
         try:
-            incumbent_artifact_digest = deployment_controller.artifact_digest(
+            incumbent_artifact_digest = controller.artifact_digest(
                 scoped_model, incumbent["model_version"],
             ) if incumbent is not None else None
-            candidate_artifact_digest = deployment_controller.artifact_digest(
+            candidate_artifact_digest = controller.artifact_digest(
                 scoped_model, payload.model_version,
             )
             incumbent_artifact_digest = (
@@ -2858,14 +2881,14 @@ def create_app(
         ):
             raise HTTPException(status_code=409, detail="trusted candidate evaluation evidence is not bound to the registered immutable artifacts")
         try:
-            deployment_controller.record_verified_candidate_validation(
+            controller.record_verified_candidate_validation(
                 scoped_model, payload.model_version, status="approved",
                 reasons=tuple(validation["reasons"]),
                 comparisons=validation["comparisons"],
                 evidence_refs=tuple(validation["evidence_refs"]),
                 validated_by=principal.credential_id,
             )
-            approval_id = deployment_controller.approve_candidate(
+            approval_id = controller.approve_candidate(
                 scoped_model, payload.model_version,
                 canary_deployment_id=deployment_object_key(
                     principal.workspace_id, payload.canary_deployment_id,
@@ -2891,8 +2914,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=payload.model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            result = deployment_controller.promote(
+            result = controller.promote(
                 deployment_model_key(principal.workspace_id, payload.model_id),
                 payload.model_version, approval_id=payload.approval_id,
             )
@@ -2915,8 +2939,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="deployment:approve",
             model_id=model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            result = deployment_controller.rollback(
+            result = controller.rollback(
                 deployment_model_key(principal.workspace_id, model_id),
                 approved_by=principal.credential_id, reason=payload.reason,
             )
@@ -2939,8 +2964,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
             model_id=model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            current = deployment_controller.current(
+            current = controller.current(
                 deployment_model_key(principal.workspace_id, model_id),
             )
         except DeploymentError as exc:
@@ -2965,8 +2991,9 @@ def create_app(
             authorization, workspace_id=workspace, permission="lifecycle:admin",
             model_id=model_id,
         )
+        controller = deployment_controller_for(principal.workspace_id)
         try:
-            events = deployment_controller.list_audit(
+            events = controller.list_audit(
                 deployment_model_key(principal.workspace_id, model_id), limit,
             )
         except (ValueError, DeploymentError) as exc:
