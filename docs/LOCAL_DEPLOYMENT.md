@@ -38,8 +38,13 @@ The server obtains the artifact digest from its immutable artifact registry befo
 
 ## Operational boundary
 
-- Artifacts, deployment pointers, approvals and deployment audit records are workspace-isolated in local mode.
+- Artifacts, deployment pointers, approvals, canary records and deployment audit records are stored in physically separate local controller roots per workspace. The workspace identifier is SHA-256 hashed before it is used as a path component; model identifiers remain separately namespaced within each workspace.
 - Promotion and rollback are explicit authenticated actions; there is no automatic deployment or hidden traffic switch.
 - Canary metrics are accepted only with a valid trusted telemetry signature. Unsigned caller-supplied metrics are rejected.
 - This controller is single-host. Multi-replica deployment requires a shared transactional artifact store and a serving adapter with its own rollout/health/rollback contract.
 - Configure `MODELGUARD_DEPLOYMENT_ROOT` to select a persistent artifact/controller directory. Without it, file-backed databases use a sibling `.deployments` directory; in-memory test apps use a temporary directory.
+
+
+### Upgrade note for per-workspace deployment storage
+
+The default workspace continues to use the configured deployment root for backward compatibility. Non-default workspaces use `workspaces/<sha256(workspace_id)>` beneath that root. This implementation does not automatically migrate non-default workspace records that may exist in an older shared controller database. Before upgrading an installation that has such records, preserve the old deployment root and perform a separately verified migration; the release upgrade gate remains open until that migration path is qualified.
