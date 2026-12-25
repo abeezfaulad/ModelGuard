@@ -19,17 +19,17 @@ The following capabilities have implementation and exact-head CI evidence in the
 - Signed canary telemetry, explicit one-use local deployment approval, checksum-verified artifact-pointer promotion and rollback; deployment artifacts, approvals, canaries, pointers and audit databases are physically isolated by workspace, with restrictive POSIX directory/file permissions.
 - Investigation, alert, audit and eligible notification intent are committed atomically for the supported shared file-backed SQLite configuration. Tests inject failures at each insert boundary and cover restart, replay and concurrent connections.
 - Webhook URL credential redaction, bounded failure diagnostics, DNS answer validation and pinned HTTPS socket connections with hostname-based TLS verification.
-- Self-hosted Compose build and API/console health checks in CI.
+- Self-hosted Compose build and API/console health checks in CI; the latest qualification workflow now also runs a live signed lifecycle acceptance script from model/artifact registration through investigation, retraining authorization, candidate validation, canary, approval, promotion, rollback and audit verification. Exact-head run must pass before this is qualified.
 
 ## Release-blocking gates
 
 - [ ] Integrate and review the complete dependency-ordered PR stack; no draft PR is treated as shipped functionality.
-- [ ] Run the full end-to-end acceptance journey on a clean self-hosted deployment: register model/artifact and contract, ingest predictions/labels, create signed evaluation runs, investigate, authorize retraining, validate a candidate, attest canary telemetry, approve, promote, inspect audit, and roll back.
+- [ ] Pass the new full end-to-end acceptance journey on the exact current head in a clean self-hosted Compose stack. The journey now exercises model/artifact and contract registration, prediction/label ingestion, signed evaluation, investigation, retraining authorization/approval, candidate validation, signed canary, deployment approval, promotion, rollback and audit verification.
 - [x] Qualify paired candidate-vs-incumbent accuracy/MAE uncertainty in the release stack. Candidate comparisons verify exact paired cohort members and timestamps, support independent or caller-sized ordered blocks, and document the independence/stationarity assumptions plus multiple-testing limitations.
-- [ ] Perform security tests against the deployed configuration: workspace isolation, key rotation/custody, webhook DNS rebinding, secret redaction, authentication/session boundaries, rate limits and dependency review.
-- [ ] Exercise backup and restore of the event store and lifecycle ledger as a coordinated snapshot; record checksums, audit verification, recovery duration and accepted data-loss window.
+- [ ] Complete the adversarial security qualification against the deployed configuration. Automated coverage now includes workspace isolation, private local database/artifact permissions, artifact path traversal, immutable/checksum-verified artifacts, signed evidence, webhook DNS rebinding and secret redaction, backup tampering/symlinks and failure cleanup. Key rotation/custody, production session/MFA boundaries, egress controls and independent external penetration testing remain open.
+- [ ] Pass the coordinated backup/restore bundle drill on exact head and repeat it on a clean host. The bundle now covers the event store, lifecycle ledger, all workspace deployment databases and artifact bytes; its tests verify checksums, SQLite integrity, artifact pointers, legacy artifact-path normalization, tamper rejection, symlink rejection, failure cleanup and record an injected 10-second RPO loss window plus measured local RTO. These are test measurements, not production service objectives.
 - [ ] Verify persistent volumes, encryption keys, trusted evaluator/canary public keys, API credentials and restore procedures from a clean host.
-- [ ] Verify installation, upgrade/migration, startup, health checks, graceful shutdown and worker recovery. In particular, non-default workspace records from any prior shared deployment database are not automatically migrated into the new per-workspace roots.
+- [ ] Run the explicit legacy shared-controller migration for every existing workspace/model pair and verify all copied rows, approvals, canaries, audit entries and artifact digests before cutover. A copy-first migration utility and tests now exist; migration is not automatic and the legacy source must be retained until operator acceptance. Also verify installation, upgrade, startup, health checks, graceful shutdown and worker recovery.
 - [ ] Complete the operator documentation, known-limitations page and release notes.
 
 ## Explicit product boundaries — do not overclaim
@@ -39,7 +39,7 @@ The following capabilities have implementation and exact-head CI evidence in the
 - **Canary telemetry is agent-attested:** the signature establishes which trusted agent key attested to the submitted measurements; it is not independent proof that the telemetry agent or upstream measurement system is honest.
 - **Evaluator trust is configured out of band:** Ed25519 signatures depend on secure private-key custody and a correct evaluator implementation.
 - **SQLite deployment scope:** atomic investigation/outbox and local deployment guarantees are scoped to the documented file-backed single-host configuration. Multi-replica and PostgreSQL deployments need separate transactional and recovery qualification.
-- **Backup primitives are not disaster recovery:** scheduled/off-host backups, key recovery drills and measured RPO/RTO are not yet qualified.
+- **Backup bundles are not disaster recovery:** a coordinated local bundle and functional restore drill now exist, but scheduled/off-host backup, encrypted backup-key recovery, crash/disk-full drills on a clean host and production RPO/RTO targets are not qualified.
 - **Human approval remains explicit:** eligibility, approval, training, candidate validation, deployment approval and promotion are separate states. The product must never silently bypass configured approval policy.
 
 ## Release decision rule
