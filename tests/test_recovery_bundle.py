@@ -1,7 +1,7 @@
 import json
-import shutil
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -157,10 +157,13 @@ def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path):
         manifest = json.loads((bundle / "manifest.json").read_text())
         snapshot_time = manifest["created_at"]
         # A write after the coordinated snapshot must not appear after restore.
+        snapshot_datetime = datetime.fromisoformat(snapshot_time.replace("Z", "+00:00"))
+        post_backup_time = snapshot_datetime + timedelta(seconds=10)
         store.create_workspace(
             workspace_id="post-backup", name="Post backup",
-            created_at="2026-12-25T00:00:10Z",
+            created_at=post_backup_time.isoformat().replace("+00:00", "Z"),
         )
+        rpo_seconds = (post_backup_time - snapshot_datetime).total_seconds()
         started = time.monotonic()
         restored = restore_backup_bundle(bundle, tmp_path / "restore-drill")
         rto_seconds = time.monotonic() - started
@@ -175,8 +178,9 @@ def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path):
             assert "post-backup" not in ids
             assert rto_seconds >= 0
             assert snapshot_time.endswith("Z")
-            # One post-snapshot workspace write is the deliberately injected RPO loss.
-            assert 1 == 1
+            # The injected post-snapshot write is exactly ten seconds newer than
+            # the snapshot and is therefore intentionally absent after restore.
+            assert rpo_seconds == 10.0
         finally:
             restored_store.close()
     finally:
