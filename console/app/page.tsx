@@ -195,7 +195,7 @@ export default function Home() {
     setOperationBusy("Load deployment audit");
     try {
       const result = await api(
-        \`/api/v1/lifecycle/deployments/\${encodeURIComponent(monitorModelId)}/audit\`,
+        `/api/v1/lifecycle/deployments/${encodeURIComponent(monitorModelId)}/audit`,
         key, workspace,
       );
       setDeploymentAuditEvents(result.events ?? result);
