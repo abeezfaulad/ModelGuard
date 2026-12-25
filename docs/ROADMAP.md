@@ -63,7 +63,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Operator workflows for outbound alert delivery, artifact management, signed canary evidence, explicit local approval, local artifact-pointer promotion and checksum-verified rollback. These do not orchestrate live serving traffic.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
-- [x] API-boundary workspace isolation for model registry and model-bound routes.
+- [x] API-boundary workspace isolation for model registry and model-bound routes, with physically separate deployment artifact, approval, canary, pointer and audit stores per workspace.
 - [x] Workspace-scoped append-only security audit events for workspace and credential lifecycle actions.
 - [x] SQLite-backed fixed-window request limits per credential and unauthenticated client IP.
 - [x] Optional OIDC RS256 access-token verification against configured HTTPS issuer, audience and JWKS.
