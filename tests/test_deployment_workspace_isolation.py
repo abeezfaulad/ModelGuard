@@ -51,3 +51,11 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
         )
         assert promoted["current_version"] == "candidate"
         assert workspace_b.current("risk") is None
+
+
+    reopened = create_app(str(tmp_path / "workspace-deployment.db"), api_key=API_KEY)
+    with TestClient(reopened):
+        restored_a = reopened.state.deployment_controller_for("workspace-a")
+        restored_b = reopened.state.deployment_controller_for("workspace-b")
+        assert restored_a.current("risk")["version"] == "candidate"
+        assert restored_b.current("risk") is None
