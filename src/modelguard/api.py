@@ -2381,6 +2381,12 @@ def create_app(
                         minimum_sample_size=payload.minimum_sample_size,
                         baseline_sample_size=incumbent_run["sample_count"],
                     )
+                    expected_direction = incumbent_run["metric_name"] == "accuracy"
+                    if (incumbent_run["metric_name"] in {"accuracy", "mae"}
+                            and constraints[incumbent_run["metric_name"]].higher_is_better is not expected_direction):
+                        result = ValidationResult(
+                            "inconclusive", ("metric_direction_policy_mismatch",), result.comparisons,
+                        )
                     if payload.temporal_policy not in {"independent_pairs", "ordered_blocks"}:
                         raise ValueError("temporal_policy must be independent_pairs or ordered_blocks")
                     if payload.temporal_policy == "ordered_blocks" and payload.block_length is None:
