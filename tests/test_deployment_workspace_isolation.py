@@ -1,3 +1,6 @@
+import stat
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -30,6 +33,15 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
         ).fetchone()[0] == 0
         assert workspace_a.root != workspace_b.root
         assert workspace_a.root.parent == workspace_b.root.parent
+
+        assert stat.S_IMODE(workspace_a.root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(workspace_a.artifacts.stat().st_mode) == 0o700
+        assert stat.S_IMODE((workspace_a.root / "deployments.sqlite3").stat().st_mode) == 0o600
+        artifact_path = workspace_a.db.execute(
+            "SELECT path FROM artifacts WHERE model_id=? AND version=?",
+            ("risk", "candidate"),
+        ).fetchone()[0]
+        assert stat.S_IMODE(Path(artifact_path).stat().st_mode) == 0o600
 
         workspace_a.record_verified_candidate_validation(
             "risk", "candidate", status="approved", reasons=(),
