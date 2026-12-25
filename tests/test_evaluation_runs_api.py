@@ -432,11 +432,20 @@ def test_trusted_evaluator_attestation_unlocks_candidate_qualification(tmp_path,
             "candidate_run_id": "attested-candidate",
             "constraints": {"accuracy": {"minimum": 0.7, "max_regression": 0.05}},
             "minimum_sample_size": 4,
+            "temporal_policy": "ordered_blocks",
+            "block_length": 2,
+            "multiple_testing_family_id": "release-candidate-family",
+            "multiple_testing_family_size": 2,
         },
     )
     assert validated.status_code == 201, validated.text
     assert validated.json()["status"] == "approved"
     assert validated.json()["deployment_authorized"] is False
+    comparison = validated.json()["comparisons"]["accuracy"]
+    assert comparison["block_length"] == 2.0
+    assert comparison["multiple_testing_family_size"] == 2.0
+    assert comparison["confidence"] == pytest.approx(0.975)
+    assert "multiple_testing_family:release-candidate-family" in validated.json()["reasons"]
 
 
 def test_execution_attestation_rejects_untrusted_or_tampered_signature(tmp_path, monkeypatch):
