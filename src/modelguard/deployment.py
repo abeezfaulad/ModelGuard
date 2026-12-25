@@ -92,6 +92,24 @@ class DeploymentController:
                 "ALTER TABLE candidate_validations ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '[]'"
             )
 
+        # Migrate legacy absolute artifact paths to root-relative paths while the
+        # controller is still opened at its original root. This makes later backup
+        # restoration to a different root portable without trusting arbitrary paths.
+        with self.db:
+            for row in self.db.execute("SELECT model_id,version,path FROM artifacts").fetchall():
+                stored_path = self._artifact_path(row["path"])
+                if not stored_path.is_absolute():
+                    continue
+                try:
+                    relative_path = stored_path.resolve().relative_to(self.root)
+                except ValueError:
+                    continue
+                if relative_path.parts and relative_path.parts[0] == "artifacts":
+                    self.db.execute(
+                        "UPDATE artifacts SET path=? WHERE model_id=? AND version=?",
+                        (relative_path.as_posix(), row["model_id"], row["version"]),
+                    )
+
     @staticmethod
     def _valid(value: str, label: str) -> str:
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
@@ -105,6 +123,17 @@ class DeploymentController:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 h.update(chunk)
         return h.hexdigest()
+
+    def _artifact_path(self, stored_path: str) -> Path:
+        candidate = Path(stored_path)
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(self.root)
+        except ValueError as exc:
+            raise DeploymentError("artifact path escapes the deployment root") from exc
+        return resolved
 
     @_serialized
     def register_artifact(self, model_id: str, version: str, source: str | Path,
@@ -140,7 +169,7 @@ class DeploymentController:
                 os.replace(copied, destination)
                 os.chmod(destination, 0o600)
                 self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?)",
-                                (model_id, version, str(destination), digest, config_json))
+                                (model_id, version, destination.relative_to(self.root).as_posix(), digest, config_json))
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
@@ -345,7 +374,7 @@ class DeploymentController:
                 "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
                 (model_id, version),
             ).fetchone()
-            if artifact is None or self._digest(Path(artifact["path"])) != artifact["sha256"]:
+            if artifact is None or self._digest(self._artifact_path(artifact["path"])) != artifact["sha256"]:
                 raise DeploymentError("candidate artifact is missing or fails checksum verification")
             validation = self.db.execute(
                 "SELECT status,evidence_refs_json FROM candidate_validations WHERE model_id=? AND version=?",
@@ -393,7 +422,7 @@ class DeploymentController:
                 "SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?",
                 (model_id, version),
             ).fetchone()
-            if artifact is None or self._digest(Path(artifact["path"])) != artifact["sha256"]:
+            if artifact is None or self._digest(self._artifact_path(artifact["path"])) != artifact["sha256"]:
                 raise DeploymentError("candidate artifact checksum verification failed")
             current = self.db.execute(
                 "SELECT current_version FROM deployments WHERE model_id=?", (model_id,),
@@ -428,7 +457,7 @@ class DeploymentController:
                 raise DeploymentError("no previous deployment is available")
             target, current = row["rollback_version"], row["current_version"]
             artifact = self.db.execute("SELECT path,sha256 FROM artifacts WHERE model_id=? AND version=?", (model_id,target)).fetchone()
-            if artifact is None or self._digest(Path(artifact["path"])) != artifact["sha256"]:
+            if artifact is None or self._digest(self._artifact_path(artifact["path"])) != artifact["sha256"]:
                 raise DeploymentError("rollback artifact is missing or fails checksum verification")
             self.db.execute("UPDATE deployments SET current_version=?,rollback_version=? WHERE model_id=?", (target,current,model_id))
             self.db.execute("INSERT INTO deployment_audit(model_id,action,from_version,to_version,actor,reason) VALUES(?,?,?,?,?,?)", (model_id,"rollback",current,target,approved_by,reason))
@@ -444,7 +473,7 @@ class DeploymentController:
         ).fetchone()
         if row is None:
             return None
-        path = Path(row["path"])
+        path = self._artifact_path(row["path"])
         if not path.is_file() or self._digest(path) != row["sha256"]:
             raise DeploymentError("artifact is missing or fails checksum verification")
         return row["sha256"]
@@ -458,8 +487,8 @@ class DeploymentController:
             (model_id, version),
         ).fetchone()
         return bool(
-            row is not None and Path(row["path"]).is_file()
-            and self._digest(Path(row["path"])) == row["sha256"]
+            row is not None and self._artifact_path(row["path"]).is_file()
+            and self._digest(self._artifact_path(row["path"])) == row["sha256"]
         )
 
     @_serialized
@@ -479,7 +508,7 @@ class DeploymentController:
         row = self.db.execute("SELECT d.current_version,a.path,a.sha256,a.config_json FROM deployments d JOIN artifacts a ON a.model_id=d.model_id AND a.version=d.current_version WHERE d.model_id=?", (model_id,)).fetchone()
         if row is None:
             return None
-        path = Path(row["path"])
+        path = self._artifact_path(row["path"])
         if self._digest(path) != row["sha256"]:
             raise DeploymentError("deployed artifact checksum verification failed")
         return {"model_id": model_id, "version": row["current_version"], "artifact_path": str(path), "sha256": row["sha256"], "config": json.loads(row["config_json"])}
