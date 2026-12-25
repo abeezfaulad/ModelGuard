@@ -100,32 +100,15 @@ guard.log_label(prediction_id, 0)
 
 The default SDK records prediction metadata, not raw feature vectors. Its synchronous calls raise on network failure; integrate them off the inference critical path or wrap them in your own bounded queue. It does not silently swallow monitoring failures or guarantee offline buffering.
 
-## Local candidate validation and deployment
+## Candidate validation and local deployment
 
-The validation gate is independent of deployment. A validation result of `approved` means eligible under the supplied rules; it is not an automatic production approval.
+Candidate eligibility, operator approval, and deployment are separate transitions. The release workflow does **not** treat caller-supplied aggregate metrics or the standalone `validate_candidate` helper as trusted evidence for promotion.
 
-```python
-from modelguard.validation import MetricConstraint, validate_candidate
-from modelguard.deployment import DeploymentController
+The API workflow requires immutable, persisted evaluation runs with trusted evaluator attestations, registered contracts, matching cohort identity, exact immutable model-artifact digests, sufficient samples, and (where configured) paired candidate/incumbent uncertainty. A passing validation is still not deployment authorization. Canary telemetry must be signed by a workspace-trusted agent; an operator then performs a separate approval and one-use local promotion. See [the complete local deployment workflow](docs/LOCAL_DEPLOYMENT.md).
 
-result = validate_candidate(
-    incumbent={"f1": 0.90},
-    candidate={"f1": 0.92},
-    constraints={"f1": MetricConstraint(minimum=0.85, max_regression=0.01)},
-    candidate_sample_size=500,
-    minimum_sample_size=100,
-)
-assert result.status == "approved"
+The standalone `modelguard.validation.validate_candidate` function remains useful for offline metric-rule calculations and unit tests. Its output alone must never be used as proof of execution provenance or as authorization to promote a model.
 
-controller = DeploymentController("./modelguard-state")
-controller.register_artifact("fraud", "1.0.0", "./model.bin",
-                             config={"decision_threshold": 0.5})
-controller.promote("fraud", "1.0.0", validation_status=result.status,
-                   approved_by="named-operator")
-# If a later promotion is made, rollback restores the exact prior artifact.
-```
-
-The local deployment controller is single-host infrastructure. It is not a distributed rollout manager and must not be treated as a substitute for Kubernetes, cloud deployment controls, or safety mechanisms in critical inference paths.
+The local deployment controller is single-host infrastructure. Promotion updates a local artifact pointer; it does not switch live inference traffic, orchestrate replicas, or replace Kubernetes/cloud deployment controls. Rollback restores the exact prior artifact pointer after checksum verification.
 
 ## API endpoints
 
