@@ -1,3 +1,4 @@
+import stat
 from concurrent.futures import ThreadPoolExecutor
 
 from modelguard.lifecycle import CanaryPolicy, LifecycleLedger
@@ -27,3 +28,13 @@ def test_lifecycle_ledger_serializes_concurrent_audit_appends_and_backup(tmp_pat
     assert restored.db.execute("SELECT COUNT(*) FROM canary_checks").fetchone()[0] == 32
     assert restored.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     restored.close()
+
+
+
+def test_file_backed_lifecycle_database_is_private(tmp_path):
+    database = tmp_path / "private-lifecycle.sqlite3"
+    ledger = LifecycleLedger(database)
+    try:
+        assert stat.S_IMODE(database.stat().st_mode) == 0o600
+    finally:
+        ledger.close()
