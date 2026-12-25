@@ -612,3 +612,30 @@ def test_attested_historical_comparison_rejects_different_cohorts(tmp_path, monk
     assert response.json()["status"] == "incomparable"
     assert response.json()["degradation_supported"] is None
     assert response.json()["reason"] == "attested_population_artifact_or_evaluator_identity_differs"
+
+
+def test_candidate_validation_requires_explicit_temporal_and_family_policy(tmp_path):
+    client = _client(tmp_path / "candidate-temporal-policy.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _setup(client, headers)
+    base = {
+        "candidate_id": "risk-v2-policy", "model_id": "risk",
+        "incumbent_metrics": {"accuracy": 0.8},
+        "candidate_metrics": {"accuracy": 0.85},
+        "baseline_sample_size": 40, "candidate_sample_size": 40,
+        "constraints": {"accuracy": {"minimum": 0.7}},
+        "minimum_sample_size": 4,
+    }
+    missing_block = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "temporal_policy": "ordered_blocks"},
+    )
+    assert missing_block.status_code == 422
+    assert "explicit block_length" in missing_block.json()["detail"]
+
+    missing_family = client.post(
+        "/api/v1/lifecycle/candidates/validate", headers=headers,
+        json={**base, "multiple_testing_family_size": 2},
+    )
+    assert missing_family.status_code == 422
+    assert "multiple_testing_family_id" in missing_family.json()["detail"]
