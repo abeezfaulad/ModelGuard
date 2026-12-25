@@ -7,7 +7,6 @@ import hashlib
 import json
 import secrets
 import sqlite3
-import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
