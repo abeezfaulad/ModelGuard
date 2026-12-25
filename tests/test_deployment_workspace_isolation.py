@@ -1,3 +1,4 @@
+import shutil
 import stat
 from pathlib import Path
 
@@ -5,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from modelguard.api import create_app
-from modelguard.deployment import DeploymentError
+from modelguard.deployment import DeploymentController, DeploymentError
 
 
 API_KEY = "workspace-deployment-isolation-test-key-32-characters"
@@ -75,3 +76,43 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
         restored_b = reopened.state.deployment_controller_for("workspace-b")
         assert restored_a.current("risk")["version"] == "candidate"
         assert restored_b.current("risk") is None
+
+
+
+def test_legacy_absolute_artifact_paths_migrate_and_survive_root_relocation(tmp_path):
+    original_root = tmp_path / "deployment-original"
+    artifact_source = tmp_path / "model.bin"
+    artifact_source.write_bytes(b"portable-artifact")
+    controller = DeploymentController(original_root)
+    expected_digest = controller.register_artifact(
+        "risk", "candidate", artifact_source,
+    )
+    artifact_path = original_root / "artifacts" / "risk" / "candidate" / "model.artifact"
+
+    # Simulate a database created by the earlier absolute-path format.
+    controller.db.execute(
+        "UPDATE artifacts SET path=? WHERE model_id=? AND version=?",
+        (str(artifact_path), "risk", "candidate"),
+    )
+    controller.db.commit()
+    controller.close()
+
+    # Opening at the original root migrates the path to a root-relative value.
+    migrated = DeploymentController(original_root)
+    stored_path = migrated.db.execute(
+        "SELECT path FROM artifacts WHERE model_id=? AND version=?",
+        ("risk", "candidate"),
+    ).fetchone()[0]
+    assert not Path(stored_path).is_absolute()
+    assert stored_path == "artifacts/risk/candidate/model.artifact"
+    migrated.close()
+
+    relocated_root = tmp_path / "deployment-restored-elsewhere"
+    shutil.copytree(original_root, relocated_root)
+    restored = DeploymentController(relocated_root)
+    try:
+        assert restored.artifact_digest("risk", "candidate") == expected_digest
+        assert restored.has_artifact("risk", "candidate")
+        assert restored.current("risk") is None
+    finally:
+        restored.close()
