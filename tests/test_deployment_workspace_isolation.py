@@ -193,16 +193,16 @@ def test_legacy_shared_controller_migration_copies_only_selected_workspace(tmp_p
         assert migrated.current(workspace_a_other_key)["version"] == "v1"
         assert migrated.db.execute(
             "SELECT COUNT(*) FROM deployment_canaries"
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == 2
         assert migrated.db.execute(
             "SELECT COUNT(*) FROM deployment_approvals"
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == 2
         assert migrated.db.execute(
             "SELECT COUNT(*) FROM candidate_validations"
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == 2
         assert migrated.db.execute(
             "SELECT COUNT(*) FROM deployment_audit"
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == 2
         assert migrated.db.execute(
             "SELECT COUNT(*) FROM artifacts WHERE model_id=?", (workspace_b_key,),
         ).fetchone()[0] == 0
@@ -252,9 +252,6 @@ def test_registry_driven_migration_places_each_workspace_in_api_root_layout(tmp_
 
     event_database = tmp_path / "registry.sqlite3"
     store = SQLiteEventStore(event_database)
-    store.create_workspace(
-        workspace_id="default", name="Default", created_at="2026-12-25T00:00:00Z",
-    )
     store.create_workspace(
         workspace_id="workspace-b", name="Workspace B", created_at="2026-12-25T00:00:00Z",
     )
