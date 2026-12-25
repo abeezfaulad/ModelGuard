@@ -35,7 +35,7 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | Retraining | Persisted investigation evidence, contract-bound authorization and approval-time revalidation |
 | Canary gate | Workspace-trusted Ed25519 telemetry attestations bound to the exact artifact digest and telemetry window |
 | Local deployment | Size-limited artifact upload, immutable SHA-256 storage, one-use approval, explicit local pointer promotion, audit history and exact checksum-verified rollback |
-| CI | Python 3.10–3.12 test, compile and lint matrix |
+| CI | Python 3.12–3.14 test, compile and lint matrix plus strict dependency audit |
 
 Statistical outputs are measurements, not universal thresholds. The KS implementation returns the statistic only; it does not claim a p-value. PSI thresholds must be configured for the application and validated against its operating conditions.
 
@@ -43,7 +43,7 @@ The deployment controller is a **single-host local artifact pointer**, not a ser
 
 ## Quick start: core library
 
-Python 3.10 or newer:
+Python 3.12 or newer:
 
 ```bash
 python -m venv .venv
