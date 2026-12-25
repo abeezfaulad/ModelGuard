@@ -42,6 +42,7 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
             p95_latency_ms=40, regression=0, minimum_requests=10,
             maximum_error_rate=0.05, maximum_p95_latency_ms=200,
             maximum_regression=0.05,
+            attestation_fingerprint="sha256:" + "a" * 64,
         )
         approval_id = workspace_a.approve_candidate(
             "risk", "candidate", canary_deployment_id="workspace-a-canary",
