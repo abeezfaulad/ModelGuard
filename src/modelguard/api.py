@@ -976,6 +976,8 @@ def create_app(
         confidence: float = 0.95,
         tolerance: float = 0.05,
         resamples: int = 2000,
+        baseline_run_id: str | None = None,
+        current_run_id: str | None = None,
         authorization: str | None = Header(default=None),
         workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
     ) -> dict[str, Any]:
@@ -1011,6 +1013,17 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if (baseline_run_id is None) != (current_run_id is None):
+            raise HTTPException(
+                status_code=422,
+                detail="baseline_run_id and current_run_id must be supplied together",
+            )
+        if any(
+            value is not None and (not value.strip() or len(value) > 200)
+            for value in (baseline_run_id, current_run_id)
+        ):
+            raise HTTPException(status_code=422, detail="invalid evaluation run ID")
 
         baseline_events = windows["baseline"]
         current_events = windows["current"]
@@ -1078,7 +1091,90 @@ def create_app(
                 if any(declared_task[key] != value for key, value in expected_task.items()):
                     contract_comparability["status"] = "incomparable"
                     contract_comparability["reason"] = "evaluation_contract_task_does_not_match_requested_performance_kind"
+        attested_runs = None
+        if baseline_run_id is not None and current_run_id is not None:
+            baseline_run = store.get_evaluation_run(
+                workspace_id=principal.workspace_id, run_id=baseline_run_id,
+            )
+            current_run = store.get_evaluation_run(
+                workspace_id=principal.workspace_id, run_id=current_run_id,
+            )
+            if baseline_run is None or current_run is None:
+                raise HTTPException(status_code=404, detail="historical evaluation run not found in workspace")
+            if contract_comparability["status"] != "declared_contract_match_execution_unverified":
+                response["reason"] = contract_comparability["reason"]
+                response["population_comparability"] = contract_comparability["status"]
+                if contract_comparability["status"] == "incomparable":
+                    response["status"] = "incomparable"
+                    response["interpretation"] = "windows_not_comparable_under_declared_evaluation_contracts"
+                return response
+
+            def same_utc_timestamp(actual: str, expected: str) -> bool:
+                parsed_actual = datetime.fromisoformat(actual.replace("Z", "+00:00"))
+                parsed_expected = datetime.fromisoformat(expected.replace("Z", "+00:00"))
+                return (
+                    parsed_actual.tzinfo is not None and parsed_actual.utcoffset() is not None
+                    and parsed_expected.tzinfo is not None and parsed_expected.utcoffset() is not None
+                    and parsed_actual.astimezone(timezone.utc) == parsed_expected.astimezone(timezone.utc)
+                )
+
+            run_window_match = (
+                baseline_run["model_id"] == model_id
+                and current_run["model_id"] == model_id
+                and baseline_run["model_version"] == model_version
+                and current_run["model_version"] == model_version
+                and baseline_run["performance_kind"] == performance_kind
+                and current_run["performance_kind"] == performance_kind
+                and baseline_run["metric_name"] == ("accuracy" if performance_kind == "classification" else "mae")
+                and current_run["metric_name"] == ("accuracy" if performance_kind == "classification" else "mae")
+                and same_utc_timestamp(baseline_run["window_start"], baseline_start)
+                and same_utc_timestamp(baseline_run["window_end"], baseline_end)
+                and same_utc_timestamp(current_run["window_start"], current_start)
+                and same_utc_timestamp(current_run["window_end"], current_end)
+                and same_utc_timestamp(baseline_run["labels_as_of"], labels_as_of)
+                and same_utc_timestamp(current_run["labels_as_of"], labels_as_of)
+                and baseline_run["sample_count"] == len(baseline_labeled)
+                and current_run["sample_count"] == len(current_labeled)
+                and baseline_run["contract_fingerprint"] == contract_comparability["baseline"]["fingerprints"][0]
+                and current_run["contract_fingerprint"] == contract_comparability["current"]["fingerprints"][0]
+            )
+            if not run_window_match:
+                contract_comparability["status"] = "incomparable"
+                contract_comparability["reason"] = "attested_runs_do_not_match_requested_model_windows_or_contracts"
+            elif not all(
+                run["execution_attestation_verified"] is True
+                and run["cohort_identity_verified"] is True
+                and run["model_artifact_sha256"] is not None
+                for run in (baseline_run, current_run)
+            ):
+                contract_comparability["status"] = "insufficient_evidence"
+                contract_comparability["reason"] = "trusted_execution_cohort_and_artifact_attestations_required"
+            elif any(
+                baseline_run[field] != current_run[field]
+                for field in (
+                    "cohort_fingerprint", "model_artifact_sha256",
+                    "attestation_key_id", "evaluator_version", "evaluator_image_digest",
+                )
+            ):
+                contract_comparability["status"] = "incomparable"
+                contract_comparability["reason"] = "attested_population_artifact_or_evaluator_identity_differs"
+            else:
+                contract_comparability["status"] = "attested_contract_and_population_match"
+                contract_comparability["reason"] = None
+                contract_comparability["execution_verified"] = True
+                contract_comparability["cohort_fingerprint"] = baseline_run["cohort_fingerprint"]
+                contract_comparability["model_artifact_sha256"] = baseline_run["model_artifact_sha256"]
+                attested_runs = {
+                    "baseline_run_id": baseline_run_id,
+                    "current_run_id": current_run_id,
+                    "attestation_key_id": baseline_run["attestation_key_id"],
+                    "evaluator_version": baseline_run["evaluator_version"],
+                    "evaluator_image_digest": baseline_run["evaluator_image_digest"],
+                }
+
         response["population_comparability"] = contract_comparability["status"]
+        if attested_runs is not None:
+            response["attested_evaluation_runs"] = attested_runs
         if contract_comparability["status"] == "insufficient_evidence":
             response["reason"] = contract_comparability["reason"]
             return response
@@ -1132,10 +1228,6 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"invalid comparison parameters or evidence: {exc}") from exc
 
         response["status"] = "measured"
-        # Matching fingerprints are caller-declared metadata, not execution
-        # attestation. Return descriptive metrics without a degradation decision.
-        response["degradation_supported"] = None
-        response["interpretation"] = "descriptive_metric_difference_only_execution_provenance_unverified"
         response["comparison"] = {
             "metric": metric_name,
             "baseline_value": comparison.baseline_value,
@@ -1147,6 +1239,24 @@ def create_app(
             "method": comparison.method,
             "practical_regression_tolerance": tolerance,
         }
+        if attested_runs is None:
+            # Declared fingerprints alone are not execution or population attestation.
+            response["degradation_supported"] = None
+            response["interpretation"] = "descriptive_metric_difference_only_execution_provenance_unverified"
+        else:
+            if performance_kind == "classification":
+                degradation_supported = comparison.upper < -tolerance
+                improvement_supported = comparison.lower > tolerance
+            else:
+                degradation_supported = comparison.lower > tolerance
+                improvement_supported = comparison.upper < -tolerance
+            response["degradation_supported"] = degradation_supported
+            response["improvement_supported"] = improvement_supported
+            response["interpretation"] = (
+                "attested_historical_degradation_supported"
+                if degradation_supported
+                else "attested_historical_comparison_no_supported_degradation"
+            )
         return response
 
     @app.get("/api/v1/models/{model_id}/versions/{model_version}/monitoring/regression")

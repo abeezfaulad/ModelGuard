@@ -725,7 +725,13 @@ def test_investigation_warning_creates_alert_and_alert_can_be_acknowledged(tmp_p
     assert any(event["action"] == "alert.acknowledged" for event in audit.json()["events"])
 
 
-def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "failing_table",
+    ["investigations", "alert_events", "audit_events", "notification_outbox"],
+)
+def test_investigation_bundle_rolls_back_at_every_persistence_boundary(
+    tmp_path, monkeypatch, failing_table,
+):
     import base64
     import os
     pytest.importorskip("fastapi")
@@ -757,9 +763,10 @@ def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path,
         assert destination.status_code == 201
         _register_model(client, headers)
         store = client.app.state.event_store
+        trigger_name = f"reject_{failing_table}_insert"
         store._connection.execute(
-            "CREATE TRIGGER reject_outbox_insert BEFORE INSERT ON notification_outbox "
-            "BEGIN SELECT RAISE(ABORT, 'injected outbox persistence failure'); END"
+            f"CREATE TRIGGER {trigger_name} BEFORE INSERT ON {failing_table} "
+            "BEGIN SELECT RAISE(ABORT, 'injected persistence boundary failure'); END"
         )
         store._connection.commit()
         investigation = {
@@ -782,7 +789,7 @@ def test_investigation_bundle_rolls_back_when_outbox_persistence_fails(tmp_path,
         assert store.list_audit_events(model_id="fraud", model_version="1") == []
         assert client.get("/api/v1/notifications/deliveries", headers=headers).json()["deliveries"] == []
 
-        store._connection.execute("DROP TRIGGER reject_outbox_insert")
+        store._connection.execute(f"DROP TRIGGER {trigger_name}")
         store._connection.commit()
         recovered = client.post("/api/v1/investigations", json=investigation, headers=headers)
         assert recovered.status_code == 201
