@@ -1,6 +1,6 @@
 # Backup, restore and recovery runbook
 
-**Status:** The event store and lifecycle ledger each expose an integrity-checked atomic SQLite backup primitive, with functional restore tests. Deployment state adds a third backup component: the complete deployment root, including the default controller database, every hashed per-workspace controller database, and every immutable artifact tree. All three components must be backed up and restored as one coordinated application snapshot while API and worker writes are quiesced. Scheduled/off-host backup, automated restore orchestration, PostgreSQL recovery, and measured RPO/RTO are not yet implemented or qualified. Do not treat this document as a production disaster-recovery
+**Status:** The event store and lifecycle ledger each expose an integrity-checked atomic SQLite backup primitive, with functional restore tests. Deployment state adds a third backup component: the complete deployment root, including the default controller database, every hashed per-workspace controller database, and every immutable artifact tree. All three components must be backed up and restored as one coordinated application snapshot while API and worker writes are quiesced. The repository now provides an opt-in coordinated bundle primitive that requires an explicit writer-quiesced assertion, snapshots both SQLite databases, copies every workspace deployment root and artifact, normalizes legacy absolute artifact paths in the backup copy, and emits a SHA-256 manifest. Scheduled/off-host backup, automated service orchestration, PostgreSQL recovery and production RPO/RTO targets remain unqualified. Do not treat this document as a production disaster-recovery
 certification.
 
 ## Supported primitive
@@ -14,6 +14,19 @@ The event-store restore test checks registry state, delayed labels, audit-chain 
 and SQLite integrity. The lifecycle-ledger restore test checks concurrent audit appends,
 canary records, audit-chain validity and SQLite integrity. These are functional tests,
 not crash-injection or operational recovery drills.
+
+## Coordinated bundle primitive
+
+Use `modelguard.recovery.create_backup_bundle` only after stopping API and notification-worker writers. It refuses to run unless `writes_quiesced=True` is explicitly supplied. The function creates a new bundle directory containing `event-store.sqlite3`, `lifecycle-ledger.sqlite3`, the complete `deployments/` tree and a SHA-256 manifest. It validates SQLite integrity and every artifact referenced by a deployment database. Legacy absolute artifact paths are rewritten to root-relative paths in the backup copy; the live legacy database is not modified.
+
+`verify_backup_bundle(bundle)` checks the exact file set, sizes, checksums, SQLite integrity and deployment artifact digests. `restore_backup_bundle(bundle, new_root)` verifies first and restores into a new, non-existing directory; it never overwrites an existing install. Configure the restored service with:
+
+- `MODELGUARD_DATABASE=<new_root>/event-store.sqlite3`
+- `MODELGUARD_DEPLOYMENT_ROOT=<new_root>/deployments`
+
+The lifecycle ledger path is derived as `<MODELGUARD_DATABASE>.lifecycle`; therefore copy/rename the bundled `lifecycle-ledger.sqlite3` to that exact sibling path before starting the service. Restore into an isolated location first; do not replace a live deployment in place.
+
+This primitive relies on the operator actually quiescing every API and worker writer. The boolean is an explicit caller assertion, not an OS-level process lock or distributed write barrier.
 
 ## Operator procedure (single-node SQLite)
 
@@ -60,11 +73,10 @@ PRAGMA foreign_key_check;
 - Automated scheduled backups with failure alerts and a manifest covering event store, lifecycle ledger, every workspace deployment database and all artifact bytes.
 - Encrypted, off-host copies and tested key recovery.
 - Retention/rotation for backup artifacts and protection against ransomware deletion.
-- Crash-injection tests during writes and during backup replacement.
+- Crash-injection tests during writes, bundle creation and restore publication.
 - Restore drills from both recent and older backups, including schema migrations, legacy absolute-path migration, deployment-root relocation and clean-host verification.
 - Concurrent writer/backup testing and disk-full/permission-failure testing.
-- Documented and measured recovery point objective (RPO) and recovery time objective
-  (RTO), including the maximum accepted loss window.
+- Documented production RPO/RTO targets and repeated measurements under realistic data volume, concurrent load, storage contention and host failure. The test suite records an injected 10-second post-snapshot loss window and measured local restore duration; this is a functional drill, not a production SLA.
 - PostgreSQL-specific backup, point-in-time recovery and restore qualification for
   multi-user deployments.
 
