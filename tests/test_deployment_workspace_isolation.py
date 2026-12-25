@@ -264,7 +264,7 @@ def test_registry_driven_migration_places_each_workspace_in_api_root_layout(tmp_
         created_at="2026-12-25T00:00:00Z", workspace_id="default",
     )
     store.register_model(
-        model_id="risk", display_name="Workspace B risk",
+        model_id="risk-b", display_name="Workspace B risk",
         created_at="2026-12-25T00:00:00Z", workspace_id="workspace-b",
     )
 
@@ -276,7 +276,7 @@ def test_registry_driven_migration_places_each_workspace_in_api_root_layout(tmp_
     )
     workspace_b_key = (
         hashlib.sha256(b"workspace-b").hexdigest()[:16] + "-"
-        + hashlib.sha256(b"risk").hexdigest()[:24]
+        + hashlib.sha256(b"risk-b").hexdigest()[:24]
     )
     default_source = tmp_path / "default.bin"
     workspace_b_source = tmp_path / "workspace-b.bin"
