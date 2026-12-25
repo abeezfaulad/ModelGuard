@@ -46,7 +46,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
-- [ ] Complete paired candidate-vs-incumbent uncertainty qualification: trusted paired per-observation bootstrap exists in a separate draft branch but is not yet integrated into this release stack; temporal dependence/block-bootstrap policy and broad metric coverage remain open.
+- [x] Trusted same-cohort candidate-vs-incumbent accuracy/MAE qualification supports paired percentile bootstrap with explicit independent-pair or ordered circular-block policy and predeclared Bonferroni family size. Block length and family membership remain caller-declared; adaptive repeated looks, broader metric coverage and non-stationarity controls remain open.
 - [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
 - [x] Candidate validation with metric constraints and independent incumbent/candidate minimum-sample sufficiency; missing baseline sample counts fail closed, and passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
