@@ -34,6 +34,7 @@ from modelguard.storage.sqlite import EventConflictError, RegistryConflictError
 from modelguard.notifications import NotificationService, NotificationConfigurationError
 from modelguard.deployment import DeploymentController, DeploymentError
 from modelguard.evaluation import assess_window_contract_comparability
+from modelguard.monitoring.block_bootstrap import compare_paired_block_bootstrap
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
 )
@@ -236,6 +237,12 @@ class CandidateValidationIn(BaseModel):
     baseline_sample_size: int | None = Field(default=None, ge=0)
     candidate_sample_size: int | None = Field(default=None, ge=0)
     minimum_sample_size: int = Field(default=30, ge=1)
+    confidence: float = Field(default=0.95, ge=0.5, le=0.999)
+    bootstrap_resamples: int = Field(default=2000, ge=200, le=100000)
+    temporal_policy: str = "independent_pairs"
+    block_length: int | None = Field(default=None, ge=2, le=100000)
+    multiple_testing_family_id: str | None = Field(default=None, min_length=1, max_length=200)
+    multiple_testing_family_size: int = Field(default=1, ge=1, le=20)
 
 
 class CanaryTelemetryAttestationIn(BaseModel):
@@ -2366,6 +2373,97 @@ def create_app(
                         minimum_sample_size=payload.minimum_sample_size,
                         baseline_sample_size=incumbent_run["sample_count"],
                     )
+                    if payload.temporal_policy not in {"independent_pairs", "ordered_blocks"}:
+                        raise ValueError("temporal_policy must be independent_pairs or ordered_blocks")
+                    if payload.temporal_policy == "ordered_blocks" and payload.block_length is None:
+                        raise ValueError("ordered_blocks requires an explicit block_length")
+                    if payload.temporal_policy == "independent_pairs" and payload.block_length is not None:
+                        raise ValueError("block_length is only valid with ordered_blocks")
+                    if payload.multiple_testing_family_size > 1 and not payload.multiple_testing_family_id:
+                        raise ValueError("multiple_testing_family_id is required when family_size exceeds one")
+                    if result.status == "approved":
+                        baseline_events = store.prediction_window(
+                            model_id=payload.model_id,
+                            model_version=incumbent_run["model_version"],
+                            start=incumbent_run["window_start"],
+                            end=incumbent_run["window_end"],
+                            labels_as_of=incumbent_run["labels_as_of"],
+                        )
+                        candidate_events = store.prediction_window(
+                            model_id=payload.model_id,
+                            model_version=candidate_run["model_version"],
+                            start=candidate_run["window_start"],
+                            end=candidate_run["window_end"],
+                            labels_as_of=candidate_run["labels_as_of"],
+                        )
+                        def index_members(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
+                            indexed: dict[str, dict[str, Any]] = {}
+                            for event in events:
+                                if event.get("label") is None:
+                                    continue
+                                member = event.get("cohort_member_fingerprint")
+                                if not isinstance(member, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", member) is None or member in indexed:
+                                    return None
+                                indexed[member] = event
+                            return indexed
+                        baseline_by_member = index_members(baseline_events)
+                        candidate_by_member = index_members(candidate_events)
+                        if (baseline_by_member is None or candidate_by_member is None
+                                or not baseline_by_member or set(baseline_by_member) != set(candidate_by_member)):
+                            result = ValidationResult("inconclusive", ("paired_cohort_members_missing_duplicated_or_mismatched",), result.comparisons)
+                        else:
+                            baseline_order = sorted(baseline_by_member, key=lambda member: (baseline_by_member[member]["occurred_at"], member))
+                            candidate_order = sorted(candidate_by_member, key=lambda member: (candidate_by_member[member]["occurred_at"], member))
+                            if baseline_order != candidate_order:
+                                result = ValidationResult("inconclusive", ("paired_temporal_order_mismatch",), result.comparisons)
+                            else:
+                                metric_name = incumbent_run["metric_name"]
+                                if metric_name == "accuracy":
+                                    baseline_values = [float(baseline_by_member[m]["prediction"] == baseline_by_member[m]["label"]) for m in baseline_order]
+                                    candidate_values = [float(candidate_by_member[m]["prediction"] == candidate_by_member[m]["label"]) for m in candidate_order]
+                                elif metric_name == "mae":
+                                    raw = [(baseline_by_member[m]["prediction"], baseline_by_member[m]["label"], candidate_by_member[m]["prediction"], candidate_by_member[m]["label"]) for m in baseline_order]
+                                    if any(any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(float(v)) for v in row) for row in raw):
+                                        result = ValidationResult("inconclusive", ("paired_regression_values_invalid",), result.comparisons)
+                                        raw = []
+                                    baseline_values = [abs(float(row[0]) - float(row[1])) for row in raw]
+                                    candidate_values = [abs(float(row[2]) - float(row[3])) for row in raw]
+                                else:
+                                    raise ValueError("paired uncertainty supports only accuracy and mae evaluation runs")
+                                if result.status == "approved":
+                                    effective_confidence = 1 - (1 - payload.confidence) / payload.multiple_testing_family_size
+                                    if effective_confidence > 0.999:
+                                        raise ValueError("multiple-testing correction exceeds supported confidence")
+                                    block_length = payload.block_length or 1
+                                    seed = int.from_bytes(hashlib.sha256((payload.incumbent_run_id + "\\0" + payload.candidate_run_id).encode()).digest()[:8], "big")
+                                    paired = compare_paired_block_bootstrap(
+                                        baseline_values, candidate_values, block_length=block_length,
+                                        confidence=effective_confidence, resamples=payload.bootstrap_resamples, seed=seed,
+                                    )
+                                    tolerance = constraints[metric_name].max_regression
+                                    confirmed = paired.upper < -tolerance if metric_name == "accuracy" else paired.lower > tolerance
+                                    uncertain = (paired.lower < -tolerance <= paired.upper) if metric_name == "accuracy" else (paired.lower <= tolerance < paired.upper)
+                                    comparisons = {key: dict(value) for key, value in result.comparisons.items()}
+                                    comparisons[metric_name].update({
+                                        "paired_difference": paired.difference, "confidence_lower": paired.lower,
+                                        "confidence_upper": paired.upper, "confidence": paired.confidence,
+                                        "paired_sample_count": float(paired.sample_count),
+                                        "bootstrap_resamples": float(paired.resamples),
+                                        "block_length": float(paired.block_length),
+                                        "multiple_testing_family_size": float(payload.multiple_testing_family_size),
+                                    })
+                                    reasons = list(result.reasons)
+                                    if payload.multiple_testing_family_id:
+                                        reasons.append("multiple_testing_family:" + payload.multiple_testing_family_id)
+                                    if confirmed:
+                                        reasons.append("statistically_confirmed_regression:" + metric_name)
+                                        status = "rejected"
+                                    elif uncertain:
+                                        reasons.append("statistical_uncertainty_overlaps_regression_tolerance:" + metric_name)
+                                        status = "inconclusive"
+                                    else:
+                                        status = result.status
+                                    result = ValidationResult(status, tuple(dict.fromkeys(reasons)), comparisons)
             else:
                 if any(value is None for value in (
                     payload.incumbent_metrics, payload.candidate_metrics,
