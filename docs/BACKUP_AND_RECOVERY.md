@@ -33,11 +33,12 @@ not crash-injection or operational recovery drills.
    include API keys, bearer tokens or feature payloads in the manifest.
 5. Before restore, preserve the failed database as read-only evidence. Never overwrite
    the only available copy.
-6. Restore both selected backups to a new path, then verify:
+6. Restore the event store and lifecycle ledger to their selected new paths. Restore the deployment root at the same absolute path recorded in its controller database: current artifact rows store absolute artifact paths, so relocating `MODELGUARD_DEPLOYMENT_ROOT` is not supported without a separately verified path-rewrite migration. Then verify:
    - `PRAGMA integrity_check` returns exactly `ok`;
    - `PRAGMA foreign_key_check` returns no rows;
    - the application opens the restored event store, lifecycle ledger and every
-     workspace deployment controller; event-store/lifecycle audit verifiers report
+     workspace deployment controller at the preserved deployment-root path;
+     event-store/lifecycle audit verifiers report
      `valid: true`, and every artifact referenced by a deployment pointer/approval is
      present and passes its recorded SHA-256 check;
    - expected workspace/model counts and a known prediction/label sample are present;
@@ -60,7 +61,7 @@ PRAGMA foreign_key_check;
 - Encrypted, off-host copies and tested key recovery.
 - Retention/rotation for backup artifacts and protection against ransomware deletion.
 - Crash-injection tests during writes and during backup replacement.
-- Restore drills from both recent and older backups, including schema migrations.
+- Restore drills from both recent and older backups, including schema migrations and deployment-root relocation/path-rewrite qualification.
 - Concurrent writer/backup testing and disk-full/permission-failure testing.
 - Documented and measured recovery point objective (RPO) and recovery time objective
   (RTO), including the maximum accepted loss window.
