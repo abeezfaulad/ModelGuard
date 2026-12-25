@@ -14,8 +14,10 @@ def test_deployment_state_is_physically_isolated_between_workspaces(tmp_path):
         workspace_a = app.state.deployment_controller_for("workspace-a")
         workspace_b = app.state.deployment_controller_for("workspace-b")
 
-        digest = workspace_a.register_artifact_bytes(
-            "risk", "candidate", b"workspace-a-artifact",
+        artifact_source = tmp_path / "workspace-a-artifact.bin"
+        artifact_source.write_bytes(b"workspace-a-artifact")
+        digest = workspace_a.register_artifact(
+            "risk", "candidate", artifact_source,
         )
         assert len(digest) == 64
         assert workspace_a.current("risk") is None
