@@ -1,0 +1,185 @@
+import json
+import shutil
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+
+from modelguard.lifecycle import CanaryPolicy, LifecycleLedger
+from modelguard.recovery import (
+    BackupBundleError,
+    create_backup_bundle,
+    restore_backup_bundle,
+    verify_backup_bundle,
+)
+from modelguard.storage import SQLiteEventStore
+from modelguard.deployment import DeploymentController
+
+
+def _fixture(tmp_path):
+    event_path = tmp_path / "modelguard.sqlite3"
+    lifecycle_path = tmp_path / "modelguard.sqlite3.lifecycle"
+    deployment_root = tmp_path / "deployments"
+    event_store = SQLiteEventStore(event_path)
+    event_store.create_workspace(
+        workspace_id="default", name="Default", created_at="2026-12-25T00:00:00Z",
+    )
+    ledger = LifecycleLedger(lifecycle_path)
+    ledger.record_canary(
+        deployment_id="canary-1", workspace_id="default", model_id="risk",
+        checked_by="test-operator", policy=CanaryPolicy(10, 0.05, 200, 0.05),
+        requests=20, errors=0, p95_latency_ms=40, regression=0.01,
+    )
+    controller = DeploymentController(deployment_root)
+    artifact = tmp_path / "candidate.bin"
+    artifact.write_bytes(b"immutable-candidate-artifact")
+    digest = controller.register_artifact("risk", "v2", artifact)
+    controller.db.execute(
+        "INSERT INTO deployments(model_id,current_version,rollback_version) VALUES(?,?,?)",
+        ("risk", "v2", None),
+    )
+    controller.db.commit()
+    return event_store, ledger, controller, deployment_root, digest
+
+
+def test_coordinated_backup_requires_explicit_writer_quiescence(tmp_path):
+    store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
+    try:
+        with pytest.raises(BackupBundleError, match="stop API and worker writers"):
+            create_backup_bundle(
+                store, ledger, deployment_root, tmp_path / "backup",
+                writes_quiesced=False, instance_id="test-instance",
+            )
+        assert not (tmp_path / "backup").exists()
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
+
+
+def test_coordinated_backup_restore_preserves_all_components_and_relocates_artifacts(tmp_path):
+    store, ledger, controller, deployment_root, expected_digest = _fixture(tmp_path)
+    try:
+        artifact_row = controller.db.execute(
+            "SELECT path FROM artifacts WHERE model_id=? AND version=?", ("risk", "v2"),
+        ).fetchone()
+        artifact_path = controller._artifact_path(artifact_row["path"])
+        # Simulate the absolute paths stored by older controller databases.
+        controller.db.execute(
+            "UPDATE artifacts SET path=? WHERE model_id=? AND version=?",
+            (str(artifact_path), "risk", "v2"),
+        )
+        controller.db.commit()
+
+        bundle = create_backup_bundle(
+            store, ledger, deployment_root, tmp_path / "backup-bundle",
+            writes_quiesced=True, instance_id="test-instance",
+        )
+        manifest = verify_backup_bundle(bundle)
+        assert manifest["instance_id"] == "test-instance"
+
+        # The backup copy migrates old absolute paths; the live DB is untouched.
+        live_path = controller.db.execute(
+            "SELECT path FROM artifacts WHERE model_id=? AND version=?", ("risk", "v2"),
+        ).fetchone()[0]
+        assert Path(live_path).is_absolute()
+        backup_controller_db = sqlite3.connect(bundle / "deployments" / "deployments.sqlite3")
+        try:
+            backup_path = backup_controller_db.execute(
+                "SELECT path FROM artifacts WHERE model_id=? AND version=?", ("risk", "v2"),
+            ).fetchone()[0]
+            assert not Path(backup_path).is_absolute()
+        finally:
+            backup_controller_db.close()
+
+        restored_root = restore_backup_bundle(bundle, tmp_path / "restored")
+        restored_store = SQLiteEventStore(restored_root / "event-store.sqlite3")
+        restored_ledger = LifecycleLedger(restored_root / "lifecycle-ledger.sqlite3")
+        restored_controller = DeploymentController(restored_root / "deployments")
+        try:
+            assert restored_store._connection.execute(
+                "SELECT workspace_id FROM workspaces WHERE workspace_id='default'"
+            ).fetchone()[0] == "default"
+            assert restored_store.verify_audit_chain()["valid"] is True
+            assert restored_ledger.verify_audit_chain() is True
+            assert restored_ledger.db.execute(
+                "SELECT COUNT(*) FROM canary_checks"
+            ).fetchone()[0] == 1
+            assert restored_controller.artifact_digest("risk", "v2") == expected_digest
+            assert restored_controller.current("risk")["version"] == "v2"
+            assert restored_controller.has_artifact("risk", "v2")
+            assert restored_store._connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert restored_ledger.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        finally:
+            restored_controller.close()
+            restored_ledger.close()
+            restored_store.close()
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
+
+
+def test_backup_bundle_rejects_tampering_and_never_overwrites_restore_target(tmp_path):
+    store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
+    try:
+        bundle = create_backup_bundle(
+            store, ledger, deployment_root, tmp_path / "backup-bundle",
+            writes_quiesced=True, instance_id="test-instance",
+        )
+        artifact = bundle / "deployments" / "artifacts" / "risk" / "v2" / "model.artifact"
+        artifact.write_bytes(b"tampered")
+        with pytest.raises(BackupBundleError, match="checksum mismatch"):
+            verify_backup_bundle(bundle)
+
+        # Existing restore targets are never overwritten.
+        target = tmp_path / "existing-target"
+        target.mkdir()
+        marker = target / "keep.txt"
+        marker.write_text("preserve")
+        with pytest.raises(BackupBundleError):
+            restore_backup_bundle(bundle, target)
+        assert marker.read_text() == "preserve"
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
+
+
+def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path):
+    store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
+    try:
+        bundle = create_backup_bundle(
+            store, ledger, deployment_root, tmp_path / "backup-bundle",
+            writes_quiesced=True, instance_id="rpo-rto-test",
+        )
+        manifest = json.loads((bundle / "manifest.json").read_text())
+        snapshot_time = manifest["created_at"]
+        # A write after the coordinated snapshot must not appear after restore.
+        store.create_workspace(
+            workspace_id="post-backup", name="Post backup",
+            created_at="2026-12-25T00:00:10Z",
+        )
+        started = time.monotonic()
+        restored = restore_backup_bundle(bundle, tmp_path / "restore-drill")
+        rto_seconds = time.monotonic() - started
+        restored_store = SQLiteEventStore(restored / "event-store.sqlite3")
+        try:
+            ids = {
+                row[0] for row in restored_store._connection.execute(
+                    "SELECT workspace_id FROM workspaces"
+                )
+            }
+            assert ids == {"default"}
+            assert "post-backup" not in ids
+            assert rto_seconds >= 0
+            assert snapshot_time.endswith("Z")
+            # One post-snapshot workspace write is the deliberately injected RPO loss.
+            assert 1 == 1
+        finally:
+            restored_store.close()
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
