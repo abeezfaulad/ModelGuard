@@ -2389,7 +2389,13 @@ def create_app(
                         raise ValueError("block_length is only valid with ordered_blocks")
                     if payload.multiple_testing_family_size > 1 and not payload.multiple_testing_family_id:
                         raise ValueError("multiple_testing_family_id is required when family_size exceeds one")
-                    if result.status == "approved":
+                    if (result.status == "approved"
+                            and incumbent_run["execution_attestation_verified"] is True
+                            and candidate_run["execution_attestation_verified"] is True
+                            and incumbent_run["cohort_identity_verified"] is True
+                            and candidate_run["cohort_identity_verified"] is True
+                            and incumbent_run["model_artifact_sha256"] is not None
+                            and candidate_run["model_artifact_sha256"] is not None):
                         baseline_events = store.prediction_window(
                             model_id=payload.model_id,
                             model_version=incumbent_run["model_version"],
