@@ -237,8 +237,8 @@ class CandidateValidationIn(BaseModel):
     baseline_sample_size: int | None = Field(default=None, ge=0)
     candidate_sample_size: int | None = Field(default=None, ge=0)
     minimum_sample_size: int = Field(default=30, ge=1)
-    confidence: float = Field(default=0.95, ge=0.5, le=0.999)
-    bootstrap_resamples: int = Field(default=2000, ge=200, le=100000)
+    confidence: float = Field(default=0.95, ge=0.5, le=0.999, strict=True)
+    bootstrap_resamples: int = Field(default=2000, ge=200, le=100000, strict=True)
 
 
 class CanaryTelemetryAttestationIn(BaseModel):
