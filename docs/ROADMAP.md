@@ -35,7 +35,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Append-only, hash-linked audit events for policy creation and computed investigations, with chain verification.
 - [ ] Signed external audit export, per-user actor identity, and independent evidence provenance for externally supplied aggregate counts.
 - [ ] Separate measured facts from hypotheses, preserve per-signal provenance, and prevent correlated signals from being presented as causal root causes.
-- [ ] Make investigation persistence, audit append, alert creation and notification intent atomic or deterministically recoverable across crash/restart.
+- [x] Make investigation persistence, audit append, alert creation and notification intent atomic for the supported shared file-backed SQLite configuration; failure injection covers all four insert boundaries, with restart, idempotent replay and concurrent-connection tests. Remote delivery remains at-least-once.
 - [x] Monitoring endpoints distinguish measured, warning/shift and insufficient-evidence states.
 - [x] Persisted immutable model/version policies and explicit warning/degraded/healthy/insufficient-evidence decision rules.
 - [ ] Workspace-scoped policy inheritance, policy approval workflow and policy change authorization.
@@ -46,7 +46,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 
 ## Stage 4 — Lifecycle safety
 - [ ] Isolated reproducible retraining and immutable dataset construction with label cutoff, schema/preprocessing, code/configuration and artifact provenance.
-- [ ] Candidate-vs-incumbent evaluation on comparable populations with statistical uncertainty, guardrails and schema compatibility checks; initial independent-window accuracy/MAE interval primitives exist but are not yet wired into candidate validation.
+- [ ] Complete paired candidate-vs-incumbent uncertainty qualification: trusted paired per-observation bootstrap exists in a separate draft branch but is not yet integrated into this release stack; temporal dependence/block-bootstrap policy and broad metric coverage remain open.
 - [x] Policy-gated retraining eligibility from persisted server-recomputed performance evidence; explicit approval is separate from authorization.
 - [x] Candidate validation with metric constraints and independent incumbent/candidate minimum-sample sufficiency; missing baseline sample counts fail closed, and passing validation does not authorize deployment.
 - [x] Local artifact registration and SHA-256 integrity verification.
@@ -60,7 +60,7 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [x] Initial console controls for manual retention, retraining authorization/approval, candidate validation, and canary evaluation.
 - [x] Operator console monitoring queries for delayed-label classification/regression, confidence reliability, and operational health; investigation history/evaluation and model audit history.
 - [x] Persist warning/degraded investigation alerts, expose model-version-scoped alert history, and support audited human acknowledgement.
-- [ ] Complete remaining operator workflows: outbound alert delivery, artifact management, deployment promotion, and rollback.
+- [x] Operator workflows for outbound alert delivery, artifact management, signed canary evidence, explicit local approval, local artifact-pointer promotion and checksum-verified rollback. These do not orchestrate live serving traffic.
 - [ ] Browser OIDC authorization-code/PKCE sessions, secure server-side sessions, and full production authentication UX.
 - [x] Hashed service API credentials, role-based permissions, revocation and expiry.
 - [x] API-boundary workspace isolation for model registry and model-bound routes.
@@ -71,9 +71,9 @@ This is a target plan, not a claim that every capability exists. The product acc
 - [ ] MFA enforcement/step-up claims, SAML/SCIM, multi-issuer trust, distributed ingress abuse controls and production secret-manager integration.
 
 ## Stage 6 — Release qualification
-- [ ] End-to-end reliability experiment.
-- [x] Initial adversarial workspace, concurrency, audit-chain, and backup/restore regression tests (limited coverage; not a full failure-injection campaign).
-- [ ] Broader failure injection, resource-limit tests, and coordinated recovery qualification with measured RPO/RTO.
+- [ ] End-to-end reliability experiment across the complete deployed workflow, including external evaluator/telemetry agents and recovery from operational faults.
+- [x] Adversarial workspace, concurrency, audit-chain, atomic investigation failure-injection, and functional backup/restore regression tests (not a full disaster-recovery drill).
+- [ ] Broader failure injection, resource-limit tests, and coordinated recovery qualification with measured RPO/RTO; current atomic investigation failure injection and functional backup/restore tests are narrower.
 - [ ] Independent security and dependency review.
 - [x] Clean Docker Compose installation and API/console health smoke test in CI.
 - [ ] Upgrade-path, off-host backup, coordinated restore automation, and independent release-readiness report.
