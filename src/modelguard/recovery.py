@@ -77,6 +77,10 @@ def _normalize_and_verify_deployment_databases(
                 for row in rows:
                     stored = Path(row["path"])
                     if stored.is_absolute():
+                        if legacy_source_root is None:
+                            raise BackupBundleError(
+                                "backup bundle contains an unmigrated absolute artifact path"
+                            )
                         source_controller_root = controller_root
                         if legacy_source_root is not None:
                             try:
