@@ -22,7 +22,7 @@
 3. Test rate limits and abuse controls behind the intended reverse proxy; current limits are process/local SQLite controls, not distributed ingress protection.
 4. Verify deployment-controlled outbound egress, DNS rebinding behavior under the production resolver/network path, and webhook allowlist change procedures.
 5. Perform clean-host restore, crash interruption, disk-full, permission failure, backup encryption/key recovery and off-host retention drills.
-6. Repeat migration against a real legacy deployment database. The migration utility copies one workspace/model namespace at a time and deliberately preserves the source; the operator must enumerate every workspace/model pair and reconcile the migration manifest before cutover.
+6. Repeat migration against a real legacy deployment database. The migration utility copies all supplied model namespaces for one workspace in a single staged publication and deliberately preserves the source; the operator must enumerate every workspace/model pair and reconcile the per-workspace migration manifest before cutover.
 7. Obtain independent external security review before claiming a third-party audit or production security certification.
 
 ## Release interpretation
