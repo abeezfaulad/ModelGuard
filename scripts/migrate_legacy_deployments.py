@@ -28,6 +28,11 @@ def migrate(event_database: Path, legacy_root: Path, target_root: Path) -> list[
     events = sqlite3.connect(event_database.as_uri() + "?mode=ro", uri=True)
     legacy = sqlite3.connect((legacy_root / "deployments.sqlite3").as_uri() + "?mode=ro", uri=True)
     try:
+        integrity = legacy.execute("PRAGMA integrity_check").fetchone()
+        if integrity is None or integrity[0] != "ok":
+            raise RuntimeError("legacy deployment database failed integrity_check")
+        if legacy.execute("PRAGMA foreign_key_check").fetchall():
+            raise RuntimeError("legacy deployment database failed foreign_key_check")
         models = events.execute(
             "SELECT workspace_id,model_id FROM models ORDER BY workspace_id,model_id"
         ).fetchall()
