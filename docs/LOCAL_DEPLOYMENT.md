@@ -38,7 +38,7 @@ The server obtains the artifact digest from its immutable artifact registry befo
 
 ## Operational boundary
 
-- Artifacts, deployment pointers, approvals, canary records and deployment audit records are stored in physically separate local controller roots per workspace. The workspace identifier is SHA-256 hashed before it is used as a path component; model identifiers remain separately namespaced within each workspace.
+- Artifacts, deployment pointers, approvals, canary records and deployment audit records are stored in physically separate local controller roots per workspace. The workspace identifier is SHA-256 hashed before it is used as a path component; model identifiers remain separately namespaced within each workspace. On POSIX hosts, controller roots/model/version directories are mode `0700`, while the SQLite controller database and immutable artifact files are mode `0600`. These permissions restrict local filesystem access but are not encryption at rest; backup encryption remains operator-managed.
 - Promotion and rollback are explicit authenticated actions; there is no automatic deployment or hidden traffic switch.
 - Canary metrics are accepted only with a valid trusted telemetry signature. Unsigned caller-supplied metrics are rejected.
 - This controller is single-host. Multi-replica deployment requires a shared transactional artifact store and a serving adapter with its own rollout/health/rollback contract.
