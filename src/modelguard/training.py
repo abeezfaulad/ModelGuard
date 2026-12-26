@@ -15,7 +15,6 @@ import re
 import shutil
 import sqlite3
 import tempfile
-import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
