@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
                 }, sort_keys=True))
             if args.once:
                 return 0
-            if job is None:
+            if job is None or job["status"] == "queued":
                 time.sleep(args.poll_seconds)
     except KeyboardInterrupt:
         return 0
