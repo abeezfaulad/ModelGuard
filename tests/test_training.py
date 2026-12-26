@@ -92,6 +92,7 @@ def setup_training(tmp_path):
         event_store=event_store, lifecycle_ledger=ledger,
         deployment_controller_for=lambda workspace_id: controller,
         adapters=adapters, workspace_root=tmp_path / "training-work",
+        retraining_policy=policy,
         resource_limits=TrainingResourceLimits(
             cpu_cores=1, memory_mb=1024, timeout_seconds=120, max_attempts=2,
         ),
