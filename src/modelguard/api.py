@@ -391,7 +391,7 @@ class DeploymentRollbackIn(BaseModel):
 
 
 def create_app(
-    database: str = "modelguard.db",
+    database: str | None = None,
     *,
     api_key: str | None = None,
     allow_unauthenticated: bool = False,
@@ -414,6 +414,8 @@ def create_app(
     training_workspace_root: str | None = None,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
+    if database is None:
+        database = os.environ.get("MODELGUARD_DATABASE", "modelguard.db")
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
     retraining_policy_id = retraining_policy_id or os.environ.get(
         "MODELGUARD_RETRAINING_POLICY_ID", "deployment-managed",
