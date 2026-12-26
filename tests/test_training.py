@@ -238,6 +238,28 @@ def test_training_worker_lease_fences_stale_worker(tmp_path):
         event_store.close()
 
 
+def test_training_request_is_rejected_when_active_policy_changes(tmp_path):
+    event_store, ledger, controller, orchestrator, snapshot = setup_training(tmp_path)
+    try:
+        orchestrator.register_snapshot(snapshot)
+        orchestrator.retraining_policy = RetrainingPolicy(
+            policy_id="production", version="2", enabled=True,
+            min_labeled_samples=10, cooldown_seconds=0,
+        )
+        with pytest.raises(TrainingError, match="active deployment policy"):
+            orchestrator.submit_job(
+                job_id="job-stale-policy", workspace_id="default",
+                retraining_request_id="request-1", snapshot_id="snapshot-1",
+                adapter_id="cpu-tabular", candidate_version="2",
+                idempotency_key="stale-policy", config={},
+            )
+    finally:
+        orchestrator.close()
+        controller.close()
+        ledger.close()
+        event_store.close()
+
+
 def test_training_snapshot_rejects_unreproducible_or_sensitive_source_reference():
     with pytest.raises(ValueError, match="non-URL"):
         DatasetSnapshot(
