@@ -288,7 +288,7 @@ def test_training_dataset_and_job_api_requires_approved_request_and_never_promot
     adapter = FakeIsolatedAdapter()
     app = create_app(
         database=str(tmp_path / "api-events.sqlite3"),
-        api_key="test-training-api-key",
+        api_key="integration-test-training-api-key-with-32-bytes",
         training_adapters={"cpu-tabular": adapter},
         training_workspace_root=str(tmp_path / "api-training-work"),
         retraining_policy_id="production",
@@ -301,7 +301,7 @@ def test_training_dataset_and_job_api_requires_approved_request_and_never_promot
         policy_id="production", version="1", enabled=True,
         min_labeled_samples=10, cooldown_seconds=0,
     )
-    headers = {"Authorization": "Bearer test-training-api-key"}
+    headers = {"Authorization": "Bearer integration-test-training-api-key-with-32-bytes"}
     with TestClient(app) as client:
         event_store = app.state.event_store
         event_store.register_model(
@@ -368,7 +368,7 @@ def test_create_app_uses_configured_persistent_database_path(tmp_path, monkeypat
     database = tmp_path / "persistent" / "modelguard.sqlite3"
     monkeypatch.setenv("MODELGUARD_DATABASE", str(database))
     monkeypatch.delenv("MODELGUARD_TRAINING_ADAPTER_FACTORY", raising=False)
-    app = create_app(api_key="test-database-key", training_adapters={})
+    app = create_app(api_key="integration-test-database-key-with-32-bytes", training_adapters={})
     with TestClient(app):
         assert Path(app.state.event_store._database_path).resolve() == database.resolve()
         assert Path(str(database) + ".lifecycle").exists()
