@@ -301,13 +301,18 @@ class LifecycleLedger:
         return row["approved_at"] if row and row["approved_at"] else None
 
     @_serialized
-    def get_retraining_request(self, request_id: str, *, workspace_id: str) -> dict[str, str] | None:
+    def get_retraining_request(self, request_id: str, *, workspace_id: str) -> dict[str, object] | None:
         row = self.db.execute(
-            "SELECT request_id, workspace_id, model_id, investigation_id, status "
+            "SELECT request_id, workspace_id, model_id, investigation_id, status, "
+            "policy_id, policy_version, policy_json "
             "FROM retraining_requests WHERE request_id=? AND workspace_id=?",
             (request_id, workspace_id),
         ).fetchone()
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        result = dict(row)
+        result["policy_snapshot"] = json.loads(result.pop("policy_json"))
+        return result
 
     @_serialized
     def approve_retraining(
