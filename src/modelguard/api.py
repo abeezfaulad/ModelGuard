@@ -318,11 +318,19 @@ class RetentionHoldIn(BaseModel):
     reason_code: str = Field(min_length=1, max_length=100)
 
 
+class TrainingPlanIn(BaseModel):
+    snapshot_id: str = Field(min_length=1, max_length=128)
+    adapter_id: str = Field(min_length=1, max_length=128)
+    candidate_version: str = Field(min_length=1, max_length=128)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
 class RetrainingAuthorizationIn(BaseModel):
     request_id: str = Field(min_length=1, max_length=200)
     model_id: str = Field(min_length=1, max_length=200)
     model_version: str = Field(min_length=1, max_length=100)
     investigation_id: str = Field(min_length=1, max_length=200)
+    training_plan: TrainingPlanIn | None = None
 
 
 class LifecycleApprovalIn(BaseModel):
@@ -2486,6 +2494,18 @@ def create_app(
             last_approved = lifecycle_ledger.last_approved_retraining_at(
                 workspace_id=principal.workspace_id, model_id=payload.model_id,
             )
+            training_plan = None
+            if payload.training_plan is not None:
+                if training_orchestrator is None:
+                    raise LifecyclePolicyError("training plan requires a file-backed training orchestrator")
+                training_plan = training_orchestrator.prepare_training_plan(
+                    workspace_id=principal.workspace_id, model_id=payload.model_id,
+                    expected_model_version=payload.model_version,
+                    snapshot_id=payload.training_plan.snapshot_id,
+                    adapter_id=payload.training_plan.adapter_id,
+                    candidate_version=payload.training_plan.candidate_version,
+                    config=payload.training_plan.config,
+                )
             result = lifecycle_ledger.authorize_retraining(
                 request_id=payload.request_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, investigation_id=payload.investigation_id,
@@ -2494,12 +2514,14 @@ def create_app(
                 performance_status=performance_state,
                 labeled_samples=labeled_samples,
                 last_retraining_at=last_approved,
+                training_plan=training_plan,
             )
         except (ValueError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"request_id": payload.request_id, "status": result.status,
                 "reasons": result.reasons, "policy_id": result.policy_id,
-                "policy_version": result.policy_version}
+                "policy_version": result.policy_version,
+                "training_plan_bound": training_plan is not None}
 
     @app.post("/api/v1/lifecycle/retraining/{request_id}/approve")
     def approve_retraining(
