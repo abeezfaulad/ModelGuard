@@ -75,6 +75,36 @@ jobs:
       - name: Audit resolved Python dependencies
         run: pip-audit --strict
 
+  backup-recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact pull request merge commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin https://github.com/${GITHUB_REPOSITORY}.git
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          CHECKOUT_SHA="${{ github.sha }}"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$CHECKOUT_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run clean-root coordinated backup and restore drill
+        run: |
+          python -m pip install -e ".[dev,api,identity]"
+          mkdir -p artifacts
+          python -m pytest -q tests/test_recovery_bundle.py --junitxml=artifacts/backup-recovery.xml
+      - name: Upload backup and restore evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: modelguard-backup-recovery-evidence
+          path: artifacts/backup-recovery.xml
+          if-no-files-found: ignore
+          retention-days: 30
+
   self-hosted-compose:
     runs-on: ubuntu-latest
     steps:
