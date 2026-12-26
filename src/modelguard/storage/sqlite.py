@@ -2304,7 +2304,7 @@ class SQLiteEventStore:
     ) -> dict[str, Any]:
         from datetime import datetime, timedelta, timezone
         self._parse_timestamp(now)
-        if data_class not in {"prediction_events", "operational_events"}:
+        if data_class not in {"prediction_events", "feature_payloads", "operational_events"}:
             raise ValueError("unsupported retention data class")
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
