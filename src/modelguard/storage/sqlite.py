@@ -108,6 +108,23 @@ class SQLiteEventStore:
                 metadata_json TEXT NOT NULL,
                 PRIMARY KEY(model_id, version)
             );
+            CREATE TABLE IF NOT EXISTS feature_schemas (
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                schema_version TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                schema_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(model_id, model_version, schema_version),
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
+            CREATE TRIGGER IF NOT EXISTS feature_schemas_no_update
+                BEFORE UPDATE ON feature_schemas
+                BEGIN SELECT RAISE(ABORT, 'feature schemas are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS feature_schemas_no_delete
+                BEFORE DELETE ON feature_schemas
+                BEGIN SELECT RAISE(ABORT, 'feature schemas are immutable'); END;
             CREATE TABLE IF NOT EXISTS evaluation_contracts (
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
                 model_id TEXT NOT NULL REFERENCES models(model_id),
@@ -169,6 +186,8 @@ class SQLiteEventStore:
                 confidence REAL,
                 contract_fingerprint TEXT,
                 cohort_member_fingerprint TEXT,
+                features_json TEXT,
+                schema_version TEXT,
                 UNIQUE(model_id, prediction_id),
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
@@ -178,7 +197,8 @@ class SQLiteEventStore:
                 event_id TEXT NOT NULL REFERENCES prediction_events(event_id),
                 label_json TEXT NOT NULL,
                 observed_at TEXT NOT NULL,
-                source TEXT NOT NULL
+                source TEXT NOT NULL,
+                idempotency_key TEXT
             );
             CREATE TABLE IF NOT EXISTS reference_profiles (
                 model_id TEXT NOT NULL,
@@ -345,6 +365,25 @@ class SQLiteEventStore:
                 self._connection.execute(
                     "ALTER TABLE prediction_events ADD COLUMN cohort_member_fingerprint TEXT"
                 )
+            if "features_json" not in event_columns:
+                self._connection.execute(
+                    "ALTER TABLE prediction_events ADD COLUMN features_json TEXT"
+                )
+            if "schema_version" not in event_columns:
+                self._connection.execute(
+                    "ALTER TABLE prediction_events ADD COLUMN schema_version TEXT"
+                )
+            label_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(label_revisions)")
+            }
+            if "idempotency_key" not in label_columns:
+                self._connection.execute(
+                    "ALTER TABLE label_revisions ADD COLUMN idempotency_key TEXT"
+                )
+            self._connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_label_revision_idempotency "
+                "ON label_revisions(event_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
             run_columns = {
                 row["name"] for row in self._connection.execute("PRAGMA table_info(evaluation_runs)")
             }
@@ -1205,6 +1244,56 @@ class SQLiteEventStore:
                 (model_id, version, created_at, metadata_json),
             )
         return True
+
+    def register_feature_schema(
+        self, *, model_id: str, model_version: str, schema_version: str,
+        schema: dict[str, Any], created_at: str,
+    ) -> bool:
+        """Register an immutable feature contract for one model version."""
+        from modelguard.schemas import validate_feature_schema
+        validate_feature_schema(schema)
+        if any(not isinstance(v, str) or not v.strip() for v in (
+            model_id, model_version, schema_version, created_at
+        )):
+            raise ValueError("model, version, schema version and timestamp are required")
+        schema_json = self._json(schema)
+        schema_hash = hashlib.sha256(schema_json.encode("utf-8")).hexdigest()
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version is not registered")
+            row = self._connection.execute(
+                "SELECT schema_json FROM feature_schemas WHERE model_id=? AND model_version=? AND schema_version=?",
+                (model_id, model_version, schema_version),
+            ).fetchone()
+            if row is not None:
+                if row["schema_json"] == schema_json:
+                    return False
+                raise RegistryConflictError("feature schema version already exists with different content")
+            self._connection.execute(
+                "INSERT INTO feature_schemas VALUES (?, ?, ?, ?, ?, ?)",
+                (model_id, model_version, schema_version, schema_json, schema_hash, created_at),
+            )
+        return True
+
+    def get_feature_schema(
+        self, *, model_id: str, model_version: str, schema_version: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT schema_json, schema_hash FROM feature_schemas "
+                "WHERE model_id=? AND model_version=? AND schema_version=?",
+                (model_id, model_version, schema_version),
+            ).fetchone()
+        if row is None:
+            return None
+        actual_hash = hashlib.sha256(row["schema_json"].encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_hash, row["schema_hash"]):
+            raise RuntimeError("stored feature schema integrity check failed")
+        return {
+            "schema": json.loads(row["schema_json"]),
+            "schema_hash": row["schema_hash"],
+        }
 
     def has_model_version(self, *, model_id: str, version: str) -> bool:
         """Return whether a model/version identity is registered."""
