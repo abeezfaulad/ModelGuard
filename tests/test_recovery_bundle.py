@@ -161,6 +161,24 @@ def test_backup_bundle_rejects_tampering_and_never_overwrites_restore_target(tmp
         store.close()
 
 
+def test_restore_destination_must_be_outside_backup_bundle(tmp_path):
+    store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
+    bundle = create_backup_bundle(
+        store, ledger, deployment_root, tmp_path / "backup-bundle",
+        writes_quiesced=True, instance_id="nested-restore-target",
+    )
+    target = bundle / "restored-inside-source"
+    try:
+        with pytest.raises(ValueError, match="outside backup bundle"):
+            restore_backup_bundle(bundle, target)
+        assert not target.exists()
+        assert verify_backup_bundle(bundle)["instance_id"] == "nested-restore-target"
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
+
+
 def test_restore_drill_records_snapshot_gap_and_local_restore_duration(tmp_path, record_property):
     store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
     try:
