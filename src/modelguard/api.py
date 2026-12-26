@@ -18,7 +18,7 @@ from typing import Any
 try:
     from fastapi import FastAPI, Header, HTTPException, Request
     from fastapi.responses import JSONResponse
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, Field, StrictFloat, StrictInt
 except ImportError as exc:  # pragma: no cover - exercised in minimal installs
     raise ImportError("Install ModelGuard API dependencies with: pip install 'modelguard[api]'") from exc
 
@@ -307,12 +307,12 @@ class CandidateValidationIn(BaseModel):
     model_id: str = Field(min_length=1, max_length=200)
     incumbent_run_id: str | None = Field(default=None, min_length=1, max_length=200)
     candidate_run_id: str | None = Field(default=None, min_length=1, max_length=200)
-    incumbent_metrics: dict[str, float] | None = None
-    candidate_metrics: dict[str, float] | None = None
+    incumbent_metrics: dict[str, StrictFloat | StrictInt] | None = None
+    candidate_metrics: dict[str, StrictFloat | StrictInt] | None = None
     constraints: dict[str, dict[str, Any]]
-    baseline_sample_size: int | None = Field(default=None, ge=0)
-    candidate_sample_size: int | None = Field(default=None, ge=0)
-    minimum_sample_size: int = Field(default=30, ge=1)
+    baseline_sample_size: StrictInt | None = Field(default=None, ge=0)
+    candidate_sample_size: StrictInt | None = Field(default=None, ge=0)
+    minimum_sample_size: StrictInt = Field(default=30, ge=1)
     confidence: float = Field(default=0.95, ge=0.5, le=0.999, strict=True)
     bootstrap_resamples: int = Field(default=2000, ge=200, le=100000, strict=True)
     temporal_policy: str = Field(default="independent_pairs", min_length=1, max_length=40, strict=True)
@@ -334,14 +334,14 @@ class CanaryCheckIn(BaseModel):
     model_version: str = Field(min_length=1, max_length=100)
     window_start: str = Field(min_length=1, max_length=64)
     window_end: str = Field(min_length=1, max_length=64)
-    minimum_requests: int = Field(ge=1)
-    maximum_error_rate: float = Field(ge=0, le=1)
-    maximum_p95_latency_ms: float = Field(ge=0)
-    maximum_regression: float = Field(default=0, ge=0, le=1)
-    requests: int = Field(ge=0)
-    errors: int = Field(ge=0)
-    p95_latency_ms: float = Field(ge=0)
-    regression: float = Field(ge=0, le=1)
+    minimum_requests: StrictInt = Field(ge=1)
+    maximum_error_rate: StrictFloat | StrictInt = Field(ge=0, le=1)
+    maximum_p95_latency_ms: StrictFloat | StrictInt = Field(ge=0)
+    maximum_regression: StrictFloat | StrictInt = Field(default=0, ge=0, le=1)
+    requests: StrictInt = Field(ge=0)
+    errors: StrictInt = Field(ge=0)
+    p95_latency_ms: StrictFloat | StrictInt = Field(ge=0)
+    regression: StrictFloat | StrictInt = Field(ge=0, le=1)
     telemetry_attestation: CanaryTelemetryAttestationIn
 
 
@@ -2483,6 +2483,7 @@ def create_app(
             lifecycle_ledger.approve_retraining(
                 request_id, workspace_id=principal.workspace_id,
                 approved_by=principal.credential_id, reason=payload.reason,
+                policy=retraining_policy,
             )
         except LifecyclePolicyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2810,17 +2811,46 @@ def create_app(
                     tuple(dict.fromkeys((*result.reasons, *trust_reasons))),
                     result.comparisons,
                 )
+            baseline_count = (
+                incumbent_run["sample_count"] if evidence_refs else payload.baseline_sample_size
+            )
+            candidate_count = (
+                candidate_run["sample_count"] if evidence_refs else payload.candidate_sample_size
+            )
+            decision_context = {
+                "evidence_source": "persisted_evaluation_runs" if evidence_refs else "caller_supplied_metrics",
+                "baseline_sample_size": baseline_count,
+                "candidate_sample_size": candidate_count,
+                "minimum_sample_size": payload.minimum_sample_size,
+                "constraints": {
+                    name: {
+                        "minimum": rule.minimum,
+                        "maximum": rule.maximum,
+                        "higher_is_better": rule.higher_is_better,
+                        "max_regression": rule.max_regression,
+                    }
+                    for name, rule in constraints.items()
+                },
+                "temporal_policy": payload.temporal_policy,
+                "block_length": payload.block_length,
+                "confidence": payload.confidence,
+                "bootstrap_resamples": payload.bootstrap_resamples,
+                "multiple_testing_family_id": payload.multiple_testing_family_id,
+                "multiple_testing_family_size": payload.multiple_testing_family_size,
+            }
             lifecycle_ledger.record_candidate_validation(
                 candidate_id=payload.candidate_id, workspace_id=principal.workspace_id,
                 model_id=payload.model_id, status=result.status,
                 reasons=result.reasons, comparisons=result.comparisons,
                 validated_by=principal.credential_id, evidence_refs=evidence_refs,
+                decision_context=decision_context,
             )
         except (ValueError, TypeError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"candidate_id": payload.candidate_id, "status": result.status,
                 "reasons": result.reasons, "comparisons": result.comparisons,
                 "evaluation_run_ids": list(evidence_refs),
+                "decision_context": decision_context,
                 "deployment_authorized": False}
 
     @app.post("/api/v1/models/{model_id}/versions/{model_version}/artifact", status_code=201)
