@@ -144,7 +144,7 @@ def test_backup_bundle_rejects_tampering_and_never_overwrites_restore_target(tmp
         store.close()
 
 
-def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path, record_property):
+def test_restore_drill_records_snapshot_gap_and_local_restore_duration(tmp_path, record_property):
     store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
     try:
         bundle = create_backup_bundle(
@@ -160,10 +160,10 @@ def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path, re
             workspace_id="post-backup", name="Post backup",
             created_at=post_backup_time.isoformat().replace("+00:00", "Z"),
         )
-        rpo_seconds = (post_backup_time - snapshot_datetime).total_seconds()
+        snapshot_gap_seconds = (post_backup_time - snapshot_datetime).total_seconds()
         started = time.monotonic()
         restored = restore_backup_bundle(bundle, tmp_path / "restore-drill")
-        rto_seconds = time.monotonic() - started
+        local_restore_seconds = time.monotonic() - started
         restored_store = SQLiteEventStore(restored / "event-store.sqlite3")
         try:
             ids = {
@@ -173,13 +173,13 @@ def test_restore_drill_measures_snapshot_loss_and_recovery_duration(tmp_path, re
             }
             assert ids == {"default"}
             assert "post-backup" not in ids
-            assert rto_seconds >= 0
+            assert local_restore_seconds >= 0
             assert snapshot_time.endswith("Z")
             # The injected post-snapshot write is exactly ten seconds newer than
             # the snapshot and is therefore intentionally absent after restore.
-            assert rpo_seconds == 10.0
-            record_property("measured_rpo_seconds", rpo_seconds)
-            record_property("measured_rto_seconds", rto_seconds)
+            assert snapshot_gap_seconds == 10.0
+            record_property("simulated_snapshot_gap_seconds", snapshot_gap_seconds)
+            record_property("local_bundle_restore_seconds", local_restore_seconds)
         finally:
             restored_store.close()
     finally:
