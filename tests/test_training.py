@@ -4,6 +4,9 @@ import hashlib
 
 import pytest
 
+from fastapi.testclient import TestClient
+
+from modelguard.api import create_app
 from modelguard.deployment import DeploymentController
 from modelguard.lifecycle import LifecycleLedger, RetrainingPolicy
 from modelguard.storage import SQLiteEventStore
@@ -245,3 +248,78 @@ def test_training_snapshot_rejects_unreproducible_or_sensitive_source_reference(
             label_cutoff="2026-12-03T00:00:00Z", evaluation_contract_id="eval-v1",
             created_by="operator", created_at="2026-12-26T00:00:00Z",
         )
+
+
+def test_training_dataset_and_job_api_requires_approved_request_and_never_promotes(tmp_path):
+    adapter = FakeIsolatedAdapter()
+    app = create_app(
+        database=str(tmp_path / "api-events.sqlite3"),
+        api_key="test-training-api-key",
+        training_adapters={"cpu-tabular": adapter},
+        training_workspace_root=str(tmp_path / "api-training-work"),
+        retraining_policy_id="production",
+        retraining_policy_version="1",
+        retraining_policy_enabled=True,
+        retraining_min_labeled_samples=10,
+        retraining_cooldown_seconds=0,
+    )
+    policy = RetrainingPolicy(
+        policy_id="production", version="1", enabled=True,
+        min_labeled_samples=10, cooldown_seconds=0,
+    )
+    headers = {"Authorization": "Bearer test-training-api-key"}
+    with TestClient(app) as client:
+        event_store = app.state.event_store
+        event_store.register_model(
+            model_id="fraud", display_name="Fraud model",
+            created_at="2026-12-26T00:00:00Z", workspace_id="default",
+        )
+        event_store.register_model_version(
+            model_id="fraud", version="1", created_at="2026-12-26T00:00:00Z",
+        )
+        event_store.register_evaluation_contract(
+            workspace_id="default", model_id="fraud", contract_id="eval-v1",
+            contract=CONTRACT, created_at="2026-12-26T00:00:00Z", created_by="operator",
+        )
+        app.state.lifecycle_ledger.authorize_retraining(
+            request_id="request-1", workspace_id="default", model_id="fraud",
+            investigation_id="investigation-1", requested_by="requester", policy=policy,
+            investigation_status="degraded", performance_status="degraded",
+            labeled_samples=100,
+        )
+        app.state.lifecycle_ledger.approve_retraining(
+            "request-1", workspace_id="default", approved_by="independent-approver",
+            reason="approved after evidence review", policy=policy,
+        )
+        snapshot_response = client.post(
+            "/api/v1/training/datasets", headers=headers,
+            json={
+                "snapshot_id": "snapshot-api", "model_id": "fraud", "model_version": "1",
+                "source_id": "warehouse/fraud/2026-12-20",
+                "content_sha256": "sha256:" + "c" * 64, "sample_count": 1000,
+                "window_start": "2026-12-01T00:00:00Z",
+                "window_end": "2026-12-20T00:00:00Z",
+                "label_cutoff": "2026-12-25T00:00:00Z",
+                "evaluation_contract_id": "eval-v1",
+            },
+        )
+        assert snapshot_response.status_code == 201
+        submitted = client.post(
+            "/api/v1/lifecycle/retraining/request-1/jobs", headers=headers,
+            json={
+                "snapshot_id": "snapshot-api", "adapter_id": "cpu-tabular",
+                "candidate_version": "2", "idempotency_key": "api-job-1",
+                "config": {"max_depth": 4},
+            },
+        )
+        assert submitted.status_code == 202
+        job_id = submitted.json()["job_id"]
+        assert client.get(f"/api/v1/training/jobs/{job_id}", headers=headers).json()["status"] == "queued"
+        completed = app.state.training_orchestrator.run_one(worker_id="api-test-worker")
+        assert completed["status"] == "succeeded"
+        fetched = client.get(f"/api/v1/training/jobs/{job_id}", headers=headers)
+        assert fetched.status_code == 200
+        assert fetched.json()["result"]["dataset_snapshot_id"] == "snapshot-api"
+        controller = app.state.deployment_controller_for("default")
+        assert controller.has_artifact("fraud", "2")
+        assert controller.current("fraud") is None
