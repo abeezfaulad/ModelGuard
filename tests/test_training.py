@@ -6,6 +6,7 @@ import sqlite3
 import pytest
 
 from fastapi.testclient import TestClient
+from pathlib import Path
 
 from modelguard.api import create_app
 from modelguard.deployment import DeploymentController
@@ -350,3 +351,14 @@ def test_training_dataset_and_job_api_requires_approved_request_and_never_promot
         controller = app.state.deployment_controller_for("default")
         assert controller.has_artifact("fraud", "2")
         assert controller.current("fraud") is None
+
+
+def test_create_app_uses_configured_persistent_database_path(tmp_path, monkeypatch):
+    database = tmp_path / "persistent" / "modelguard.sqlite3"
+    monkeypatch.setenv("MODELGUARD_DATABASE", str(database))
+    monkeypatch.delenv("MODELGUARD_TRAINING_ADAPTER_FACTORY", raising=False)
+    app = create_app(api_key="test-database-key", training_adapters={})
+    with TestClient(app):
+        assert Path(app.state.event_store._database_path).resolve() == database.resolve()
+        assert Path(str(database) + ".lifecycle").exists()
+        assert app.state.training_orchestrator is not None
