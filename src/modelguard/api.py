@@ -2516,6 +2516,10 @@ def create_app(
                 last_retraining_at=last_approved,
                 training_plan=training_plan,
             )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except TrainingError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, LifecyclePolicyError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"request_id": payload.request_id, "status": result.status,
