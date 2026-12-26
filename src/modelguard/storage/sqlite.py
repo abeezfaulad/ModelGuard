@@ -1341,8 +1341,10 @@ class SQLiteEventStore:
         workspace_id: str = "default",
         evaluation_contract_id: str | None = None,
         cohort_member_fingerprint: str | None = None,
+        features: dict[str, Any] | None = None,
+        schema_version: str | None = None,
     ) -> bool:
-        """Insert a registered model event; unbound legacy events remain unknown."""
+        """Insert a registered model event; feature payloads require a registered immutable schema."""
         required = (event_id, model_id, model_version, prediction_id, occurred_at)
         if any(not isinstance(value, str) or not value.strip() for value in required):
             raise ValueError("event and model identifiers and timestamp must be non-empty strings")
@@ -1353,6 +1355,24 @@ class SQLiteEventStore:
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", cohort_member_fingerprint)
         ):
             raise ValueError("cohort_member_fingerprint must be a lowercase sha256 digest")
+        if (features is None) != (schema_version is None):
+            raise ValueError("features and schema_version must be supplied together")
+        if features is not None and not isinstance(features, dict):
+            raise ValueError("features must be an object")
+        features_json = None
+        if schema_version is not None:
+            if not isinstance(schema_version, str) or not schema_version.strip():
+                raise ValueError("schema_version must be a non-empty string")
+            registered = self.get_feature_schema(
+                model_id=model_id, model_version=model_version,
+                schema_version=schema_version,
+            )
+            if registered is None:
+                raise LookupError("feature schema is not registered")
+            from modelguard.schemas import validate_features
+            validate_features(features, registered["schema"])
+            features_json = self._json(features)
+
         payload = self._json(prediction)
         contract_fingerprint = None
         with self._lock:
@@ -1372,6 +1392,7 @@ class SQLiteEventStore:
         values = (
             model_id, model_version, prediction_id, occurred_at, payload,
             confidence, contract_fingerprint, cohort_member_fingerprint,
+            features_json, schema_version,
         )
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -1382,7 +1403,7 @@ class SQLiteEventStore:
                 old = tuple(existing[key] for key in (
                     "model_id", "model_version", "prediction_id", "occurred_at",
                     "prediction_json", "confidence", "contract_fingerprint",
-                    "cohort_member_fingerprint",
+                    "cohort_member_fingerprint", "features_json", "schema_version",
                 ))
                 if old == values:
                     return False
@@ -1401,8 +1422,9 @@ class SQLiteEventStore:
             self._connection.execute(
                 "INSERT INTO prediction_events "
                 "(event_id, model_id, model_version, prediction_id, occurred_at, "
-                "prediction_json, confidence, contract_fingerprint, cohort_member_fingerprint) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "prediction_json, confidence, contract_fingerprint, cohort_member_fingerprint, "
+                "features_json, schema_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, *values),
             )
         return True
@@ -1410,12 +1432,19 @@ class SQLiteEventStore:
     def attach_label(
         self, *, model_id: str, prediction_id: str, label: Any,
         observed_at: str, source: str = "ground-truth",
+        idempotency_key: str | None = None,
     ) -> bool:
-        """Append a delayed label or correction; exact duplicate labels are no-ops."""
+        """Append a delayed label; stable idempotency keys make uncertain retries order-safe."""
         if not isinstance(observed_at, str) or not observed_at.strip():
             raise ValueError("observed_at must be a non-empty string")
         if not isinstance(source, str) or not source.strip():
             raise ValueError("source must be a non-empty string")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 200
+        ):
+            raise ValueError("idempotency_key must be a non-empty string of at most 200 characters")
         label_json = self._json(label)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -1425,17 +1454,32 @@ class SQLiteEventStore:
             ).fetchone()
             if event is None:
                 raise LookupError("no prediction found for model_id and prediction_id")
-            latest = self._connection.execute(
-                "SELECT label_json, observed_at, source FROM label_revisions "
-                "WHERE event_id = ? ORDER BY revision_id DESC LIMIT 1",
-                (event["event_id"],),
-            ).fetchone()
-            if latest is not None and tuple(latest) == (label_json, observed_at, source):
-                return False
+            event_id = event["event_id"]
+            if idempotency_key is not None:
+                replay = self._connection.execute(
+                    "SELECT label_json, observed_at, source FROM label_revisions "
+                    "WHERE event_id = ? AND idempotency_key = ?",
+                    (event_id, idempotency_key),
+                ).fetchone()
+                if replay is not None:
+                    if tuple(replay) == (label_json, observed_at, source):
+                        return False
+                    raise EventConflictError(
+                        "label idempotency_key already exists with different content"
+                    )
+            else:
+                latest = self._connection.execute(
+                    "SELECT label_json, observed_at, source FROM label_revisions "
+                    "WHERE event_id = ? ORDER BY revision_id DESC LIMIT 1",
+                    (event_id,),
+                ).fetchone()
+                if latest is not None and tuple(latest) == (label_json, observed_at, source):
+                    return False
             self._connection.execute(
-                "INSERT INTO label_revisions(event_id, label_json, observed_at, source) "
-                "VALUES (?, ?, ?, ?)",
-                (event["event_id"], label_json, observed_at, source),
+                "INSERT INTO label_revisions("
+                "event_id, label_json, observed_at, source, idempotency_key"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (event_id, label_json, observed_at, source, idempotency_key),
             )
         return True
 
