@@ -14,19 +14,9 @@ from typing import Any
 from modelguard.deployment import DeploymentController
 from modelguard.lifecycle import LifecycleLedger, RetrainingPolicy
 from modelguard.storage import SQLiteEventStore
-from modelguard.training import TrainingOrchestrator, TrainingResourceLimits
-
-
-def _factory(spec: str) -> Any:
-    module_name, separator, attribute = spec.partition(":")
-    if not separator or not module_name or not attribute:
-        raise ValueError("MODELGUARD_TRAINING_ADAPTER_FACTORY must be module:factory")
-    module = importlib.import_module(module_name)
-    factory = getattr(module, attribute)
-    adapter = factory()
-    if not getattr(adapter, "adapter_id", None):
-        raise ValueError("training adapter factory returned an invalid adapter")
-    return adapter
+from modelguard.training import (
+    MLflowTracker, TrainingOrchestrator, TrainingResourceLimits, load_training_adapter,
+)
 
 
 def _policy_from_environment() -> RetrainingPolicy:
@@ -53,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     factory_spec = os.environ.get("MODELGUARD_TRAINING_ADAPTER_FACTORY", "")
     if not factory_spec:
         parser.error("MODELGUARD_TRAINING_ADAPTER_FACTORY is required")
-    adapter = _factory(factory_spec)
+    adapter = load_training_adapter(factory_spec)
 
     database = os.environ.get("MODELGUARD_DATABASE", "modelguard.db")
     lifecycle_database = f"{database}.lifecycle"
@@ -84,13 +74,23 @@ def main(argv: list[str] | None = None) -> int:
             controllers[workspace_id] = controller
         return controller
 
+    mlflow_enabled = os.environ.get("MODELGUARD_MLFLOW_ENABLED", "false").strip().lower()
+    if mlflow_enabled not in {"true", "false"}:
+        raise ValueError("MODELGUARD_MLFLOW_ENABLED must be true or false")
+    mlflow_tracker = None
+    if mlflow_enabled == "true":
+        mlflow_tracker = MLflowTracker(
+            tracking_uri=os.environ.get("MODELGUARD_MLFLOW_TRACKING_URI") or None,
+            experiment_name=os.environ.get("MODELGUARD_MLFLOW_EXPERIMENT", "ModelGuard Retraining"),
+        )
+
     orchestrator = TrainingOrchestrator(
         event_store=event_store, lifecycle_ledger=lifecycle_ledger,
         deployment_controller_for=controller_for,
         adapters={adapter.adapter_id: adapter},
         workspace_root=workspace_root,
         retraining_policy=_policy_from_environment(),
-        resource_limits=resource_limits,
+        resource_limits=resource_limits, mlflow_tracker=mlflow_tracker,
     )
     worker_id = os.environ.get(
         "MODELGUARD_TRAINING_WORKER_ID", f"worker-{socket.gethostname()}",
