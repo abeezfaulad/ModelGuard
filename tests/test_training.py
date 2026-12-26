@@ -81,16 +81,6 @@ def setup_training(tmp_path):
         policy_id="production", version="1", enabled=True, min_labeled_samples=10,
         cooldown_seconds=0,
     )
-    ledger.authorize_retraining(
-        request_id="request-1", workspace_id="default", model_id="fraud",
-        investigation_id="investigation-1", requested_by="requester", policy=policy,
-        investigation_status="degraded", performance_status="degraded",
-        labeled_samples=100,
-    )
-    ledger.approve_retraining(
-        "request-1", workspace_id="default", approved_by="independent-approver",
-        reason="approved for controlled training", policy=policy,
-    )
     controller = DeploymentController(tmp_path / "deployments")
     adapters = {"cpu-tabular": FakeIsolatedAdapter()}
     orchestrator = TrainingOrchestrator(
@@ -110,13 +100,29 @@ def setup_training(tmp_path):
         label_cutoff="2026-12-25T00:00:00Z", evaluation_contract_id="eval-v1",
         created_by="operator", created_at="2026-12-26T00:00:00Z",
     )
+    orchestrator.register_snapshot(snapshot)
+    plan = orchestrator.prepare_training_plan(
+        workspace_id="default", model_id="fraud", snapshot_id="snapshot-1",
+        adapter_id="cpu-tabular", candidate_version="2", config={"max_depth": 4},
+        expected_model_version="1",
+    )
+    ledger.authorize_retraining(
+        request_id="request-1", workspace_id="default", model_id="fraud",
+        investigation_id="investigation-1", requested_by="requester", policy=policy,
+        investigation_status="degraded", performance_status="degraded",
+        labeled_samples=100, training_plan=plan,
+    )
+    ledger.approve_retraining(
+        "request-1", workspace_id="default", approved_by="independent-approver",
+        reason="approved for controlled training", policy=policy,
+    )
     return event_store, ledger, controller, orchestrator, snapshot
 
 
 def test_training_requires_approved_request_and_registered_immutable_dataset(tmp_path):
     event_store, ledger, controller, orchestrator, snapshot = setup_training(tmp_path)
     try:
-        assert orchestrator.register_snapshot(snapshot) is True
+        assert orchestrator.register_snapshot(snapshot) is False
         assert orchestrator.register_snapshot(snapshot) is False
         job_id = orchestrator.submit_job(
             job_id="job-1", workspace_id="default", retraining_request_id="request-1",
@@ -214,7 +220,7 @@ def test_training_worker_lease_fences_stale_worker(tmp_path):
         orchestrator.submit_job(
             job_id="job-lease", workspace_id="default", retraining_request_id="request-1",
             snapshot_id="snapshot-1", adapter_id="cpu-tabular", candidate_version="2",
-            idempotency_key="lease-key", config={},
+            idempotency_key="lease-key", config={"max_depth": 4},
         )
         first = orchestrator.store.claim_next_job(worker_id="worker-a", lease_seconds=30)
         assert first["attempt"] == 1
@@ -309,11 +315,16 @@ def test_training_dataset_and_job_api_requires_approved_request_and_never_promot
             workspace_id="default", model_id="fraud", contract_id="eval-v1",
             contract=CONTRACT, created_at="2026-12-26T00:00:00Z", created_by="operator",
         )
+        plan = app.state.training_orchestrator.prepare_training_plan(
+            workspace_id="default", model_id="fraud", snapshot_id="snapshot-api",
+            adapter_id="cpu-tabular", candidate_version="2", config={"max_depth": 4},
+            expected_model_version="1",
+        )
         app.state.lifecycle_ledger.authorize_retraining(
             request_id="request-1", workspace_id="default", model_id="fraud",
             investigation_id="investigation-1", requested_by="requester", policy=policy,
             investigation_status="degraded", performance_status="degraded",
-            labeled_samples=100,
+            labeled_samples=100, training_plan=plan,
         )
         app.state.lifecycle_ledger.approve_retraining(
             "request-1", workspace_id="default", approved_by="independent-approver",
