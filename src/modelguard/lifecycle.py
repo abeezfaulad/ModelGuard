@@ -240,7 +240,6 @@ class LifecycleLedger:
         )
         return digest
 
-    @_serialized
     @staticmethod
     def _training_plan_json(training_plan: Mapping[str, object] | None) -> str:
         if training_plan is None:
@@ -268,6 +267,7 @@ class LifecycleLedger:
             raise LifecyclePolicyError("training plan exceeds 64 KiB")
         return serialized
 
+    @_serialized
     def authorize_retraining(
         self, *, request_id: str, workspace_id: str, model_id: str,
         investigation_id: str, requested_by: str, policy: RetrainingPolicy,
