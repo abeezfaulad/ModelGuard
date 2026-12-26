@@ -187,6 +187,8 @@ def create_backup_bundle(
         raise BackupBundleError("lifecycle ledger must use a file-backed SQLite database")
 
     target = Path(destination).expanduser().resolve()
+    if target == source_root or source_root in target.parents:
+        raise ValueError("backup destination must be outside deployment_root")
     if target.exists():
         raise FileExistsError(target)
     target.parent.mkdir(parents=True, exist_ok=True)
