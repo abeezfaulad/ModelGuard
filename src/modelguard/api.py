@@ -517,7 +517,7 @@ def create_app(
             event_store=store, lifecycle_ledger=lifecycle_ledger,
             deployment_controller_for=deployment_controller_for,
             adapters=training_adapters or {}, workspace_root=training_root,
-            resource_limits=training_resource_limits,
+            retraining_policy=retraining_policy, resource_limits=training_resource_limits,
         )
     store.create_workspace(workspace_id=workspace_id, name=workspace_name, created_at=_now())
     if expected_key is not None:
