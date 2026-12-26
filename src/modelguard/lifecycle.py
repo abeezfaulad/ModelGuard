@@ -463,12 +463,26 @@ class LifecycleLedger:
         }
 
     @_serialized
-    def record_canary(self, *, deployment_id: str, workspace_id: str,
-                      model_id: str, checked_by: str, policy: CanaryPolicy,
-                      requests: int, errors: int, p95_latency_ms: float,
-                      regression: float) -> CanaryResult:
-        if requests < 0 or errors < 0 or errors > requests:
+    def record_canary(
+        self, *, deployment_id: str, workspace_id: str,
+        model_id: str, checked_by: str, policy: CanaryPolicy,
+        requests: int, errors: int, p95_latency_ms: float,
+        regression: float,
+        evidence_source: str = "caller_supplied_metrics",
+    ) -> CanaryResult:
+        if (
+            not isinstance(requests, int) or isinstance(requests, bool)
+            or not isinstance(errors, int) or isinstance(errors, bool)
+            or requests < 0 or errors < 0 or errors > requests
+        ):
             raise LifecyclePolicyError("invalid canary request/error counts")
+        if evidence_source not in {
+            "caller_supplied_metrics", "verified_signed_workspace_agent_telemetry",
+        }:
+            raise LifecyclePolicyError("unsupported canary evidence source")
+        for name, value in (("p95_latency_ms", p95_latency_ms), ("regression", regression)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+                raise LifecyclePolicyError(f"{name} must be a finite number")
         if p95_latency_ms < 0 or not 0 <= regression <= 1:
             raise LifecyclePolicyError("invalid canary metrics")
         if requests < policy.minimum_requests:
@@ -486,9 +500,20 @@ class LifecycleLedger:
                 reasons.append("canary_regression_exceeded")
             result = CanaryResult("failed" if reasons else "passed", tuple(reasons),
                                   requests, error_rate, p95_latency_ms, regression)
-        metrics = {"requests": requests, "errors": errors,
-                   "error_rate": result.error_rate, "p95_latency_ms": p95_latency_ms,
-                   "regression": regression}
+        metrics = {
+            "evidence_source": evidence_source,
+            "observed": {
+                "requests": requests, "errors": errors,
+                "error_rate": result.error_rate, "p95_latency_ms": p95_latency_ms,
+                "regression": regression,
+            },
+            "policy": {
+                "minimum_requests": policy.minimum_requests,
+                "maximum_error_rate": policy.maximum_error_rate,
+                "maximum_p95_latency_ms": policy.maximum_p95_latency_ms,
+                "maximum_regression": policy.maximum_regression,
+            },
+        }
         self.db.execute("BEGIN IMMEDIATE")
         try:
             reasons_json = json.dumps(result.reasons)
