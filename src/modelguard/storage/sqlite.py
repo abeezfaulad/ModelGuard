@@ -304,7 +304,7 @@ class SQLiteEventStore:
                 ON alert_events(model_id, model_version, status, created_at);
             CREATE TABLE IF NOT EXISTS retention_policies (
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
-                data_class TEXT NOT NULL CHECK(data_class IN ('prediction_events','operational_events')),
+                data_class TEXT NOT NULL CHECK(data_class IN ('prediction_events','feature_payloads','operational_events')),
                 policy_version TEXT NOT NULL,
                 retention_days INTEGER NOT NULL CHECK(retention_days > 0),
                 enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
@@ -334,6 +334,39 @@ class SQLiteEventStore:
             );
             """
         )
+        # Expand the historical retention data-class CHECK constraint without
+        # discarding any immutable policy records from existing installations.
+        retention_schema = self._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='retention_policies'"
+        ).fetchone()
+        if retention_schema is not None and "feature_payloads" not in retention_schema["sql"]:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    "ALTER TABLE retention_policies RENAME TO retention_policies_legacy"
+                )
+                self._connection.execute("""
+                    CREATE TABLE retention_policies (
+                        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                        data_class TEXT NOT NULL CHECK(data_class IN (
+                            'prediction_events','feature_payloads','operational_events'
+                        )),
+                        policy_version TEXT NOT NULL,
+                        retention_days INTEGER NOT NULL CHECK(retention_days > 0),
+                        enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                        created_at TEXT NOT NULL,
+                        created_by TEXT NOT NULL,
+                        PRIMARY KEY(workspace_id, data_class, policy_version)
+                    )
+                """)
+                self._connection.execute(
+                    "INSERT INTO retention_policies SELECT * FROM retention_policies_legacy"
+                )
+                self._connection.execute("DROP TABLE retention_policies_legacy")
+                self._connection.execute("COMMIT")
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
         # Migrate legacy databases without discarding model/event history.
         with self._lock, self._connection:
             model_columns = {
