@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -141,8 +142,8 @@ class TrainingResourceLimits:
             raise ValueError("cpu_cores must be an integer from 1 to 8")
         if type(self.memory_mb) is not int or not 256 <= self.memory_mb <= 32768:
             raise ValueError("memory_mb must be an integer from 256 to 32768")
-        if type(self.timeout_seconds) is not int or not 30 <= self.timeout_seconds <= 86400:
-            raise ValueError("timeout_seconds must be an integer from 30 to 86400")
+        if type(self.timeout_seconds) is not int or not 30 <= self.timeout_seconds <= 3500:
+            raise ValueError("timeout_seconds must be an integer from 30 to 3500 to fit the worker lease")
         if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 5:
             raise ValueError("max_attempts must be an integer from 1 to 5")
         if self.network_access is not False:
@@ -324,6 +325,18 @@ class TrainingJobStore:
         ).fetchone()
         return DatasetSnapshot(**json.loads(row["snapshot_json"])) if row else None
 
+    @staticmethod
+    def _reject_secret_fields(value: Any) -> None:
+        forbidden = ("password", "token", "api_key", "credential", "private_key", "secret")
+        if isinstance(value, Mapping):
+            for key, nested in value.items():
+                if any(part in str(key).casefold() for part in forbidden):
+                    raise ValueError("training metadata must not contain credentials or secret material")
+                TrainingJobStore._reject_secret_fields(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                TrainingJobStore._reject_secret_fields(nested)
+
     def create_job(
         self, *, job_id: str, workspace_id: str, model_id: str,
         retraining_request_id: str, snapshot_id: str, adapter_id: str,
@@ -342,10 +355,7 @@ class TrainingJobStore:
         ):
             raise ValueError("idempotency_key must be a bounded opaque identifier")
         config_json = _json(dict(config))
-        lowered = {str(key).casefold() for key in config}
-        forbidden = ("password", "token", "api_key", "credential", "private_key", "secret")
-        if any(any(part in key for part in forbidden) for key in lowered):
-            raise ValueError("training config must not contain credentials or secret material")
+        self._reject_secret_fields(config)
         limits_json = _json(asdict(resource_limits))
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         with self.db:
@@ -606,7 +616,9 @@ class TrainingOrchestrator:
             config=config, resource_limits=self.resource_limits,
         )
 
-    def run_one(self, *, worker_id: str, lease_seconds: int = 300) -> dict[str, Any] | None:
+    def run_one(self, *, worker_id: str, lease_seconds: int = 3600) -> dict[str, Any] | None:
+        if lease_seconds < self.resource_limits.timeout_seconds + 60:
+            raise ValueError("worker lease must exceed the adapter timeout by at least 60 seconds")
         job = self.store.claim_next_job(worker_id=worker_id, lease_seconds=lease_seconds)
         if job is None:
             return None
@@ -655,11 +667,12 @@ class TrainingOrchestrator:
                 if (
                     not isinstance(name, str) or not name.strip()
                     or isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not __import__("math").isfinite(value)
+                    or not math.isfinite(value)
                 ):
                     raise TrainingError("training metrics must be named finite numbers")
                 metrics[name] = value
             metadata = dict(result.metadata)
+            TrainingJobStore._reject_secret_fields(metadata)
             result_json = {
                 "metrics": metrics,
                 "metadata": metadata,
@@ -695,18 +708,24 @@ class TrainingOrchestrator:
                 artifact_sha256=artifact_digest, result=result_json,
             )
         except TrainingRetryableError:
-            self.store.finish_job(
-                job_id, workspace_id=workspace_id, worker_id=worker_id,
-                error_code="adapter_retryable_failure", retryable=True,
-            )
+            try:
+                self.store.finish_job(
+                    job_id, workspace_id=workspace_id, worker_id=worker_id,
+                    error_code="adapter_retryable_failure", retryable=True,
+                )
+            except TrainingConflictError:
+                pass  # another worker acquired the expired lease; do not overwrite it
         except Exception as exc:
             code = "training_execution_failed"
             if isinstance(exc, TrainingError):
                 code = "training_policy_or_adapter_error"
-            self.store.finish_job(
-                job_id, workspace_id=workspace_id, worker_id=worker_id,
-                error_code=code, retryable=False,
-            )
+            try:
+                self.store.finish_job(
+                    job_id, workspace_id=workspace_id, worker_id=worker_id,
+                    error_code=code, retryable=False,
+                )
+            except TrainingConflictError:
+                pass  # another worker acquired the expired lease; do not overwrite it
         finally:
             if output_dir is not None:
                 shutil.rmtree(output_dir, ignore_errors=True)
