@@ -857,4 +857,4 @@ def test_retraining_authorization_binds_exact_dataset_and_adapter_plan(tmp_path)
         "train-plan-1", workspace_id="default",
     )
     assert stored["training_plan"]["config"] == {"max_depth": 3}
-    assert client.app.state.lifecycle_ledger.verify_audit_chain()["valid"] is True
+    assert client.app.state.lifecycle_ledger.verify_audit_chain() is True
