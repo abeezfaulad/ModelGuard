@@ -215,6 +215,7 @@ def test_training_worker_lease_fences_stale_worker(tmp_path):
         orchestrator.store.db.execute(
             "UPDATE training_jobs SET lease_until='2000-01-01T00:00:00Z' WHERE job_id='job-lease'"
         )
+        orchestrator.store.db.commit()
         second = orchestrator.store.claim_next_job(worker_id="worker-b", lease_seconds=30)
         assert second["attempt"] == 2
         with pytest.raises(TrainingConflictError, match="lease"):
