@@ -433,6 +433,8 @@ class TrainingJobStore:
         ):
             raise ValueError("idempotency_key must be a bounded opaque identifier")
         config_json = _json(dict(config))
+        if len(config_json.encode("utf-8")) > 65536:
+            raise ValueError("training config exceeds 64 KiB")
         self._reject_secret_fields(config)
         limits_json = _json(asdict(resource_limits))
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -543,6 +545,8 @@ class TrainingJobStore:
             raise ValueError("artifact_sha256 must be a lowercase SHA-256 digest")
         if result is not None:
             result_json = _json(dict(result))
+            if len(result_json.encode("utf-8")) > 131072:
+                raise ValueError("training result metadata exceeds 128 KiB")
         else:
             result_json = None
         if error_code is not None and not re.fullmatch(r"[a-z0-9_]{1,80}", error_code):
@@ -848,9 +852,11 @@ class TrainingOrchestrator:
             if artifact.stat().st_size > job_limits.max_artifact_bytes:
                 raise TrainingError("training artifact exceeds the configured size limit")
             metrics: dict[str, float | int] = {}
+            if len(result.metrics) > 100:
+                raise TrainingError("training adapter returned too many metric values")
             for name, value in result.metrics.items():
                 if (
-                    not isinstance(name, str) or not name.strip()
+                    not isinstance(name, str) or not name.strip() or len(name) > 128
                     or isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value)
                 ):
@@ -875,7 +881,13 @@ class TrainingOrchestrator:
                 "adapter_id": adapter.adapter_id,
                 "adapter_version": adapter.version,
             }
-            _json(result_json)
+            serialized_result = _json(result_json)
+            if len(serialized_result.encode("utf-8")) > 131072:
+                raise TrainingError("training result metadata exceeds 128 KiB")
+            if result.mlflow_run_id is not None and (
+                not isinstance(result.mlflow_run_id, str) or len(result.mlflow_run_id) > 200
+            ):
+                raise TrainingError("MLflow run ID is invalid")
             artifact_digest = _sha256(artifact)
             # The candidate version is registered only after the artifact is
             # complete. It is not validated, approved or promoted here.
