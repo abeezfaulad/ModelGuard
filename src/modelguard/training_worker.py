@@ -66,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
         memory_mb=int(os.environ.get("MODELGUARD_TRAINING_MEMORY_MB", "2048")),
         timeout_seconds=int(os.environ.get("MODELGUARD_TRAINING_TIMEOUT_SECONDS", "1800")),
         max_attempts=int(os.environ.get("MODELGUARD_TRAINING_MAX_ATTEMPTS", "2")),
+        max_artifact_bytes=int(os.environ.get("MODELGUARD_TRAINING_MAX_ARTIFACT_BYTES", str(1024 * 1024 * 1024))),
         network_access=False,
     )
 
