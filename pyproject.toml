@@ -18,6 +18,7 @@ identity = ["PyJWT[crypto]>=2.8,<3"]
 
 [project.scripts]
 modelguard-notify-worker = "modelguard.notifications:worker_main"
+modelguard-training-worker = "modelguard.training_worker:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
