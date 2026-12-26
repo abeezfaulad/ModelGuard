@@ -431,6 +431,10 @@ def test_legacy_label_table_is_migrated_with_nullable_idempotency_key(tmp_path):
         row["name"] for row in store._connection.execute("PRAGMA table_info(label_revisions)")
     }
     assert "idempotency_key" in columns
+    event_columns = {
+        row["name"] for row in store._connection.execute("PRAGMA table_info(prediction_events)")
+    }
+    assert {"features_json", "schema_version"}.issubset(event_columns)
     assert store.latest_label(
         model_id="legacy-model", prediction_id="legacy-prediction",
     )["label"] == 0
