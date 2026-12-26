@@ -43,7 +43,7 @@ from modelguard.monitoring.evidence import (
 )
 from modelguard.training import (
     DatasetSnapshot, TrainingError, TrainingOrchestrator, TrainingResourceLimits,
-    TrainingAdapter,
+    TrainingAdapter, load_training_adapter,
 )
 
 
@@ -507,6 +507,11 @@ def create_app(
         min_labeled_samples=retraining_min_labeled_samples,
         cooldown_seconds=retraining_cooldown_seconds,
     )
+    if training_adapters is None:
+        adapter_factory = os.environ.get("MODELGUARD_TRAINING_ADAPTER_FACTORY")
+        if adapter_factory:
+            configured_adapter = load_training_adapter(adapter_factory)
+            training_adapters = {configured_adapter.adapter_id: configured_adapter}
     training_orchestrator = None
     if str(getattr(store, "_database_path", database)) != ":memory:":
         training_root = training_workspace_root or os.environ.get(
