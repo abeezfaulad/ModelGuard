@@ -478,6 +478,13 @@ class TrainingJobStore:
             )
         return job_id
 
+    def get_job_by_idempotency(self, *, workspace_id: str, idempotency_key: str) -> str | None:
+        row = self.db.execute(
+            "SELECT job_id FROM training_jobs WHERE workspace_id=? AND idempotency_key=?",
+            (workspace_id, idempotency_key),
+        ).fetchone()
+        return row["job_id"] if row else None
+
     def claim_next_job(self, *, worker_id: str, lease_seconds: int = 300) -> dict[str, Any] | None:
         _valid_id(worker_id, "worker_id")
         if type(lease_seconds) is not int or not 30 <= lease_seconds <= 3600:
@@ -692,6 +699,43 @@ class TrainingOrchestrator:
         ):
             raise TrainingError("approved retraining request does not match the active deployment policy")
 
+    def prepare_training_plan(
+        self, *, workspace_id: str, model_id: str, snapshot_id: str,
+        adapter_id: str, candidate_version: str, config: Mapping[str, Any],
+        check_candidate_exists: bool = True,
+    ) -> dict[str, Any]:
+        snapshot = self.store.get_snapshot(snapshot_id, workspace_id=workspace_id)
+        if snapshot is None or snapshot.model_id != model_id:
+            raise TrainingError("dataset snapshot does not match the requested model/workspace")
+        adapter = self.adapters.get(adapter_id)
+        if (
+            adapter is None or getattr(adapter, "adapter_id", None) != adapter_id
+            or not isinstance(getattr(adapter, "version", None), str)
+            or getattr(adapter, "isolation_mode", None) != "container"
+            or getattr(adapter, "network_access", True) is not False
+            or getattr(adapter, "enforces_resource_limits", False) is not True
+        ):
+            raise TrainingError("training adapter does not satisfy the isolated execution contract")
+        _valid_id(candidate_version, "candidate_version")
+        if check_candidate_exists and self.event_store.has_model_version(
+            model_id=model_id, version=candidate_version,
+        ):
+            raise TrainingConflictError("candidate model version already exists")
+        normalized_config = dict(config)
+        TrainingJobStore._reject_secret_fields(normalized_config)
+        config_json = _json(normalized_config)
+        if len(config_json.encode("utf-8")) > 65536:
+            raise ValueError("training config exceeds 64 KiB")
+        return {
+            "snapshot_id": snapshot_id,
+            "adapter_id": adapter.adapter_id,
+            "adapter_version": adapter.version,
+            "candidate_version": candidate_version,
+            "config": normalized_config,
+            "config_sha256": hashlib.sha256(config_json.encode("utf-8")).hexdigest(),
+            "resource_limits": asdict(self.resource_limits),
+        }
+
     def submit_job(
         self, *, job_id: str, workspace_id: str, retraining_request_id: str,
         snapshot_id: str, adapter_id: str, candidate_version: str,
@@ -703,22 +747,20 @@ class TrainingOrchestrator:
         if request is None or request["status"] != "approved":
             raise TrainingError("training requires an approved retraining request")
         self._require_active_approved_policy(request)
-        snapshot = self.store.get_snapshot(snapshot_id, workspace_id=workspace_id)
-        if snapshot is None or snapshot.model_id != request["model_id"]:
-            raise TrainingError("dataset snapshot does not match the approved model/workspace")
-        adapter = self.adapters.get(adapter_id)
-        if adapter is None:
-            raise TrainingError("training adapter is not configured by the deployment operator")
-        if (
-            getattr(adapter, "adapter_id", None) != adapter_id
-            or not isinstance(getattr(adapter, "version", None), str)
-            or getattr(adapter, "isolation_mode", None) != "container"
-            or getattr(adapter, "network_access", True) is not False
-            or getattr(adapter, "enforces_resource_limits", False) is not True
+        plan = self.prepare_training_plan(
+            workspace_id=workspace_id, model_id=request["model_id"],
+            snapshot_id=snapshot_id, adapter_id=adapter_id,
+            candidate_version=candidate_version, config=config,
+            check_candidate_exists=False,
+        )
+        if request.get("training_plan") != plan:
+            raise TrainingError("approved retraining request does not bind this exact training plan")
+        existing_job = self.store.get_job_by_idempotency(
+            workspace_id=workspace_id, idempotency_key=idempotency_key,
+        )
+        if existing_job is None and self.event_store.has_model_version(
+            model_id=request["model_id"], version=candidate_version,
         ):
-            raise TrainingError("training adapter does not satisfy the isolated execution contract")
-        _valid_id(candidate_version, "candidate_version")
-        if self.event_store.has_model_version(model_id=request["model_id"], version=candidate_version):
             raise TrainingConflictError("candidate model version already exists")
         return self.store.create_job(
             job_id=job_id, workspace_id=workspace_id, model_id=request["model_id"],
@@ -744,6 +786,19 @@ class TrainingOrchestrator:
             if request is None or request["status"] != "approved":
                 raise TrainingError("retraining approval is no longer active")
             self._require_active_approved_policy(request)
+            job_config = json.loads(job["config_json"])
+            job_limits_json = json.loads(job["resource_limits_json"])
+            expected_plan = {
+                "snapshot_id": job["snapshot_id"],
+                "adapter_id": job["adapter_id"],
+                "adapter_version": job["adapter_version"],
+                "candidate_version": job["candidate_version"],
+                "config": job_config,
+                "config_sha256": hashlib.sha256(job["config_json"].encode("utf-8")).hexdigest(),
+                "resource_limits": job_limits_json,
+            }
+            if request.get("training_plan") != expected_plan:
+                raise TrainingError("approved training plan no longer matches the queued job")
             adapter = self.adapters.get(job["adapter_id"])
             if (
                 adapter is None or adapter.version != job["adapter_version"]
