@@ -23,7 +23,7 @@ class MetricConstraint:
             if value is None and name != "max_regression":
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
-                raise ValueError(f"{name} must be a finite number")
+                raise ValueError(f"invalid constraint: {name} must be a finite number")
         if self.max_regression < 0:
             raise ValueError("max_regression must be non-negative")
         if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
