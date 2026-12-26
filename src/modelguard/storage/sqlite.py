@@ -2194,6 +2194,13 @@ class SQLiteEventStore:
                 if temporary_path is not None:
                     temporary_path.unlink(missing_ok=True)
 
+    def health_check(self) -> None:
+        """Raise a SQLite error when the event store cannot serve reads."""
+        with self._lock:
+            result = self._connection.execute("PRAGMA quick_check").fetchone()
+            if result is None or result[0] != "ok":
+                raise sqlite3.DatabaseError("event store integrity check failed")
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
