@@ -38,8 +38,25 @@ The server obtains the artifact digest from its immutable artifact registry befo
 
 ## Operational boundary
 
-- Artifacts, deployment pointers, approvals and deployment audit records are workspace-isolated in local mode.
+- Artifacts, deployment pointers, approvals, canary records and deployment audit records are stored in physically separate local controller roots per workspace. The workspace identifier is SHA-256 hashed before it is used as a path component; model identifiers remain separately namespaced within each workspace. On POSIX hosts, controller roots/model/version directories are mode `0700`, while the SQLite controller database and immutable artifact files are mode `0600`. These permissions restrict local filesystem access but are not encryption at rest; backup encryption remains operator-managed.
 - Promotion and rollback are explicit authenticated actions; there is no automatic deployment or hidden traffic switch.
 - Canary metrics are accepted only with a valid trusted telemetry signature. Unsigned caller-supplied metrics are rejected.
 - This controller is single-host. Multi-replica deployment requires a shared transactional artifact store and a serving adapter with its own rollout/health/rollback contract.
 - Configure `MODELGUARD_DEPLOYMENT_ROOT` to select a persistent artifact/controller directory. Without it, file-backed databases use a sibling `.deployments` directory; in-memory test apps use a temporary directory.
+
+
+### Upgrade note for per-workspace deployment storage
+
+The default workspace continues to use the configured deployment root for backward compatibility. Non-default workspaces use `workspaces/<sha256(workspace_id)>` beneath that root. Artifact database rows now store paths relative to each controller root; legacy absolute paths are migrated on startup when they resolve beneath the original root. For older shared controller databases, `migrate_legacy_workspace_model(legacy_root, target_root, model_keys)` copies all supplied model namespaces for one workspace, including artifacts, pointers, canaries, approvals, validations and audit records, into one new isolated workspace root. It opens the shared source database read-only, verifies copied artifact digests, writes a migration manifest and leaves the shared source untouched for rollback. The caller must enumerate every known model in the workspace and derive the same hashed model keys used by the API; this migration is explicit, not automatic.
+
+For a complete registry-driven migration, stop the API and notification worker, preserve the old deployment root as a read-only rollback copy, and run:
+
+```bash
+python scripts/migrate_legacy_deployments.py \
+  --event-database /path/to/modelguard.db \
+  --legacy-root /path/to/legacy-deployments \
+  --target-root /path/to/new-deployments
+```
+
+The command enumerates model/workspace pairs from the event-store registry, checks that every legacy deployment model key maps to a registered workspace/model, and creates the default and hashed non-default workspace roots. Review each `workspace-migration.json` and compare counts/digests before changing `MODELGUARD_DEPLOYMENT_ROOT` to the new root. The command refuses an existing target root; never point it at the live legacy root.
+ Before upgrading an installation that has such records, preserve the old deployment root and perform a separately verified migration; the release upgrade gate remains open until that migration path is qualified.

@@ -96,6 +96,8 @@ class LifecycleLedger:
         self._lock = RLock()
         self._database_path = str(database)
         self.db = sqlite3.connect(str(database), timeout=10, isolation_level=None, check_same_thread=False)
+        if self._database_path != ":memory:":
+            os.chmod(self._database_path, 0o600)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=10000")
         self.db.execute("PRAGMA foreign_keys=ON")

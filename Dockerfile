@@ -5,7 +5,7 @@ RUN useradd --create-home --uid 10001 modelguard
 COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install --no-cache-dir ".[api,identity]"
-RUN mkdir -p /data && chown -R modelguard:modelguard /app /data
+RUN mkdir -p /data && chown -R modelguard:modelguard /app /data && chmod 700 /data
 USER modelguard
 ENV MODELGUARD_DATABASE=/data/modelguard.db
 EXPOSE 8000

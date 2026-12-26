@@ -355,6 +355,33 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
 
     artifact_digest = artifact_digests["2"]
 
+    # Establish a previously serving incumbent through the same trusted local
+    # controller gates so the API acceptance journey can verify a real rollback.
+    controller = client.app.state.deployment_controller
+    deployment_model = f"{hashlib.sha256(b'default').hexdigest()[:16]}-{hashlib.sha256(b'risk').hexdigest()[:24]}"
+    controller.record_verified_candidate_validation(
+        deployment_model, "1", status="approved", reasons=(),
+        comparisons={"accuracy": {"incumbent": 0.75, "candidate": 1.0}},
+        evidence_refs=("incumbent-run", "candidate-run"), validated_by="bootstrap-operator",
+    )
+    controller.record_canary(
+        deployment_model, "1", deployment_id="incumbent-seed-canary",
+        checked_by="bootstrap-operator", requests=200, errors=0,
+        p95_latency_ms=50, regression=0, minimum_requests=100,
+        maximum_error_rate=0.02, maximum_p95_latency_ms=200,
+        maximum_regression=0.05,
+        attestation_fingerprint="sha256:" + "d" * 64,
+        window_start="2026-12-11T00:00:00Z",
+        window_end="2026-12-11T01:00:00Z",
+    )
+    seed_approval = controller.approve_candidate(
+        deployment_model, "1", canary_deployment_id="incumbent-seed-canary",
+        approved_by="bootstrap-operator", reason="seed trusted incumbent pointer",
+    )
+    assert controller.promote(
+        deployment_model, "1", approval_id=seed_approval,
+    )["current_version"] == "1"
+
     canary_key = Ed25519PrivateKey.generate()
     canary_public = canary_key.public_key().public_bytes(
         encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw,
@@ -405,8 +432,7 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
         "SELECT path FROM artifacts WHERE model_id=? AND version=?",
         (scoped_model, "2"),
     ).fetchone()
-    from pathlib import Path
-    artifact_path = Path(artifact_row["path"])
+    artifact_path = deployment_controller._artifact_path(artifact_row["path"])
     original_artifact = artifact_path.read_bytes()
     artifact_path.write_bytes(b"tampered-artifact")
     rejected_tamper = client.post("/api/v1/lifecycle/deployments/approve", headers=headers, json={
@@ -433,12 +459,23 @@ def test_signed_evaluation_and_canary_evidence_enable_local_pointer_promotion(tm
     assert state.status_code == 200
     assert state.json()["current"]["version"] == "2"
     assert "artifact_path" not in state.json()["current"]
+    rolled_back = client.post(
+        "/api/v1/lifecycle/deployments/risk/rollback", headers=headers,
+        json={"reason": "acceptance test: verify checksum-protected rollback"},
+    )
+    assert rolled_back.status_code == 201, rolled_back.text
+    assert rolled_back.json()["model_version"] == "1"
+    assert rolled_back.json()["rollback_version"] == "2"
+    assert rolled_back.json()["serving_runtime_changed"] is False
+    restored_state = client.get("/api/v1/lifecycle/deployments/risk", headers=headers)
+    assert restored_state.status_code == 200
+    assert restored_state.json()["current"]["version"] == "1"
     deployment_audit = client.get(
         "/api/v1/lifecycle/deployments/risk/audit", headers=headers,
     )
     assert deployment_audit.status_code == 200
     assert {event["action"] for event in deployment_audit.json()["events"]} >= {
-        "validate", "canary", "approve", "promote",
+        "validate", "canary", "approve", "promote", "rollback",
     }
 
 

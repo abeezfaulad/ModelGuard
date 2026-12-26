@@ -184,3 +184,23 @@ def test_local_promotion_requires_signed_canary_and_trusted_run_ids(tmp_path):
     promoted = controller.promote("workspace-model", "v2", approval_id=approval)
     assert promoted["current_version"] == "v2"
     assert promoted["rollback_version"] is None
+
+
+
+def test_artifact_path_escape_is_rejected_even_with_matching_database_row(tmp_path):
+    artifact = tmp_path / "candidate.bin"
+    artifact.write_bytes(b"candidate")
+    controller = DeploymentController(tmp_path / "deployment")
+    try:
+        controller.register_artifact("risk", "v1", artifact)
+        controller.db.execute(
+            "UPDATE artifacts SET path=? WHERE model_id=? AND version=?",
+            ("../../outside.bin", "risk", "v1"),
+        )
+        controller.db.commit()
+        with pytest.raises(DeploymentError, match="escapes the deployment root"):
+            controller.artifact_digest("risk", "v1")
+        with pytest.raises(DeploymentError, match="escapes the deployment root"):
+            controller.has_artifact("risk", "v1")
+    finally:
+        controller.close()

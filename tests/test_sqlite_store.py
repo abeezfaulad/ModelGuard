@@ -1,3 +1,4 @@
+import stat
 import sqlite3
 
 import pytest
@@ -348,5 +349,15 @@ def test_legacy_evaluation_runs_migrate_model_artifact_digest_column(tmp_path):
             row["name"] for row in store._connection.execute("PRAGMA table_info(evaluation_runs)")
         }
         assert "model_artifact_sha256" in columns
+    finally:
+        store.close()
+
+
+
+def test_file_backed_event_store_database_is_private(tmp_path):
+    database = tmp_path / "private-event-store.sqlite3"
+    store = SQLiteEventStore(database)
+    try:
+        assert stat.S_IMODE(database.stat().st_mode) == 0o600
     finally:
         store.close()
