@@ -27,9 +27,10 @@ ModelGuard is a model-agnostic reliability control layer for deployed machine-le
 | Distribution statistics | Two-sample empirical KS distance and 1-D Wasserstein distance |
 | Performance | Delayed-label binary classification and regression windows; predicted-class confidence reliability |
 | Model registry | SQLite model identities and immutable versions; conflicting identity reuse is rejected |
-| Event storage | SQLite prediction events, idempotency, delayed-label revision history, aggregate reference profiles, operational events, policies and investigations |
-| API | Optional FastAPI registry, ingestion, historical performance, drift, operations, policy-backed investigations and audit verification |
-| SDK | Standard-library synchronous Python client |
+| Event storage | SQLite prediction events, stable label idempotency, optional schema-validated feature payloads, aggregate reference profiles, operational events, policies and investigations |
+| Feature schemas | Immutable model-version-scoped contracts with SHA-256 fingerprints and a deliberately limited JSON-Schema-like validation subset |
+| API | Optional FastAPI registry, feature-schema registration/retrieval, validated ingestion, monitoring, investigation, evaluation and lifecycle workflows |
+| SDK | Standard-library client with bounded retries, stable event replay IDs, optional durable SQLite outbox, async delivery, explicit backpressure and dead-letter controls |
 | Decisions | Evidence-aware conservative intervention policy |
 | Candidate gate | Trusted artifact-bound evaluation runs, exact cohort pairing, independent or ordered-block bootstrap uncertainty, and predeclared Bonferroni family adjustment |
 | Retraining | Persisted investigation evidence, contract-bound authorization and approval-time revalidation |
@@ -78,7 +79,7 @@ export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
 uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service API keys, role permissions, revocation, expiry and API-boundary workspace isolation are implemented. This is not yet human identity/SSO, and the local SQLite deployment is not yet qualified for production multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters and keep the API bound to localhost until deployment hardening is complete.
+**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service credentials, role permissions, revocation, expiry, API-boundary workspace isolation, fixed-window rate limits and optional OIDC bearer authentication with issuer/audience/JWKS validation and workspace membership checks are implemented. API request bodies are bounded (1 MiB by default; configurable with `MODELGUARD_MAX_REQUEST_BODY_BYTES`). This is not a browser login/session or SAML implementation, and the local SQLite deployment is not qualified for production multi-node or internet-facing multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters, TLS/reverse-proxy controls and managed secret storage.
 
 ### Python SDK
 
@@ -98,7 +99,7 @@ prediction_id = guard.log_prediction(1, confidence=0.91)
 guard.log_label(prediction_id, 0)
 ```
 
-The default SDK records prediction metadata, not raw feature vectors. Its synchronous calls raise on network failure; integrate them off the inference critical path or wrap them in your own bounded queue. It does not silently swallow monitoring failures or guarantee offline buffering.
+The default SDK records prediction metadata, not raw feature vectors. Feature payloads are opt-in and must be paired with a registered immutable schema version. Direct transport remains synchronous; bounded retries are configurable. A persistent SQLite outbox, asynchronous delivery worker, explicit reject/block backpressure, queue status and dead-letter operations are available as opt-in modes. Local queue acceptance is not server acceptance: monitor flush/worker results and dead letters. See [SDK delivery reliability](docs/SDK_RELIABILITY.md).
 
 ## Candidate validation and local deployment
 
@@ -113,10 +114,13 @@ The local deployment controller is single-host infrastructure. Promotion updates
 ## API endpoints
 
 - `GET /health`
+- `GET /ready` — verifies event-store and lifecycle-ledger readiness
 - `POST /api/v1/models` — register an external model identity
 - `POST /api/v1/models/{model_id}/versions` — register an immutable version
+- `POST /api/v1/models/{model_id}/versions/{version}/feature-schemas` — register an immutable feature schema
+- `GET /api/v1/models/{model_id}/versions/{version}/feature-schemas/{schema_version}` — retrieve its schema and fingerprint
 - `GET /api/v1/models` — list registered models and versions
-- `POST /api/v1/predictions` — requires a registered model/version
+- `POST /api/v1/predictions` — requires a registered model/version; optional raw features require their registered schema version
 - `POST /api/v1/labels`
 - `GET /api/v1/models/{model_id}/predictions/{prediction_id}/label`
 - `GET /api/v1/models/{model_id}/versions/{version}/monitoring/performance` — binary classification
@@ -131,7 +135,9 @@ The local deployment controller is single-host infrastructure. Promotion updates
 - `POST /api/v1/investigations` and `GET .../investigations` — legacy caller-supplied signal snapshots, explicitly marked as such
 - `GET /api/v1/models/{model_id}/versions/{version}/audit` and `GET /api/v1/audit/verify` — inspect and verify the append-only hash-linked audit chain
 
-Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint.
+Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint. Feature payload collection is opt-in and schema-versioned. A separate `feature_payloads` retention class erases only raw feature JSON and its schema-version reference while preserving prediction metadata; active legal holds prevent erasure. The broader `prediction_events` retention class removes prediction events and their label history. Retention policies are immutable and deletion batches are audited.
+
+Retraining authorization uses deployment-owned policy configuration, which is snapshotted with each request. Approval requires a different principal from the requester, rechecks the current policy and cooldown inside the approval transaction, and records the policy snapshot in the audit chain. Drift alone never qualifies a request.
 
 ## Repository structure
 

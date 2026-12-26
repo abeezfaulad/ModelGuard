@@ -108,6 +108,23 @@ class SQLiteEventStore:
                 metadata_json TEXT NOT NULL,
                 PRIMARY KEY(model_id, version)
             );
+            CREATE TABLE IF NOT EXISTS feature_schemas (
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                schema_version TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                schema_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(model_id, model_version, schema_version),
+                FOREIGN KEY(model_id, model_version)
+                    REFERENCES model_versions(model_id, version)
+            );
+            CREATE TRIGGER IF NOT EXISTS feature_schemas_no_update
+                BEFORE UPDATE ON feature_schemas
+                BEGIN SELECT RAISE(ABORT, 'feature schemas are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS feature_schemas_no_delete
+                BEFORE DELETE ON feature_schemas
+                BEGIN SELECT RAISE(ABORT, 'feature schemas are immutable'); END;
             CREATE TABLE IF NOT EXISTS evaluation_contracts (
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
                 model_id TEXT NOT NULL REFERENCES models(model_id),
@@ -169,6 +186,8 @@ class SQLiteEventStore:
                 confidence REAL,
                 contract_fingerprint TEXT,
                 cohort_member_fingerprint TEXT,
+                features_json TEXT,
+                schema_version TEXT,
                 UNIQUE(model_id, prediction_id),
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
@@ -178,7 +197,8 @@ class SQLiteEventStore:
                 event_id TEXT NOT NULL REFERENCES prediction_events(event_id),
                 label_json TEXT NOT NULL,
                 observed_at TEXT NOT NULL,
-                source TEXT NOT NULL
+                source TEXT NOT NULL,
+                idempotency_key TEXT
             );
             CREATE TABLE IF NOT EXISTS reference_profiles (
                 model_id TEXT NOT NULL,
@@ -284,7 +304,7 @@ class SQLiteEventStore:
                 ON alert_events(model_id, model_version, status, created_at);
             CREATE TABLE IF NOT EXISTS retention_policies (
                 workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
-                data_class TEXT NOT NULL CHECK(data_class IN ('prediction_events','operational_events')),
+                data_class TEXT NOT NULL CHECK(data_class IN ('prediction_events','feature_payloads','operational_events')),
                 policy_version TEXT NOT NULL,
                 retention_days INTEGER NOT NULL CHECK(retention_days > 0),
                 enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
@@ -314,6 +334,39 @@ class SQLiteEventStore:
             );
             """
         )
+        # Expand the historical retention data-class CHECK constraint without
+        # discarding any immutable policy records from existing installations.
+        retention_schema = self._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='retention_policies'"
+        ).fetchone()
+        if retention_schema is not None and "feature_payloads" not in retention_schema["sql"]:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    "ALTER TABLE retention_policies RENAME TO retention_policies_legacy"
+                )
+                self._connection.execute("""
+                    CREATE TABLE retention_policies (
+                        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+                        data_class TEXT NOT NULL CHECK(data_class IN (
+                            'prediction_events','feature_payloads','operational_events'
+                        )),
+                        policy_version TEXT NOT NULL,
+                        retention_days INTEGER NOT NULL CHECK(retention_days > 0),
+                        enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                        created_at TEXT NOT NULL,
+                        created_by TEXT NOT NULL,
+                        PRIMARY KEY(workspace_id, data_class, policy_version)
+                    )
+                """)
+                self._connection.execute(
+                    "INSERT INTO retention_policies SELECT * FROM retention_policies_legacy"
+                )
+                self._connection.execute("DROP TABLE retention_policies_legacy")
+                self._connection.execute("COMMIT")
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
         # Migrate legacy databases without discarding model/event history.
         with self._lock, self._connection:
             model_columns = {
@@ -345,6 +398,25 @@ class SQLiteEventStore:
                 self._connection.execute(
                     "ALTER TABLE prediction_events ADD COLUMN cohort_member_fingerprint TEXT"
                 )
+            if "features_json" not in event_columns:
+                self._connection.execute(
+                    "ALTER TABLE prediction_events ADD COLUMN features_json TEXT"
+                )
+            if "schema_version" not in event_columns:
+                self._connection.execute(
+                    "ALTER TABLE prediction_events ADD COLUMN schema_version TEXT"
+                )
+            label_columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(label_revisions)")
+            }
+            if "idempotency_key" not in label_columns:
+                self._connection.execute(
+                    "ALTER TABLE label_revisions ADD COLUMN idempotency_key TEXT"
+                )
+            self._connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_label_revision_idempotency "
+                "ON label_revisions(event_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
             run_columns = {
                 row["name"] for row in self._connection.execute("PRAGMA table_info(evaluation_runs)")
             }
@@ -1206,6 +1278,56 @@ class SQLiteEventStore:
             )
         return True
 
+    def register_feature_schema(
+        self, *, model_id: str, model_version: str, schema_version: str,
+        schema: dict[str, Any], created_at: str,
+    ) -> bool:
+        """Register an immutable feature contract for one model version."""
+        from modelguard.schemas import validate_feature_schema
+        validate_feature_schema(schema)
+        if any(not isinstance(v, str) or not v.strip() for v in (
+            model_id, model_version, schema_version, created_at
+        )):
+            raise ValueError("model, version, schema version and timestamp are required")
+        schema_json = self._json(schema)
+        schema_hash = hashlib.sha256(schema_json.encode("utf-8")).hexdigest()
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            if not self.has_model_version(model_id=model_id, version=model_version):
+                raise LookupError("model version is not registered")
+            row = self._connection.execute(
+                "SELECT schema_json FROM feature_schemas WHERE model_id=? AND model_version=? AND schema_version=?",
+                (model_id, model_version, schema_version),
+            ).fetchone()
+            if row is not None:
+                if row["schema_json"] == schema_json:
+                    return False
+                raise RegistryConflictError("feature schema version already exists with different content")
+            self._connection.execute(
+                "INSERT INTO feature_schemas VALUES (?, ?, ?, ?, ?, ?)",
+                (model_id, model_version, schema_version, schema_json, schema_hash, created_at),
+            )
+        return True
+
+    def get_feature_schema(
+        self, *, model_id: str, model_version: str, schema_version: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT schema_json, schema_hash FROM feature_schemas "
+                "WHERE model_id=? AND model_version=? AND schema_version=?",
+                (model_id, model_version, schema_version),
+            ).fetchone()
+        if row is None:
+            return None
+        actual_hash = hashlib.sha256(row["schema_json"].encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_hash, row["schema_hash"]):
+            raise RuntimeError("stored feature schema integrity check failed")
+        return {
+            "schema": json.loads(row["schema_json"]),
+            "schema_hash": row["schema_hash"],
+        }
+
     def has_model_version(self, *, model_id: str, version: str) -> bool:
         """Return whether a model/version identity is registered."""
         with self._lock:
@@ -1252,8 +1374,10 @@ class SQLiteEventStore:
         workspace_id: str = "default",
         evaluation_contract_id: str | None = None,
         cohort_member_fingerprint: str | None = None,
+        features: dict[str, Any] | None = None,
+        schema_version: str | None = None,
     ) -> bool:
-        """Insert a registered model event; unbound legacy events remain unknown."""
+        """Insert a registered model event; feature payloads require a registered immutable schema."""
         required = (event_id, model_id, model_version, prediction_id, occurred_at)
         if any(not isinstance(value, str) or not value.strip() for value in required):
             raise ValueError("event and model identifiers and timestamp must be non-empty strings")
@@ -1264,6 +1388,24 @@ class SQLiteEventStore:
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", cohort_member_fingerprint)
         ):
             raise ValueError("cohort_member_fingerprint must be a lowercase sha256 digest")
+        if (features is None) != (schema_version is None):
+            raise ValueError("features and schema_version must be supplied together")
+        if features is not None and not isinstance(features, dict):
+            raise ValueError("features must be an object")
+        features_json = None
+        if schema_version is not None:
+            if not isinstance(schema_version, str) or not schema_version.strip():
+                raise ValueError("schema_version must be a non-empty string")
+            registered = self.get_feature_schema(
+                model_id=model_id, model_version=model_version,
+                schema_version=schema_version,
+            )
+            if registered is None:
+                raise LookupError("feature schema is not registered")
+            from modelguard.schemas import validate_features
+            validate_features(features, registered["schema"])
+            features_json = self._json(features)
+
         payload = self._json(prediction)
         contract_fingerprint = None
         with self._lock:
@@ -1283,6 +1425,7 @@ class SQLiteEventStore:
         values = (
             model_id, model_version, prediction_id, occurred_at, payload,
             confidence, contract_fingerprint, cohort_member_fingerprint,
+            features_json, schema_version,
         )
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -1293,7 +1436,7 @@ class SQLiteEventStore:
                 old = tuple(existing[key] for key in (
                     "model_id", "model_version", "prediction_id", "occurred_at",
                     "prediction_json", "confidence", "contract_fingerprint",
-                    "cohort_member_fingerprint",
+                    "cohort_member_fingerprint", "features_json", "schema_version",
                 ))
                 if old == values:
                     return False
@@ -1312,8 +1455,9 @@ class SQLiteEventStore:
             self._connection.execute(
                 "INSERT INTO prediction_events "
                 "(event_id, model_id, model_version, prediction_id, occurred_at, "
-                "prediction_json, confidence, contract_fingerprint, cohort_member_fingerprint) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "prediction_json, confidence, contract_fingerprint, cohort_member_fingerprint, "
+                "features_json, schema_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, *values),
             )
         return True
@@ -1321,12 +1465,19 @@ class SQLiteEventStore:
     def attach_label(
         self, *, model_id: str, prediction_id: str, label: Any,
         observed_at: str, source: str = "ground-truth",
+        idempotency_key: str | None = None,
     ) -> bool:
-        """Append a delayed label or correction; exact duplicate labels are no-ops."""
+        """Append a delayed label; stable idempotency keys make uncertain retries order-safe."""
         if not isinstance(observed_at, str) or not observed_at.strip():
             raise ValueError("observed_at must be a non-empty string")
         if not isinstance(source, str) or not source.strip():
             raise ValueError("source must be a non-empty string")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 200
+        ):
+            raise ValueError("idempotency_key must be a non-empty string of at most 200 characters")
         label_json = self._json(label)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -1336,17 +1487,32 @@ class SQLiteEventStore:
             ).fetchone()
             if event is None:
                 raise LookupError("no prediction found for model_id and prediction_id")
-            latest = self._connection.execute(
-                "SELECT label_json, observed_at, source FROM label_revisions "
-                "WHERE event_id = ? ORDER BY revision_id DESC LIMIT 1",
-                (event["event_id"],),
-            ).fetchone()
-            if latest is not None and tuple(latest) == (label_json, observed_at, source):
-                return False
+            event_id = event["event_id"]
+            if idempotency_key is not None:
+                replay = self._connection.execute(
+                    "SELECT label_json, observed_at, source FROM label_revisions "
+                    "WHERE event_id = ? AND idempotency_key = ?",
+                    (event_id, idempotency_key),
+                ).fetchone()
+                if replay is not None:
+                    if tuple(replay) == (label_json, observed_at, source):
+                        return False
+                    raise EventConflictError(
+                        "label idempotency_key already exists with different content"
+                    )
+            else:
+                latest = self._connection.execute(
+                    "SELECT label_json, observed_at, source FROM label_revisions "
+                    "WHERE event_id = ? ORDER BY revision_id DESC LIMIT 1",
+                    (event_id,),
+                ).fetchone()
+                if latest is not None and tuple(latest) == (label_json, observed_at, source):
+                    return False
             self._connection.execute(
-                "INSERT INTO label_revisions(event_id, label_json, observed_at, source) "
-                "VALUES (?, ?, ?, ?)",
-                (event["event_id"], label_json, observed_at, source),
+                "INSERT INTO label_revisions("
+                "event_id, label_json, observed_at, source, idempotency_key"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (event_id, label_json, observed_at, source, idempotency_key),
             )
         return True
 
@@ -2061,6 +2227,11 @@ class SQLiteEventStore:
                 if temporary_path is not None:
                     temporary_path.unlink(missing_ok=True)
 
+    def health_check(self) -> None:
+        """Raise a SQLite error when the event store cannot serve reads."""
+        with self._lock:
+            self._connection.execute("SELECT 1").fetchone()
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
@@ -2070,7 +2241,7 @@ class SQLiteEventStore:
         self, *, workspace_id: str, data_class: str, policy_version: str,
         retention_days: int, enabled: bool, created_at: str, created_by: str,
     ) -> bool:
-        if data_class not in {"prediction_events", "operational_events"}:
+        if data_class not in {"prediction_events", "feature_payloads", "operational_events"}:
             raise ValueError("unsupported retention data class")
         if type(retention_days) is not int or retention_days < 1:
             raise ValueError("retention_days must be a positive integer")
@@ -2166,7 +2337,7 @@ class SQLiteEventStore:
     ) -> dict[str, Any]:
         from datetime import datetime, timedelta, timezone
         self._parse_timestamp(now)
-        if data_class not in {"prediction_events", "operational_events"}:
+        if data_class not in {"prediction_events", "feature_payloads", "operational_events"}:
             raise ValueError("unsupported retention data class")
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -2197,6 +2368,22 @@ class SQLiteEventStore:
                     )
                     self._connection.execute(
                         f"DELETE FROM prediction_events WHERE event_id IN ({marks})", identifiers,
+                    )
+            elif data_class == "feature_payloads":
+                rows = self._connection.execute(
+                    "SELECT p.event_id FROM prediction_events p JOIN models m ON m.model_id=p.model_id "
+                    "WHERE m.workspace_id=? AND p.occurred_at < ? AND p.features_json IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM retention_holds h WHERE h.workspace_id=? "
+                    "AND h.event_id=p.event_id AND h.released_at IS NULL) ORDER BY p.event_id",
+                    (workspace_id, cutoff, workspace_id),
+                ).fetchall()
+                identifiers = [row["event_id"] for row in rows]
+                if identifiers:
+                    marks = ",".join("?" for _ in identifiers)
+                    self._connection.execute(
+                        f"UPDATE prediction_events SET features_json=NULL, schema_version=NULL "
+                        f"WHERE event_id IN ({marks})",
+                        identifiers,
                     )
             else:
                 rows = self._connection.execute(

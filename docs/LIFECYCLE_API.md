@@ -23,15 +23,18 @@ cannot override them. Drift-only or unknown performance evidence is not sufficie
 The cooldown is derived from the lifecycle ledger's previous approved request.
 
 A successful result is `eligible_for_approval`, not an executed training job.
-`POST /api/v1/lifecycle/retraining/{request_id}/approve` records a separate explicit
-approval and reason. The system does not start a training worker, construct a dataset,
-or launch MLflow. Those integrations remain unimplemented.
+`POST /api/v1/lifecycle/retraining/{request_id}/approve` requires a distinct principal
+from the requester, the same active deployment policy version and exact policy snapshot,
+and a fresh cooldown check inside the approval transaction. This prevents self-approval,
+stale-policy approval and concurrent requests bypassing cooldown. Use a separate
+approver credential. The system does not start a training worker, construct a dataset,
+or launch MLflow; those integrations remain unimplemented.
 
 ## Candidate validation
 
 `POST /api/v1/lifecycle/candidates/validate` compares candidate metrics against the
 incumbent using explicit metric constraints and a minimum sample size. Results are
-persisted immutably and hash-linked in the lifecycle ledger. The response always sets
+persisted immutably with the metric constraints, sample thresholds, temporal/bootstrap settings and evidence-source context, then hash-linked in the lifecycle ledger. Caller-supplied metrics are explicitly identified as such; they are not independently recomputed. The response always sets
 `deployment_authorized: false`; passing validation is only eligibility evidence.
 
 The local `DeploymentController` also persists validation results for an immutable
@@ -59,8 +62,10 @@ traffic or automatically observe real serving metrics.
 - `POST /api/v1/retention/holds` places a prediction event on legal/incident hold.
 - `DELETE /api/v1/retention/holds/{event_id}` releases an active hold.
 
-The implemented classes are prediction events (with linked labels) and operational
-events. Security audit records, investigations, profiles, derived artifacts and backups
+The implemented classes are prediction events (with linked labels), raw feature payloads
+and operational events. Feature-payload expiry clears only raw feature values from eligible
+prediction records; it preserves prediction metadata and linked labels. Active legal holds
+prevent both event deletion and feature clearing. Security audit records, investigations, profiles, derived artifacts and backups
 are not removed by these policies. The apply operation is transactional with its
 hash-linked security audit append. It is manually invoked; no scheduler is included.
 

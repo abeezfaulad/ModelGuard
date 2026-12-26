@@ -106,8 +106,22 @@ def test_retraining_authorization_is_separate_and_requires_human_approval(tmp_pa
     # the returned identity is the deployment-owned policy frozen at startup.
     assert authorized.json()["policy_id"] == "integration-managed"
     assert authorized.json()["policy_version"] == "test-1"
-    assert client.post("/api/v1/lifecycle/retraining/train-1/approve",
-                       headers=headers, json={"reason": "reviewed evidence"}).status_code == 200
+    self_approval = client.post(
+        "/api/v1/lifecycle/retraining/train-1/approve",
+        headers=headers, json={"reason": "requester cannot approve"},
+    )
+    assert self_approval.status_code == 409
+
+    issued = client.post(
+        "/api/v1/security/api-keys", headers=headers, json={"role": "admin"},
+    )
+    assert issued.status_code == 201
+    approver_headers = {"Authorization": f"Bearer {issued.json()['api_key']}"}
+    approval = client.post(
+        "/api/v1/lifecycle/retraining/train-1/approve",
+        headers=approver_headers, json={"reason": "independent review completed"},
+    )
+    assert approval.status_code == 200
 
     client.app.state.event_store.record_investigation(
         investigation_id="inv-drift", model_id="risk", model_version="1",
@@ -150,7 +164,7 @@ def test_retraining_approval_rechecks_contract_bound_evidence(tmp_path):
         request_id="legacy-unbound-request", workspace_id="default",
         model_id="risk", investigation_id="legacy-unbound-approval",
         requested_by="bootstrap",
-        policy=RetrainingPolicy("test-policy", "1", True, 4, cooldown_seconds=0),
+        policy=RetrainingPolicy("integration-managed", "test-1", True, 4, cooldown_seconds=0),
         investigation_status="degraded", performance_status="degraded",
         labeled_samples=200,
     )
@@ -211,6 +225,8 @@ def test_candidate_validation_and_canary_never_authorize_promotion(tmp_path):
     assert validation.json()["status"] == "inconclusive"
     assert "trusted_execution_attestation_required" in validation.json()["reasons"]
     assert validation.json()["deployment_authorized"] is False
+    assert validation.json()["decision_context"]["evidence_source"] == "caller_supplied_metrics"
+    assert validation.json()["decision_context"]["minimum_sample_size"] == 100
 
     # Unsigned caller-supplied telemetry is not accepted as canary evidence.
     canary = client.post("/api/v1/lifecycle/canary/check", headers=headers, json={
@@ -590,9 +606,14 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
     eligible = authorize("inv-degraded", "train-degraded")
     assert eligible.status_code == 201
     assert eligible.json()["status"] == "eligible_for_approval"
+    issued = client.post(
+        "/api/v1/security/api-keys", headers=headers, json={"role": "admin"},
+    )
+    assert issued.status_code == 201
+    approver_headers = {"Authorization": f"Bearer {issued.json()['api_key']}"}
     approved = client.post(
         "/api/v1/lifecycle/retraining/train-degraded/approve",
-        headers=headers, json={"reason": "reviewed persisted degraded evidence"},
+        headers=approver_headers, json={"reason": "independent review of persisted degraded evidence"},
     )
     assert approved.status_code == 200
 
@@ -658,3 +679,97 @@ def test_public_api_evidence_to_retraining_and_candidate_gates_end_to_end(tmp_pa
 
     assert client.get("/api/v1/audit/verify", headers=headers).json()["valid"] is True
     assert client.get("/api/v1/lifecycle/audit/verify", headers=headers).json()["valid"] is True
+
+
+def test_feature_payload_retention_is_independent_and_respects_legal_holds(tmp_path):
+    client = client_for(tmp_path / "feature-retention.db")
+    headers = setup_model(client)
+    schema = {
+        "type": "object",
+        "required": ["age"],
+        "properties": {"age": {"type": "integer", "minimum": 0}},
+        "additionalProperties": False,
+    }
+    registered = client.post(
+        "/api/v1/models/risk/versions/1/feature-schemas",
+        headers=headers,
+        json={"schema_version": "features-v1", "schema": schema},
+    )
+    assert registered.status_code == 201
+
+    for event_id, prediction_id in (
+        ("feature-expire", "prediction-expire"),
+        ("feature-held", "prediction-held"),
+    ):
+        response = client.post("/api/v1/predictions", headers=headers, json={
+            "event_id": event_id, "model_id": "risk", "model_version": "1",
+            "prediction_id": prediction_id, "occurred_at": "2020-01-01T00:00:00Z",
+            "prediction": 1, "features": {"age": 42}, "schema_version": "features-v1",
+        })
+        assert response.status_code == 200
+
+    hold = client.post("/api/v1/retention/holds", headers=headers, json={
+        "event_id": "feature-held", "reason_code": "incident_hold",
+    })
+    assert hold.status_code == 201
+
+    policy = client.post("/api/v1/retention/policies", headers=headers, json={
+        "data_class": "feature_payloads", "policy_version": "features-v1",
+        "retention_days": 30, "enabled": True,
+    })
+    assert policy.status_code == 201
+    applied = client.post("/api/v1/retention/apply", headers=headers, json={
+        "data_class": "feature_payloads", "policy_version": "features-v1",
+    })
+    assert applied.status_code == 200
+    assert applied.json()["deleted_count"] == 1
+
+    store = client.app.state.event_store
+    expired = store._connection.execute(
+        "SELECT features_json FROM prediction_events WHERE event_id='feature-expire'"
+    ).fetchone()
+    held = store._connection.execute(
+        "SELECT features_json FROM prediction_events WHERE event_id='feature-held'"
+    ).fetchone()
+    assert expired["features_json"] is None
+    assert held["features_json"] == '{"age":42}'
+    # Feature expiry must not delete prediction events or their linked labels.
+    total = store._connection.execute(
+        "SELECT COUNT(*) FROM prediction_events WHERE event_id IN ('feature-expire','feature-held')"
+    ).fetchone()[0]
+    assert total == 2
+    assert client.get("/api/v1/security/audit/verify", headers=headers).json()["valid"] is True
+
+
+def test_candidate_and_canary_api_reject_boolean_or_fractional_counts(tmp_path):
+    client = client_for(tmp_path / "strict-lifecycle-inputs.db")
+    headers = setup_model(client)
+    invalid_candidate = client.post(
+        "/api/v1/lifecycle/candidates/validate",
+        headers=headers,
+        json={
+            "candidate_id": "bool-sample", "model_id": "risk",
+            "incumbent_metrics": {"accuracy": 0.9},
+            "candidate_metrics": {"accuracy": 0.95},
+            "constraints": {"accuracy": {"minimum": 0.8}},
+            "candidate_sample_size": True, "minimum_sample_size": 10,
+        },
+    )
+    assert invalid_candidate.status_code == 422
+    invalid_canary = client.post(
+        "/api/v1/lifecycle/canary/check",
+        headers=headers,
+        json={
+            "deployment_id": "fractional-requests", "model_id": "risk",
+            "model_version": "1", "window_start": "2026-12-14T00:00:00Z",
+            "window_end": "2026-12-15T00:00:00Z", "minimum_requests": 1,
+            "maximum_error_rate": 0.1, "maximum_p95_latency_ms": 100,
+            "maximum_regression": 0.1, "requests": 1.5, "errors": 0,
+            "p95_latency_ms": 10, "regression": 0,
+            "telemetry_attestation": {
+                "key_id": "not-used", "signature": "not-used",
+                "agent_version": "test", "agent_image_digest": "sha256:" + "a" * 64,
+            },
+        },
+    )
+    assert invalid_canary.status_code == 422

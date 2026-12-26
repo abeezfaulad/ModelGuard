@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from math import isfinite
 import json
 import os
 import sqlite3
@@ -41,12 +42,39 @@ class RetrainingPolicy:
     cooldown_seconds: int = 86400
 
     def __post_init__(self) -> None:
-        if not self.policy_id.strip() or not self.version.strip():
+        if (
+            not isinstance(self.policy_id, str) or not self.policy_id.strip()
+            or not isinstance(self.version, str) or not self.version.strip()
+        ):
             raise LifecyclePolicyError("policy identity is required")
-        if self.min_labeled_samples < 1 or self.cooldown_seconds < 0:
+        if type(self.enabled) is not bool:
+            raise LifecyclePolicyError("policy enabled must be a boolean")
+        if (
+            not isinstance(self.min_labeled_samples, int)
+            or isinstance(self.min_labeled_samples, bool)
+            or self.min_labeled_samples < 1
+            or not isinstance(self.cooldown_seconds, int)
+            or isinstance(self.cooldown_seconds, bool)
+            or self.cooldown_seconds < 0
+        ):
             raise LifecyclePolicyError("invalid policy thresholds")
+        if (
+            type(self.require_performance_degradation) is not bool
+            or type(self.allow_drift_only) is not bool
+        ):
+            raise LifecyclePolicyError("policy flags must be booleans")
         if self.allow_drift_only:
             raise LifecyclePolicyError("drift-only retraining is prohibited")
+
+    def snapshot(self) -> dict[str, object]:
+        """Return the complete immutable policy configuration used for a decision."""
+        return {
+            "enabled": self.enabled,
+            "min_labeled_samples": self.min_labeled_samples,
+            "require_performance_degradation": self.require_performance_degradation,
+            "allow_drift_only": self.allow_drift_only,
+            "cooldown_seconds": self.cooldown_seconds,
+        }
 
 
 @dataclass(frozen=True)
@@ -66,8 +94,19 @@ class CanaryPolicy:
     maximum_regression: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.minimum_requests < 1:
-            raise LifecyclePolicyError("minimum_requests must be positive")
+        if (
+            not isinstance(self.minimum_requests, int)
+            or isinstance(self.minimum_requests, bool)
+            or self.minimum_requests < 1
+        ):
+            raise LifecyclePolicyError("minimum_requests must be a positive integer")
+        for name, value in (
+            ("maximum_error_rate", self.maximum_error_rate),
+            ("maximum_regression", self.maximum_regression),
+            ("maximum_p95_latency_ms", self.maximum_p95_latency_ms),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+                raise LifecyclePolicyError(f"{name} must be a finite number")
         for value in (self.maximum_error_rate, self.maximum_regression):
             if not 0 <= value <= 1:
                 raise LifecyclePolicyError("rate thresholds must be in [0, 1]")
@@ -158,6 +197,18 @@ class LifecycleLedger:
                 "ALTER TABLE candidate_validations "
                 "ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '[]'"
             )
+        retraining_columns = {
+            row["name"] for row in self.db.execute("PRAGMA table_info(retraining_requests)")
+        }
+        if "policy_json" not in retraining_columns:
+            self.db.execute(
+                "ALTER TABLE retraining_requests ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        if "decision_context_json" not in columns:
+            self.db.execute(
+                "ALTER TABLE candidate_validations "
+                "ADD COLUMN decision_context_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
     @_serialized
     def _append(self, *, actor: str, action: str, subject_id: str,
@@ -195,7 +246,10 @@ class LifecycleLedger:
             reasons.append("performance_degradation_required")
         if performance_status == "unknown":
             reasons.append("performance_evidence_unknown")
-        if labeled_samples < policy.min_labeled_samples:
+        if (
+            not isinstance(labeled_samples, int) or isinstance(labeled_samples, bool)
+            or labeled_samples < policy.min_labeled_samples
+        ):
             reasons.append("insufficient_labeled_samples")
         if last_retraining_at:
             try:
@@ -210,18 +264,25 @@ class LifecycleLedger:
         decision = RetrainingDecision(status, tuple(reasons), policy.policy_id, policy.version)
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            policy_json = json.dumps(
+                policy.snapshot(), sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
             self.db.execute(
-                "INSERT INTO retraining_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO retraining_requests("
+                "request_id,workspace_id,model_id,investigation_id,policy_id,policy_version,"
+                "status,reasons_json,requested_by,approved_by,created_at,approved_at,policy_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (request_id, workspace_id, model_id, investigation_id, policy.policy_id,
                  policy.version, status, json.dumps(reasons), requested_by, None,
-                 datetime.now(timezone.utc).isoformat(), None),
+                 datetime.now(timezone.utc).isoformat(), None, policy_json),
             )
             self._append(
                 actor=requested_by, action="retraining.authorization_evaluated",
                 subject_id=request_id,
                 details={"workspace_id": workspace_id, "model_id": model_id,
                          "investigation_id": investigation_id, "policy_id": policy.policy_id,
-                         "policy_version": policy.version, "status": status, "reasons": reasons,
+                         "policy_version": policy.version, "policy": policy.snapshot(),
+                         "status": status, "reasons": reasons,
                          "labeled_samples": labeled_samples},
             )
             self.db.execute("COMMIT")
@@ -249,33 +310,69 @@ class LifecycleLedger:
         return dict(row) if row is not None else None
 
     @_serialized
-    def approve_retraining(self, request_id: str, *, workspace_id: str,
-                           approved_by: str, reason: str) -> None:
-        if not approved_by.strip() or not reason.strip():
+    def approve_retraining(
+        self, request_id: str, *, workspace_id: str,
+        approved_by: str, reason: str, policy: RetrainingPolicy,
+    ) -> None:
+        """Approve only under the current policy, with separation of duties and cooldown."""
+        if not isinstance(approved_by, str) or not approved_by.strip() or not isinstance(reason, str) or not reason.strip():
             raise LifecyclePolicyError("approver and approval reason are required")
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute(
-                "SELECT status FROM retraining_requests WHERE request_id=? AND workspace_id=?",
+                "SELECT status, requested_by, model_id, policy_id, policy_version, policy_json "
+                "FROM retraining_requests WHERE request_id=? AND workspace_id=?",
                 (request_id, workspace_id),
             ).fetchone()
             if row is None:
                 raise LifecyclePolicyError("request not found")
             if row["status"] != "eligible_for_approval":
                 raise LifecyclePolicyError("request is not eligible for approval")
-            approved_at = datetime.now(timezone.utc).isoformat()
+            if row["requested_by"] == approved_by:
+                raise LifecyclePolicyError("requester cannot approve their own retraining request")
+            if not policy.enabled:
+                raise LifecyclePolicyError("retraining is disabled by the active deployment policy")
+            if (row["policy_id"], row["policy_version"]) != (policy.policy_id, policy.version):
+                raise LifecyclePolicyError("request was evaluated under a different deployment policy")
+            policy_json = json.dumps(
+                policy.snapshot(), sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
+            if row["policy_json"] != policy_json:
+                raise LifecyclePolicyError("deployment policy configuration changed after authorization")
+            approved_time = datetime.now(timezone.utc)
+            if policy.cooldown_seconds:
+                previous = self.db.execute(
+                    "SELECT MAX(approved_at) AS approved_at FROM retraining_requests "
+                    "WHERE workspace_id=? AND model_id=? AND status='approved'",
+                    (workspace_id, row["model_id"]),
+                ).fetchone()
+                if previous and previous["approved_at"]:
+                    try:
+                        previous_time = datetime.fromisoformat(
+                            previous["approved_at"].replace("Z", "+00:00"),
+                        )
+                    except ValueError as exc:
+                        raise LifecyclePolicyError("invalid previous approval timestamp") from exc
+                    if previous_time.tzinfo is None:
+                        raise LifecyclePolicyError("previous approval timestamp must include timezone")
+                    if approved_time - previous_time < timedelta(seconds=policy.cooldown_seconds):
+                        raise LifecyclePolicyError("retraining cooldown is active at approval time")
+            approved_at = approved_time.isoformat()
             self.db.execute(
-                "UPDATE retraining_requests SET status='approved',approved_by=?,approved_at=? WHERE request_id=? AND workspace_id=?",
+                "UPDATE retraining_requests SET status='approved',approved_by=?,approved_at=? "
+                "WHERE request_id=? AND workspace_id=?",
                 (approved_by, approved_at, request_id, workspace_id),
             )
             self._append(actor=approved_by, action="retraining.approved",
                          subject_id=request_id,
-                         details={"workspace_id": workspace_id, "reason": reason})
+                         details={"workspace_id": workspace_id, "reason": reason,
+                                  "policy_id": policy.policy_id,
+                                  "policy_version": policy.version,
+                                  "policy": policy.snapshot()})
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
             raise
-
 
     @_serialized
     def record_candidate_validation(
@@ -283,9 +380,14 @@ class LifecycleLedger:
         status: str, reasons: tuple[str, ...],
         comparisons: Mapping[str, Mapping[str, float]], validated_by: str,
         evidence_refs: tuple[str, ...] = (),
+        decision_context: Mapping[str, object] | None = None,
     ) -> None:
         if status not in {"approved", "rejected", "inconclusive"}:
             raise LifecyclePolicyError("unsupported candidate validation status")
+        if decision_context is None:
+            decision_context = {}
+        if not isinstance(decision_context, Mapping):
+            raise LifecyclePolicyError("candidate decision context must be an object")
         validated_at = datetime.now(timezone.utc).isoformat()
         if (
             not isinstance(evidence_refs, tuple)
@@ -297,16 +399,20 @@ class LifecycleLedger:
         reasons_json = json.dumps(reasons)
         comparisons_json = json.dumps(comparisons, sort_keys=True, allow_nan=False)
         evidence_refs_json = json.dumps(evidence_refs)
+        decision_context_json = json.dumps(
+            decision_context, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
         self.db.execute("BEGIN IMMEDIATE")
         try:
             existing = self.db.execute(
-                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json,evidence_refs_json "
+                "SELECT workspace_id,model_id,status,reasons_json,comparisons_json,"
+                "evidence_refs_json,decision_context_json "
                 "FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
                 (candidate_id, workspace_id),
             ).fetchone()
             values = (
                 workspace_id, model_id, status, reasons_json,
-                comparisons_json, evidence_refs_json,
+                comparisons_json, evidence_refs_json, decision_context_json,
             )
             if existing is not None:
                 if tuple(existing) != values:
@@ -314,18 +420,21 @@ class LifecycleLedger:
                 self.db.execute("COMMIT")
                 return
             self.db.execute(
-                "INSERT INTO candidate_validations "
-                "(candidate_id,workspace_id,model_id,status,reasons_json,comparisons_json,"
-                "evidence_refs_json,validated_by,validated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO candidate_validations("
+                "candidate_id,workspace_id,model_id,status,reasons_json,comparisons_json,"
+                "evidence_refs_json,validated_by,validated_at,decision_context_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (candidate_id, workspace_id, model_id, status, reasons_json,
-                 comparisons_json, evidence_refs_json, validated_by, validated_at),
+                 comparisons_json, evidence_refs_json, validated_by, validated_at,
+                 decision_context_json),
             )
             self._append(actor=validated_by, action="candidate.validation_completed",
                          subject_id=candidate_id,
                          details={"workspace_id": workspace_id, "model_id": model_id,
                                   "status": status, "reasons": reasons,
                                   "comparisons": comparisons,
-                                  "evidence_refs": evidence_refs})
+                                  "evidence_refs": evidence_refs,
+                                  "decision_context": decision_context})
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
@@ -337,7 +446,7 @@ class LifecycleLedger:
     ) -> dict[str, object] | None:
         row = self.db.execute(
             "SELECT candidate_id,workspace_id,model_id,status,reasons_json,"
-            "comparisons_json,evidence_refs_json,validated_by,validated_at "
+            "comparisons_json,evidence_refs_json,validated_by,validated_at,decision_context_json "
             "FROM candidate_validations WHERE candidate_id=? AND workspace_id=?",
             (candidate_id, workspace_id),
         ).fetchone()
@@ -349,16 +458,31 @@ class LifecycleLedger:
             "reasons": json.loads(row["reasons_json"]),
             "comparisons": json.loads(row["comparisons_json"]),
             "evidence_refs": tuple(json.loads(row["evidence_refs_json"])),
+            "decision_context": json.loads(row["decision_context_json"]),
             "validated_by": row["validated_by"], "validated_at": row["validated_at"],
         }
 
     @_serialized
-    def record_canary(self, *, deployment_id: str, workspace_id: str,
-                      model_id: str, checked_by: str, policy: CanaryPolicy,
-                      requests: int, errors: int, p95_latency_ms: float,
-                      regression: float) -> CanaryResult:
-        if requests < 0 or errors < 0 or errors > requests:
+    def record_canary(
+        self, *, deployment_id: str, workspace_id: str,
+        model_id: str, checked_by: str, policy: CanaryPolicy,
+        requests: int, errors: int, p95_latency_ms: float,
+        regression: float,
+        evidence_source: str = "caller_supplied_metrics",
+    ) -> CanaryResult:
+        if (
+            not isinstance(requests, int) or isinstance(requests, bool)
+            or not isinstance(errors, int) or isinstance(errors, bool)
+            or requests < 0 or errors < 0 or errors > requests
+        ):
             raise LifecyclePolicyError("invalid canary request/error counts")
+        if evidence_source not in {
+            "caller_supplied_metrics", "verified_signed_workspace_agent_telemetry",
+        }:
+            raise LifecyclePolicyError("unsupported canary evidence source")
+        for name, value in (("p95_latency_ms", p95_latency_ms), ("regression", regression)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+                raise LifecyclePolicyError(f"{name} must be a finite number")
         if p95_latency_ms < 0 or not 0 <= regression <= 1:
             raise LifecyclePolicyError("invalid canary metrics")
         if requests < policy.minimum_requests:
@@ -376,9 +500,20 @@ class LifecycleLedger:
                 reasons.append("canary_regression_exceeded")
             result = CanaryResult("failed" if reasons else "passed", tuple(reasons),
                                   requests, error_rate, p95_latency_ms, regression)
-        metrics = {"requests": requests, "errors": errors,
-                   "error_rate": result.error_rate, "p95_latency_ms": p95_latency_ms,
-                   "regression": regression}
+        metrics = {
+            "evidence_source": evidence_source,
+            "observed": {
+                "requests": requests, "errors": errors,
+                "error_rate": result.error_rate, "p95_latency_ms": p95_latency_ms,
+                "regression": regression,
+            },
+            "policy": {
+                "minimum_requests": policy.minimum_requests,
+                "maximum_error_rate": policy.maximum_error_rate,
+                "maximum_p95_latency_ms": policy.maximum_p95_latency_ms,
+                "maximum_regression": policy.maximum_regression,
+            },
+        }
         self.db.execute("BEGIN IMMEDIATE")
         try:
             reasons_json = json.dumps(result.reasons)
@@ -451,6 +586,11 @@ class LifecycleLedger:
             if os.path.exists(temporary):
                 os.unlink(temporary)
             raise
+
+    @_serialized
+    def health_check(self) -> None:
+        """Raise a SQLite error when the lifecycle ledger cannot serve reads."""
+        self.db.execute("SELECT 1").fetchone()
 
     @_serialized
     def close(self) -> None:
