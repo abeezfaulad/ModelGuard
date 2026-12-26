@@ -79,7 +79,7 @@ export MODELGUARD_API_KEY="replace-with-a-long-random-secret"
 uvicorn modelguard.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service API keys, role permissions, revocation, expiry and API-boundary workspace isolation are implemented. This is not yet human identity/SSO, and the local SQLite deployment is not yet qualified for production multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters and keep the API bound to localhost until deployment hardening is complete.
+**Security status:** the API requires a bootstrap key unless the explicit unsafe `allow_unauthenticated=True` test/development opt-in is used. The bootstrap key is stored as a SHA-256 digest. Scoped service credentials, role permissions, revocation, expiry, API-boundary workspace isolation, fixed-window rate limits and optional OIDC bearer authentication with issuer/audience/JWKS validation and workspace membership checks are implemented. API request bodies are bounded (1 MiB by default; configurable with `MODELGUARD_MAX_REQUEST_BODY_BYTES`). This is not a browser login/session or SAML implementation, and the local SQLite deployment is not qualified for production multi-node or internet-facing multi-tenant hosting. Use a cryptographically random bootstrap secret of at least 32 characters, TLS/reverse-proxy controls and managed secret storage.
 
 ### Python SDK
 
@@ -114,6 +114,7 @@ The local deployment controller is single-host infrastructure. Promotion updates
 ## API endpoints
 
 - `GET /health`
+- `GET /ready` — verifies event-store and lifecycle-ledger readiness
 - `POST /api/v1/models` — register an external model identity
 - `POST /api/v1/models/{model_id}/versions` — register an immutable version
 - `POST /api/v1/models/{model_id}/versions/{version}/feature-schemas` — register an immutable feature schema
