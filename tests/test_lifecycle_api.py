@@ -164,7 +164,7 @@ def test_retraining_approval_rechecks_contract_bound_evidence(tmp_path):
         request_id="legacy-unbound-request", workspace_id="default",
         model_id="risk", investigation_id="legacy-unbound-approval",
         requested_by="bootstrap",
-        policy=RetrainingPolicy("test-policy", "1", True, 4, cooldown_seconds=0),
+        policy=RetrainingPolicy("integration-managed", "test-1", True, 4, cooldown_seconds=0),
         investigation_status="degraded", performance_status="degraded",
         labeled_samples=200,
     )
