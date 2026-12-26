@@ -2978,6 +2978,7 @@ def create_app(
                 ),
                 requests=payload.requests, errors=payload.errors,
                 p95_latency_ms=payload.p95_latency_ms, regression=payload.regression,
+                evidence_source="verified_signed_workspace_agent_telemetry",
             )
             deployment_result = controller.record_canary(
                 scoped_model, payload.model_version,
