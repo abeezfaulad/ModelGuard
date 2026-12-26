@@ -8,6 +8,7 @@ isolated container that enforces the supplied resource policy.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -163,6 +164,66 @@ class TrainingResult:
     metrics: Mapping[str, float | int]
     metadata: Mapping[str, Any]
     mlflow_run_id: str | None = None
+
+
+def load_training_adapter(spec: str) -> TrainingAdapter:
+    """Load a trusted operator-installed adapter factory from module:callable."""
+    module_name, separator, attribute = spec.partition(":")
+    if not separator or not module_name or not attribute:
+        raise ValueError("training adapter factory must use module:callable syntax")
+    module = importlib.import_module(module_name)
+    factory = getattr(module, attribute, None)
+    if not callable(factory):
+        raise ValueError("training adapter factory is not callable")
+    adapter = factory()
+    if not getattr(adapter, "adapter_id", None):
+        raise ValueError("training adapter factory returned an invalid adapter")
+    return adapter
+
+
+class MLflowTracker:
+    """Optional MLflow logger; import and dependency are deferred until enabled."""
+
+    def __init__(self, *, tracking_uri: str | None = None, experiment_name: str = "ModelGuard Retraining") -> None:
+        if not isinstance(experiment_name, str) or not experiment_name.strip():
+            raise ValueError("MLflow experiment name is required")
+        self.tracking_uri = tracking_uri
+        self.experiment_name = experiment_name
+
+    def log(
+        self, *, job_id: str, workspace_id: str, model_id: str,
+        snapshot: DatasetSnapshot, candidate_version: str,
+        adapter_id: str, adapter_version: str,
+        metrics: Mapping[str, float | int], artifact_path: Path,
+    ) -> str:
+        try:
+            import mlflow
+        except ImportError as exc:
+            raise TrainingError("install the optional modelguard[mlflow] extra to enable MLflow tracking") from exc
+        if self.tracking_uri:
+            mlflow.set_tracking_uri(self.tracking_uri)
+        mlflow.set_experiment(self.experiment_name)
+        with mlflow.start_run(run_name=job_id) as run:
+            mlflow.set_tags({
+                "modelguard.workspace_id": workspace_id,
+                "modelguard.model_id": model_id,
+                "modelguard.training_job_id": job_id,
+                "modelguard.dataset_snapshot_id": snapshot.snapshot_id,
+                "modelguard.dataset_sha256": snapshot.content_sha256,
+                "modelguard.adapter_id": adapter_id,
+                "modelguard.adapter_version": adapter_version,
+            })
+            mlflow.log_params({
+                "candidate_version": candidate_version,
+                "dataset_sample_count": snapshot.sample_count,
+                "dataset_window_start": snapshot.window_start,
+                "dataset_window_end": snapshot.window_end,
+                "label_cutoff": snapshot.label_cutoff,
+                "evaluation_contract_id": snapshot.evaluation_contract_id,
+            })
+            mlflow.log_metrics({name: float(value) for name, value in metrics.items()})
+            mlflow.log_artifact(str(artifact_path))
+            return str(run.info.run_id)
 
 
 class TrainingAdapter(Protocol):
@@ -556,6 +617,7 @@ class TrainingOrchestrator:
         workspace_root: str | Path,
         retraining_policy: RetrainingPolicy,
         resource_limits: TrainingResourceLimits | None = None,
+        mlflow_tracker: MLflowTracker | None = None,
     ) -> None:
         self.event_store = event_store
         self.lifecycle_ledger = lifecycle_ledger
@@ -563,6 +625,7 @@ class TrainingOrchestrator:
         self.adapters = dict(adapters)
         self.retraining_policy = retraining_policy
         self.resource_limits = resource_limits or TrainingResourceLimits()
+        self.mlflow_tracker = mlflow_tracker
         database_path = getattr(event_store, "_database_path", None)
         if not database_path or str(database_path) == ":memory:":
             raise ValueError("training orchestration requires a file-backed event store")
@@ -707,10 +770,18 @@ class TrainingOrchestrator:
                 metrics[name] = value
             metadata = dict(result.metadata)
             TrainingJobStore._reject_secret_fields(metadata)
+            mlflow_run_id = result.mlflow_run_id
+            if self.mlflow_tracker is not None:
+                mlflow_run_id = self.mlflow_tracker.log(
+                    job_id=job_id, workspace_id=workspace_id, model_id=job["model_id"],
+                    snapshot=snapshot, candidate_version=job["candidate_version"],
+                    adapter_id=adapter.adapter_id, adapter_version=adapter.version,
+                    metrics=metrics, artifact_path=artifact,
+                )
             result_json = {
                 "metrics": metrics,
                 "metadata": metadata,
-                "mlflow_run_id": result.mlflow_run_id,
+                "mlflow_run_id": mlflow_run_id,
                 "dataset_snapshot_id": snapshot.snapshot_id,
                 "dataset_sha256": snapshot.content_sha256,
                 "adapter_id": adapter.adapter_id,
