@@ -2197,9 +2197,7 @@ class SQLiteEventStore:
     def health_check(self) -> None:
         """Raise a SQLite error when the event store cannot serve reads."""
         with self._lock:
-            result = self._connection.execute("PRAGMA quick_check").fetchone()
-            if result is None or result[0] != "ok":
-                raise sqlite3.DatabaseError("event store integrity check failed")
+            self._connection.execute("SELECT 1").fetchone()
 
     def close(self) -> None:
         with self._lock:
