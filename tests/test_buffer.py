@@ -303,3 +303,26 @@ def test_outbox_serialized_payload_size_matches_stored_byte_count(tmp_path):
     ).fetchone()
     assert row["payload_bytes"] == expected
     buffer.close()
+
+
+def test_outbox_database_is_private_and_symlink_paths_are_rejected(tmp_path):
+    import os
+    import stat
+
+    database = tmp_path / "private-outbox.sqlite3"
+    database.write_bytes(b"")
+    os.chmod(database, 0o644)
+    buffer = SQLiteTelemetryBuffer(database)
+    try:
+        assert stat.S_IMODE(database.stat().st_mode) == 0o600
+    finally:
+        buffer.close()
+
+    target = tmp_path / "target.sqlite3"
+    target.write_bytes(b"")
+    link = tmp_path / "linked-outbox.sqlite3"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="symbolic link"):
+        SQLiteTelemetryBuffer(link)
+
+
