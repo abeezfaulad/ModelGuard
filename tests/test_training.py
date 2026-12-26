@@ -315,6 +315,19 @@ def test_training_dataset_and_job_api_requires_approved_request_and_never_promot
             workspace_id="default", model_id="fraud", contract_id="eval-v1",
             contract=CONTRACT, created_at="2026-12-26T00:00:00Z", created_by="operator",
         )
+        snapshot_response = client.post(
+            "/api/v1/training/datasets", headers=headers,
+            json={
+                "snapshot_id": "snapshot-api", "model_id": "fraud", "model_version": "1",
+                "source_id": "warehouse/fraud/2026-12-20",
+                "content_sha256": "sha256:" + "c" * 64, "sample_count": 1000,
+                "window_start": "2026-12-01T00:00:00Z",
+                "window_end": "2026-12-20T00:00:00Z",
+                "label_cutoff": "2026-12-25T00:00:00Z",
+                "evaluation_contract_id": "eval-v1",
+            },
+        )
+        assert snapshot_response.status_code == 201
         plan = app.state.training_orchestrator.prepare_training_plan(
             workspace_id="default", model_id="fraud", snapshot_id="snapshot-api",
             adapter_id="cpu-tabular", candidate_version="2", config={"max_depth": 4},
@@ -330,19 +343,6 @@ def test_training_dataset_and_job_api_requires_approved_request_and_never_promot
             "request-1", workspace_id="default", approved_by="independent-approver",
             reason="approved after evidence review", policy=policy,
         )
-        snapshot_response = client.post(
-            "/api/v1/training/datasets", headers=headers,
-            json={
-                "snapshot_id": "snapshot-api", "model_id": "fraud", "model_version": "1",
-                "source_id": "warehouse/fraud/2026-12-20",
-                "content_sha256": "sha256:" + "c" * 64, "sample_count": 1000,
-                "window_start": "2026-12-01T00:00:00Z",
-                "window_end": "2026-12-20T00:00:00Z",
-                "label_cutoff": "2026-12-25T00:00:00Z",
-                "evaluation_contract_id": "eval-v1",
-            },
-        )
-        assert snapshot_response.status_code == 201
         submitted = client.post(
             "/api/v1/lifecycle/retraining/request-1/jobs", headers=headers,
             json={
