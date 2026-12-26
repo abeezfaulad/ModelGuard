@@ -1,3 +1,5 @@
+import sqlite3
+
 from modelguard.api import create_app
 
 
@@ -857,4 +859,14 @@ def test_retraining_authorization_binds_exact_dataset_and_adapter_plan(tmp_path)
         "train-plan-1", workspace_id="default",
     )
     assert stored["training_plan"]["config"] == {"max_depth": 3}
+    try:
+        client.app.state.lifecycle_ledger.db.execute(
+            "UPDATE retraining_requests SET training_plan_json='{}' "
+            "WHERE request_id='train-plan-1'"
+        )
+        raise AssertionError("approved training plan must be immutable")
+    except sqlite3.IntegrityError as exc:
+        assert "immutable" in str(exc)
+    finally:
+        client.app.state.lifecycle_ledger.db.rollback()
     assert client.app.state.lifecycle_ledger.verify_audit_chain() is True
