@@ -1630,3 +1630,39 @@ def test_feature_schema_is_immutable_and_model_version_scoped(tmp_path):
     assert client.post(path, json=body, headers=headers).json()["inserted"] is False
     changed = {**body, "schema": {"type": "object", "properties": {"x": {"type": "string"}}}}
     assert client.post(path, json=changed, headers=headers).status_code == 409
+
+
+def test_feature_schema_get_and_features_schema_pair_are_enforced(tmp_path):
+    client = _test_client(tmp_path / "schema-read.db")
+    headers = {"Authorization": f"Bearer {TEST_API_KEY}"}
+    _register_model(client, headers)
+    schema = {
+        "type": "object",
+        "required": ["amount"],
+        "additionalProperties": False,
+        "properties": {"amount": {"type": "number", "minimum": 0}},
+    }
+    path = "/api/v1/models/fraud/versions/1/feature-schemas"
+    created = client.post(
+        path, json={"schema_version": "v2", "schema": schema}, headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    fetched = client.get(path + "/v2", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["schema"] == schema
+    assert len(fetched.json()["schema_hash"]) == 64
+
+    event = {
+        "event_id": "schema-pair-event", "model_id": "fraud", "model_version": "1",
+        "prediction_id": "schema-pair-pred", "occurred_at": "2026-12-26T10:00:00Z",
+        "prediction": 1, "features": {"amount": 10},
+    }
+    missing_version = client.post("/api/v1/predictions", json=event, headers=headers)
+    assert missing_version.status_code == 422
+    missing_features = client.post(
+        "/api/v1/predictions",
+        json={**event, "event_id": "schema-pair-event-2",
+              "prediction_id": "schema-pair-pred-2", "schema_version": "v2"},
+        headers=headers,
+    )
+    assert missing_features.status_code == 422
