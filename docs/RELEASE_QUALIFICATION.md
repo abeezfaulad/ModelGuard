@@ -45,3 +45,8 @@ The following capabilities have implementation and exact-head CI evidence in the
 ## Release decision rule
 
 A release candidate is acceptable only when all release-blocking gates above have recorded evidence, the exact tested commit is identified, and every unimplemented boundary is visible in the UI and documentation. If a gate cannot be completed, ship no production-release claim; publish a scoped preview with the limitation stated plainly.
+
+
+## Training orchestration status
+
+A durable, policy-gated training job queue, immutable dataset snapshot registry, isolated-adapter contract and optional MLflow tracker are implemented in a stacked draft PR. The default Compose profile still has no model-specific trainer or worker service; an operator must install and qualify an isolated adapter/worker before training can execute in a deployment.
