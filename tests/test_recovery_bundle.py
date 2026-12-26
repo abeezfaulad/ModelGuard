@@ -55,6 +55,23 @@ def test_coordinated_backup_requires_explicit_writer_quiescence(tmp_path):
         store.close()
 
 
+def test_backup_destination_must_be_outside_deployment_root(tmp_path):
+    store, ledger, controller, deployment_root, _ = _fixture(tmp_path)
+    target = deployment_root / "nested-backup"
+    try:
+        with pytest.raises(ValueError, match="outside deployment_root"):
+            create_backup_bundle(
+                store, ledger, deployment_root, target,
+                writes_quiesced=True, instance_id="nested-target",
+            )
+        assert not target.exists()
+        assert not list(deployment_root.glob(".nested-backup.*"))
+    finally:
+        controller.close()
+        ledger.close()
+        store.close()
+
+
 def test_coordinated_backup_restore_preserves_all_components_and_relocates_artifacts(tmp_path):
     store, ledger, controller, deployment_root, expected_digest = _fixture(tmp_path)
     try:
