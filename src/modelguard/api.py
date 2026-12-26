@@ -513,6 +513,14 @@ def create_app(
             "MODELGUARD_TRAINING_WORK_ROOT",
             os.path.join(os.path.dirname(os.path.abspath(database)), "training-work"),
         )
+        if training_resource_limits is None:
+            training_resource_limits = TrainingResourceLimits(
+                cpu_cores=int(os.environ.get("MODELGUARD_TRAINING_CPU_CORES", "1")),
+                memory_mb=int(os.environ.get("MODELGUARD_TRAINING_MEMORY_MB", "2048")),
+                timeout_seconds=int(os.environ.get("MODELGUARD_TRAINING_TIMEOUT_SECONDS", "1800")),
+                max_attempts=int(os.environ.get("MODELGUARD_TRAINING_MAX_ATTEMPTS", "2")),
+                network_access=False,
+            )
         training_orchestrator = TrainingOrchestrator(
             event_store=store, lifecycle_ledger=lifecycle_ledger,
             deployment_controller_for=deployment_controller_for,
