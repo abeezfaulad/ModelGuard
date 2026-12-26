@@ -100,7 +100,7 @@ def test_candidate_validation_rejects_boolean_sample_sizes_and_metrics():
         )
     result = validate_candidate(
         {"f1": True}, {"f1": 0.95}, {"f1": MetricConstraint()},
-        candidate_sample_size=100, minimum_sample_size=10,
+        candidate_sample_size=100, minimum_sample_size=10, baseline_sample_size=100,
     )
     assert result.status == "inconclusive"
     assert "invalid_metric_value:f1" in result.reasons
