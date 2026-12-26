@@ -370,6 +370,7 @@ class TrainingJobStore:
         payload = snapshot.to_dict()
         serialized = _json(payload)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute(
                 "SELECT snapshot_json FROM training_dataset_snapshots "
                 "WHERE workspace_id=? AND snapshot_id=?",
@@ -379,17 +380,20 @@ class TrainingJobStore:
                 if existing["snapshot_json"] == serialized:
                     return False
                 raise TrainingConflictError("dataset snapshot is immutable and its ID already exists with different content")
-            self.db.execute(
-                "INSERT INTO training_dataset_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    snapshot.snapshot_id, snapshot.workspace_id, snapshot.model_id,
-                    snapshot.model_version, snapshot.source_id, snapshot.content_sha256,
-                    snapshot.sample_count, snapshot.window_start, snapshot.window_end,
-                    snapshot.label_cutoff, snapshot.evaluation_contract_id,
-                    snapshot.feature_schema_version, snapshot.created_by,
-                    snapshot.created_at, serialized,
-                ),
-            )
+            try:
+                self.db.execute(
+                    "INSERT INTO training_dataset_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        snapshot.snapshot_id, snapshot.workspace_id, snapshot.model_id,
+                        snapshot.model_version, snapshot.source_id, snapshot.content_sha256,
+                        snapshot.sample_count, snapshot.window_start, snapshot.window_end,
+                        snapshot.label_cutoff, snapshot.evaluation_contract_id,
+                        snapshot.feature_schema_version, snapshot.created_by,
+                        snapshot.created_at, serialized,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise TrainingConflictError("dataset snapshot conflicts with an existing model/version record") from exc
         return True
 
     def get_snapshot(self, snapshot_id: str, *, workspace_id: str) -> DatasetSnapshot | None:
@@ -433,6 +437,7 @@ class TrainingJobStore:
         limits_json = _json(asdict(resource_limits))
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             replay = self.db.execute(
                 "SELECT job_id,model_id,retraining_request_id,snapshot_id,adapter_id,"
                 "adapter_version,candidate_version,config_json,resource_limits_json "
@@ -451,18 +456,21 @@ class TrainingJobStore:
                 )) == values:
                     return replay["job_id"]
                 raise TrainingConflictError("training idempotency key was reused with different content")
-            self.db.execute(
-                "INSERT INTO training_jobs("
-                "job_id,workspace_id,model_id,retraining_request_id,snapshot_id,adapter_id,"
-                "adapter_version,candidate_version,idempotency_key,config_json,"
-                "resource_limits_json,status,attempt,max_attempts,created_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?)",
-                (
-                    job_id, workspace_id, model_id, retraining_request_id, snapshot_id,
-                    adapter_id, adapter_version, candidate_version, idempotency_key,
-                    config_json, limits_json, resource_limits.max_attempts, now,
-                ),
-            )
+            try:
+                self.db.execute(
+                    "INSERT INTO training_jobs("
+                    "job_id,workspace_id,model_id,retraining_request_id,snapshot_id,adapter_id,"
+                    "adapter_version,candidate_version,idempotency_key,config_json,"
+                    "resource_limits_json,status,attempt,max_attempts,created_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?)",
+                    (
+                        job_id, workspace_id, model_id, retraining_request_id, snapshot_id,
+                        adapter_id, adapter_version, candidate_version, idempotency_key,
+                        config_json, limits_json, resource_limits.max_attempts, now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise TrainingConflictError("training job ID or candidate version is already reserved") from exc
             self._append_event(
                 job_id=job_id, workspace_id=workspace_id,
                 event={"action": "training_job.queued", "snapshot_id": snapshot_id,
@@ -564,6 +572,7 @@ class TrainingJobStore:
         _valid_id(actor, "actor")
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT status FROM training_jobs WHERE job_id=? AND workspace_id=?",
                 (job_id, workspace_id),
@@ -572,10 +581,13 @@ class TrainingJobStore:
                 raise LookupError("training job not found")
             if row["status"] != "queued":
                 raise TrainingConflictError("only queued jobs can be cancelled")
-            self.db.execute(
-                "UPDATE training_jobs SET status='cancelled',finished_at=? WHERE job_id=?",
-                (now, job_id),
+            changed = self.db.execute(
+                "UPDATE training_jobs SET status='cancelled',finished_at=? "
+                "WHERE job_id=? AND workspace_id=? AND status='queued'",
+                (now, job_id, workspace_id),
             )
+            if changed.rowcount != 1:
+                raise TrainingConflictError("training job was claimed before cancellation")
             self._append_event(
                 job_id=job_id, workspace_id=workspace_id,
                 event={"action": "training_job.cancelled", "actor": actor},
