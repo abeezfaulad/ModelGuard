@@ -773,7 +773,7 @@ class TrainingOrchestrator:
         return self.store.create_job(
             job_id=job_id, workspace_id=workspace_id, model_id=request["model_id"],
             retraining_request_id=retraining_request_id, snapshot_id=snapshot_id,
-            adapter_id=adapter_id, adapter_version=adapter.version,
+            adapter_id=adapter_id, adapter_version=plan["adapter_version"],
             candidate_version=candidate_version, idempotency_key=idempotency_key,
             config=config, resource_limits=self.resource_limits,
         )
