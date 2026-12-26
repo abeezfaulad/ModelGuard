@@ -219,3 +219,22 @@ def test_candidate_validation_record_binds_policy_and_sample_context(tmp_path):
     assert json.loads(row["decision_context_json"]) == context
     assert ledger.verify_audit_chain()
     ledger.close()
+
+
+def test_canary_record_binds_policy_and_marks_caller_supplied_metrics(tmp_path):
+    ledger = LifecycleLedger(tmp_path / "canary-context.db")
+    policy = CanaryPolicy(100, 0.02, 200, 0.05)
+    ledger.record_canary(
+        deployment_id="canary-1", workspace_id="w1", model_id="m1",
+        checked_by="operator", policy=policy, requests=100, errors=0,
+        p95_latency_ms=50, regression=0,
+    )
+    row = ledger.db.execute(
+        "SELECT metrics_json FROM canary_checks WHERE deployment_id='canary-1'",
+    ).fetchone()
+    stored = json.loads(row["metrics_json"])
+    assert stored["evidence_source"] == "caller_supplied_metrics"
+    assert stored["policy"]["maximum_p95_latency_ms"] == 200
+    assert stored["observed"]["requests"] == 100
+    assert ledger.verify_audit_chain()
+    ledger.close()
