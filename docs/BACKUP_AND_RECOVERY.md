@@ -17,7 +17,7 @@ not crash-injection or operational recovery drills.
 
 ## Coordinated bundle primitive
 
-Use `modelguard.recovery.create_backup_bundle` only after stopping API and notification-worker writers. It refuses to run unless `writes_quiesced=True` is explicitly supplied. The function creates a new bundle directory containing `event-store.sqlite3`, `lifecycle-ledger.sqlite3`, the complete `deployments/` tree and a SHA-256 manifest. It validates SQLite integrity and every artifact referenced by a deployment database. Legacy absolute artifact paths are rewritten to root-relative paths in the backup copy; the live legacy database is not modified.
+Use `modelguard.recovery.create_backup_bundle` only after stopping API and notification-worker writers. It refuses to run unless `writes_quiesced=True` is explicitly supplied. The destination must be outside the deployment root being copied; nested destinations are rejected to prevent recursive self-copy. The function creates a new bundle directory containing `event-store.sqlite3`, `lifecycle-ledger.sqlite3`, the complete `deployments/` tree and a SHA-256 manifest. It validates SQLite integrity and every artifact referenced by a deployment database. Legacy absolute artifact paths are rewritten to root-relative paths in the backup copy; the live legacy database is not modified.
 
 `verify_backup_bundle(bundle)` checks the exact file set, sizes, checksums, SQLite integrity and deployment artifact digests. `restore_backup_bundle(bundle, new_root)` verifies first and restores into a new, non-existing directory; it never overwrites an existing install. Configure the restored service with:
 
