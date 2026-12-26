@@ -155,13 +155,13 @@ docs/
 ## Development and verification
 
 ```bash
-python -m pip install -e ".[dev,api]"
+python -m pip install -e ".[dev,api,identity]"
 python -m pytest
 python -m compileall -q src tests
-python -m ruff check src tests
+python -m ruff check --select E4,E9,F src tests
 ```
 
-GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
+GitHub Actions runs this suite on Python 3.12, 3.13 and 3.14, with a strict resolved-dependency audit.
 
 ## Known limitations and next milestones
 
