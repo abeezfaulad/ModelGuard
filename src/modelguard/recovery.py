@@ -234,6 +234,8 @@ def restore_backup_bundle(bundle: str | Path, destination: str | Path) -> Path:
     source = Path(bundle).expanduser().resolve(strict=True)
     verify_backup_bundle(source)
     target = Path(destination).expanduser().resolve()
+    if target == source or source in target.parents:
+        raise ValueError("restore destination must be outside backup bundle")
     if target.exists():
         raise FileExistsError(target)
     target.parent.mkdir(parents=True, exist_ok=True)
