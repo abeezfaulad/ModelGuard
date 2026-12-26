@@ -20,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 
+from modelguard.lifecycle import RetrainingPolicy
+
 
 class TrainingError(RuntimeError):
     """A training orchestration or job-state transition failed."""
@@ -546,12 +548,14 @@ class TrainingOrchestrator:
         deployment_controller_for: Any,
         adapters: Mapping[str, TrainingAdapter],
         workspace_root: str | Path,
+        retraining_policy: RetrainingPolicy,
         resource_limits: TrainingResourceLimits | None = None,
     ) -> None:
         self.event_store = event_store
         self.lifecycle_ledger = lifecycle_ledger
         self.deployment_controller_for = deployment_controller_for
         self.adapters = dict(adapters)
+        self.retraining_policy = retraining_policy
         self.resource_limits = resource_limits or TrainingResourceLimits()
         database_path = getattr(event_store, "_database_path", None)
         if not database_path or str(database_path) == ":memory:":
@@ -581,6 +585,16 @@ class TrainingOrchestrator:
                 raise LookupError("dataset snapshot feature schema is not registered")
         return self.store.register_snapshot(snapshot)
 
+    def _require_active_approved_policy(self, request: Mapping[str, Any]) -> None:
+        policy = self.retraining_policy
+        if (
+            not policy.enabled
+            or request.get("policy_id") != policy.policy_id
+            or request.get("policy_version") != policy.version
+            or request.get("policy_snapshot") != policy.snapshot()
+        ):
+            raise TrainingError("approved retraining request does not match the active deployment policy")
+
     def submit_job(
         self, *, job_id: str, workspace_id: str, retraining_request_id: str,
         snapshot_id: str, adapter_id: str, candidate_version: str,
@@ -591,6 +605,7 @@ class TrainingOrchestrator:
         )
         if request is None or request["status"] != "approved":
             raise TrainingError("training requires an approved retraining request")
+        self._require_active_approved_policy(request)
         snapshot = self.store.get_snapshot(snapshot_id, workspace_id=workspace_id)
         if snapshot is None or snapshot.model_id != request["model_id"]:
             raise TrainingError("dataset snapshot does not match the approved model/workspace")
@@ -631,6 +646,7 @@ class TrainingOrchestrator:
             )
             if request is None or request["status"] != "approved":
                 raise TrainingError("retraining approval is no longer active")
+            self._require_active_approved_policy(request)
             adapter = self.adapters.get(job["adapter_id"])
             if (
                 adapter is None or adapter.version != job["adapter_version"]
