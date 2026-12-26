@@ -12,6 +12,23 @@ class MetricConstraint:
     higher_is_better: bool = True
     max_regression: float = 0.0
 
+    def __post_init__(self) -> None:
+        if type(self.higher_is_better) is not bool:
+            raise ValueError("higher_is_better must be a boolean")
+        for name, value in (
+            ("minimum", self.minimum),
+            ("maximum", self.maximum),
+            ("max_regression", self.max_regression),
+        ):
+            if value is None and name != "max_regression":
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+                raise ValueError(f"{name} must be a finite number")
+        if self.max_regression < 0:
+            raise ValueError("max_regression must be non-negative")
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("minimum exceeds maximum")
+
 
 @dataclass(frozen=True)
 class ValidationResult:
