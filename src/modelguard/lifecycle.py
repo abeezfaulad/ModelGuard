@@ -453,5 +453,12 @@ class LifecycleLedger:
             raise
 
     @_serialized
+    def health_check(self) -> None:
+        """Raise a SQLite error when the lifecycle ledger cannot serve reads."""
+        result = self.db.execute("PRAGMA quick_check").fetchone()
+        if result is None or result[0] != "ok":
+            raise sqlite3.DatabaseError("lifecycle ledger integrity check failed")
+
+    @_serialized
     def close(self) -> None:
         self.db.close()
