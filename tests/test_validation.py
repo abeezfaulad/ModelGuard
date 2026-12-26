@@ -1,3 +1,5 @@
+import pytest
+
 from modelguard.validation import MetricConstraint, validate_candidate
 
 def test_candidate_approved_within_thresholds():
