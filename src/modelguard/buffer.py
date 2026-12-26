@@ -62,6 +62,8 @@ class SQLiteTelemetryBuffer:
         self.scope_id = scope_id
         self.database = Path(database).expanduser()
         self.database.parent.mkdir(parents=True, exist_ok=True)
+        if self.database.is_symlink():
+            raise ValueError("buffer database must not be a symbolic link")
         if not self.database.exists():
             descriptor = os.open(
                 self.database,
@@ -69,6 +71,7 @@ class SQLiteTelemetryBuffer:
                 0o600,
             )
             os.close(descriptor)
+        os.chmod(self.database, 0o600)
 
         self.max_events = max_events
         self.max_bytes = max_bytes
