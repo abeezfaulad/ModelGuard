@@ -13,7 +13,8 @@ import threading
 from math import ceil, isfinite
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
+from uuid import uuid4
 
 try:
     from fastapi import FastAPI, Header, HTTPException, Request
@@ -39,6 +40,10 @@ from modelguard.schemas import FeatureSchemaValidationError, validate_feature_sc
 from modelguard.monitoring.block_bootstrap import compare_paired_block_bootstrap
 from modelguard.monitoring.evidence import (
     compare_aggregate_profiles, confidence_reliability, correlate_evidence,
+)
+from modelguard.training import (
+    DatasetSnapshot, TrainingError, TrainingOrchestrator, TrainingResourceLimits,
+    TrainingAdapter,
 )
 
 
@@ -168,6 +173,28 @@ class EvaluationRunIn(BaseModel):
     labels_as_of: str = Field(min_length=1, max_length=64)
     minimum_sample_size: int = Field(default=30, ge=1, le=100000)
     execution_attestation: ExecutionAttestationIn | None = None
+
+
+class TrainingDatasetSnapshotIn(BaseModel):
+    snapshot_id: str = Field(min_length=1, max_length=128)
+    model_id: str = Field(min_length=1, max_length=128)
+    model_version: str = Field(min_length=1, max_length=128)
+    source_id: str = Field(min_length=1, max_length=128)
+    content_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    sample_count: StrictInt = Field(gt=0)
+    window_start: str = Field(min_length=1, max_length=64)
+    window_end: str = Field(min_length=1, max_length=64)
+    label_cutoff: str = Field(min_length=1, max_length=64)
+    evaluation_contract_id: str = Field(min_length=1, max_length=128)
+    feature_schema_version: str | None = Field(default=None, max_length=128)
+
+
+class TrainingJobIn(BaseModel):
+    snapshot_id: str = Field(min_length=1, max_length=128)
+    adapter_id: str = Field(min_length=1, max_length=128)
+    candidate_version: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    config: dict[str, Any] = Field(default_factory=dict)
 
 
 class PredictionIn(BaseModel):
@@ -382,6 +409,9 @@ def create_app(
     retraining_min_labeled_samples: int | None = None,
     retraining_cooldown_seconds: int | None = None,
     max_request_body_bytes: int | None = None,
+    training_adapters: Mapping[str, TrainingAdapter] | None = None,
+    training_resource_limits: TrainingResourceLimits | None = None,
+    training_workspace_root: str | None = None,
 ) -> FastAPI:
     """Create an API with hashed bootstrap credentials and workspace-scoped authorization."""
     expected_key = api_key or os.environ.get("MODELGUARD_API_KEY")
@@ -477,6 +507,18 @@ def create_app(
         min_labeled_samples=retraining_min_labeled_samples,
         cooldown_seconds=retraining_cooldown_seconds,
     )
+    training_orchestrator = None
+    if str(getattr(store, "_database_path", database)) != ":memory:":
+        training_root = training_workspace_root or os.environ.get(
+            "MODELGUARD_TRAINING_WORK_ROOT",
+            os.path.join(os.path.dirname(os.path.abspath(database)), "training-work"),
+        )
+        training_orchestrator = TrainingOrchestrator(
+            event_store=store, lifecycle_ledger=lifecycle_ledger,
+            deployment_controller_for=deployment_controller_for,
+            adapters=training_adapters or {}, workspace_root=training_root,
+            resource_limits=training_resource_limits,
+        )
     store.create_workspace(workspace_id=workspace_id, name=workspace_name, created_at=_now())
     if expected_key is not None:
         store.upsert_bootstrap_credential(
@@ -486,6 +528,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
+        if training_orchestrator is not None:
+            training_orchestrator.close()
         lifecycle_ledger.close()
         notification_service.close()
         with deployment_controllers_lock:
@@ -499,6 +543,7 @@ def create_app(
     app.add_middleware(RequestBodyLimitMiddleware, max_bytes=max_request_body_bytes)
     app.state.event_store = store
     app.state.lifecycle_ledger = lifecycle_ledger
+    app.state.training_orchestrator = training_orchestrator
     app.state.notification_service = notification_service
     app.state.deployment_controller = deployment_controller
     app.state.deployment_controller_for = deployment_controller_for
@@ -2488,6 +2533,103 @@ def create_app(
         except LifecyclePolicyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"approved": True, "request_id": request_id}
+
+    @app.post("/api/v1/training/datasets", status_code=201)
+    def register_training_dataset_snapshot(
+        payload: TrainingDatasetSnapshotIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        if training_orchestrator is None:
+            raise HTTPException(status_code=503, detail="training orchestration requires a file-backed event store")
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="model:write",
+            model_id=payload.model_id,
+        )
+        try:
+            snapshot = DatasetSnapshot(
+                snapshot_id=payload.snapshot_id, workspace_id=principal.workspace_id,
+                model_id=payload.model_id, model_version=payload.model_version,
+                source_id=payload.source_id, content_sha256=payload.content_sha256,
+                sample_count=payload.sample_count, window_start=payload.window_start,
+                window_end=payload.window_end, label_cutoff=payload.label_cutoff,
+                evaluation_contract_id=payload.evaluation_contract_id,
+                feature_schema_version=payload.feature_schema_version,
+                created_by=principal.credential_id, created_at=_now(),
+            )
+            inserted = training_orchestrator.register_snapshot(snapshot)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TrainingError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, TrainingError) else 422, detail=str(exc)) from exc
+        return {"snapshot_id": snapshot.snapshot_id, "inserted": inserted}
+
+    @app.post("/api/v1/lifecycle/retraining/{request_id}/jobs", status_code=202)
+    def submit_training_job(
+        request_id: str, payload: TrainingJobIn,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        if training_orchestrator is None:
+            raise HTTPException(status_code=503, detail="training orchestration requires a file-backed event store")
+        principal = authorize(
+            authorization, workspace_id=workspace, permission="lifecycle:admin",
+        )
+        try:
+            job_id = training_orchestrator.submit_job(
+                job_id=uuid4().hex, workspace_id=principal.workspace_id,
+                retraining_request_id=request_id, snapshot_id=payload.snapshot_id,
+                adapter_id=payload.adapter_id, candidate_version=payload.candidate_version,
+                idempotency_key=payload.idempotency_key, config=payload.config,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TrainingError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, TrainingError) else 422, detail=str(exc)) from exc
+        job = training_orchestrator.store.get_job(job_id, workspace_id=principal.workspace_id)
+        return {"job_id": job_id, "status": job["status"] if job else "queued"}
+
+    @app.get("/api/v1/training/jobs/{job_id}")
+    def get_training_job(
+        job_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        if training_orchestrator is None:
+            raise HTTPException(status_code=503, detail="training orchestration requires a file-backed event store")
+        principal = authorize(authorization, workspace_id=workspace, permission="model:read")
+        job = training_orchestrator.store.get_job(job_id, workspace_id=principal.workspace_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="training job not found")
+        authorize(
+            authorization, workspace_id=principal.workspace_id, permission="model:read",
+            model_id=job["model_id"],
+        )
+        return job
+
+    @app.post("/api/v1/training/jobs/{job_id}/cancel")
+    def cancel_training_job(
+        job_id: str,
+        authorization: str | None = Header(default=None),
+        workspace: str | None = Header(default=None, alias="X-ModelGuard-Workspace"),
+    ) -> dict[str, Any]:
+        if training_orchestrator is None:
+            raise HTTPException(status_code=503, detail="training orchestration requires a file-backed event store")
+        principal = authorize(authorization, workspace_id=workspace, permission="lifecycle:admin")
+        job = training_orchestrator.store.get_job(job_id, workspace_id=principal.workspace_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="training job not found")
+        authorize(
+            authorization, workspace_id=principal.workspace_id, permission="lifecycle:admin",
+            model_id=job["model_id"],
+        )
+        try:
+            training_orchestrator.store.cancel_job(
+                job_id, workspace_id=principal.workspace_id, actor=principal.credential_id,
+            )
+        except TrainingError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"job_id": job_id, "status": "cancelled"}
 
     @app.post("/api/v1/lifecycle/candidates/validate", status_code=201)
     def validate_candidate_model(
