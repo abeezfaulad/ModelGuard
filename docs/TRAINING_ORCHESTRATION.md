@@ -6,21 +6,23 @@ ModelGuard schedules training only after the evidence and approval gates have co
 
 1. Monitoring and investigation establish persisted, contract-bound performance degradation with sufficient delayed labels.
 2. A deployment-owned retraining policy evaluates eligibility. The request stores the complete immutable policy snapshot.
-3. A different principal approves the request. The ledger rechecks the current policy snapshot and cooldown atomically.
-4. An operator registers a dataset snapshot containing an opaque source ID, content digest, sample count, training window, label cutoff, model version, evaluation contract and optional feature-schema version. ModelGuard stores metadata, not the dataset.
-5. An administrator submits a job against that approved request and snapshot. The adapter must already be registered by deployment configuration; API data cannot select a Python module, shell command or image.
-6. A separate worker claims the durable job, rechecks approval and policy, invokes the trusted adapter with deployment-owned resource limits, and verifies the output artifact.
-7. The artifact is registered as a new candidate model version and copied into the workspace deployment artifact store. Training diagnostics and optional MLflow run ID are recorded.
-8. The candidate must still complete independent evaluation, candidate validation, signed canary evidence and explicit deployment approval. The worker never validates, promotes or changes live traffic.
+3. An operator registers an immutable dataset snapshot containing an opaque source ID, content digest, sample count, training window, label cutoff, model version, evaluation contract and optional feature-schema version. ModelGuard stores metadata, not the dataset.
+4. The authorization request binds the exact snapshot, adapter ID/version, candidate version, adapter config digest and deployment-owned resource limits into an immutable training plan. If no plan is supplied, the request cannot be used to create a training job.
+5. A different principal approves the request. The ledger rechecks the current policy snapshot and cooldown atomically and records the training-plan digest in the approval audit event.
+6. An administrator submits a job whose snapshot, adapter, candidate version, config and resource limits must exactly match the approved plan. API data cannot select a Python module, shell command or image.
+7. A separate worker claims the durable job, rechecks approval, policy and plan, invokes the trusted adapter with deployment-owned resource limits, and verifies the output artifact.
+8. The artifact is registered as a new candidate model version and copied into the workspace deployment artifact store. Training diagnostics and optional MLflow run ID are recorded.
+9. The candidate must still complete independent evaluation, candidate validation, signed canary evidence and explicit deployment approval. The worker never validates, promotes or changes live traffic.
 
 ## API
 
 - `POST /api/v1/training/datasets` registers an immutable dataset snapshot.
-- `POST /api/v1/lifecycle/retraining/{request_id}/jobs` queues a job; the retraining request must already be approved under the active deployment policy.
+- `POST /api/v1/lifecycle/retraining/authorize` can bind a `training_plan` containing `snapshot_id`, `adapter_id`, `candidate_version` and `config` before approval.
+- `POST /api/v1/lifecycle/retraining/{request_id}/jobs` queues a job; its snapshot, adapter, candidate version and config must match the already-approved immutable plan and active deployment policy.
 - `GET /api/v1/training/jobs/{job_id}` reads workspace-scoped job status and result metadata.
 - `POST /api/v1/training/jobs/{job_id}/cancel` cancels queued jobs. Running jobs are not force-killed by the API.
 
-Dataset `source_id` must be an opaque, non-URL identifier. The `content_sha256` identifies the immutable source snapshot/manifest. The selected time window and label cutoff make the data selection reproducible; the registered evaluation contract and optional feature schema bind its semantics. The underlying training data stays in the operator's data system.
+Dataset `source_id` must be an opaque, non-URL identifier. The authorization ledger stores the canonical plan and approval-time SHA-256 digest; the plan cannot be changed after request creation. The `content_sha256` identifies the immutable source snapshot/manifest. The selected time window and label cutoff make the data selection reproducible; the registered evaluation contract and optional feature schema bind its semantics. The underlying training data stays in the operator's data system.
 
 ## Trusted adapter contract
 
