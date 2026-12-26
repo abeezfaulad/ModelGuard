@@ -135,7 +135,9 @@ The local deployment controller is single-host infrastructure. Promotion updates
 - `POST /api/v1/investigations` and `GET .../investigations` — legacy caller-supplied signal snapshots, explicitly marked as such
 - `GET /api/v1/models/{model_id}/versions/{version}/audit` and `GET /api/v1/audit/verify` — inspect and verify the append-only hash-linked audit chain
 
-Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint.
+Prediction events are idempotent by event ID and model/prediction ID. Conflicting reuse is rejected. Delayed label corrections are appended as revisions; the latest revision is returned by the lookup endpoint. Feature payload collection is opt-in and schema-versioned. A separate `feature_payloads` retention class erases only raw feature JSON and its schema-version reference while preserving prediction metadata; active legal holds prevent erasure. The broader `prediction_events` retention class removes prediction events and their label history. Retention policies are immutable and deletion batches are audited.
+
+Retraining authorization uses deployment-owned policy configuration, which is snapshotted with each request. Approval requires a different principal from the requester, rechecks the current policy and cooldown inside the approval transaction, and records the policy snapshot in the audit chain. Drift alone never qualifies a request.
 
 ## Repository structure
 
