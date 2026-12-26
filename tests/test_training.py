@@ -366,6 +366,7 @@ def test_training_dataset_and_job_api_requires_approved_request_and_never_promot
 
 def test_create_app_uses_configured_persistent_database_path(tmp_path, monkeypatch):
     database = tmp_path / "persistent" / "modelguard.sqlite3"
+    database.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("MODELGUARD_DATABASE", str(database))
     monkeypatch.delenv("MODELGUARD_TRAINING_ADAPTER_FACTORY", raising=False)
     app = create_app(api_key="integration-test-database-key-with-32-bytes", training_adapters={})
