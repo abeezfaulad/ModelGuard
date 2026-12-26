@@ -664,10 +664,19 @@ class TrainingOrchestrator:
             os.chmod(output_parent, 0o700)
             output_dir = Path(tempfile.mkdtemp(prefix=f"{job_id}.", dir=output_parent))
             os.chmod(output_dir, 0o700)
+            job_limits = TrainingResourceLimits(**json.loads(job["resource_limits_json"]))
+            if (
+                job_limits.cpu_cores > self.resource_limits.cpu_cores
+                or job_limits.memory_mb > self.resource_limits.memory_mb
+                or job_limits.timeout_seconds > self.resource_limits.timeout_seconds
+                or job_limits.max_attempts > self.resource_limits.max_attempts
+                or job_limits.network_access
+            ):
+                raise TrainingError("job resource policy exceeds this worker's configured limits")
             result = adapter.run(
                 job_id=job_id, snapshot=snapshot,
                 config=json.loads(job["config_json"]),
-                output_dir=output_dir, resource_limits=self.resource_limits,
+                output_dir=output_dir, resource_limits=job_limits,
             )
             if not isinstance(result, TrainingResult):
                 raise TrainingError("training adapter returned an invalid result")
