@@ -702,11 +702,14 @@ class TrainingOrchestrator:
     def prepare_training_plan(
         self, *, workspace_id: str, model_id: str, snapshot_id: str,
         adapter_id: str, candidate_version: str, config: Mapping[str, Any],
+        expected_model_version: str | None = None,
         check_candidate_exists: bool = True,
     ) -> dict[str, Any]:
         snapshot = self.store.get_snapshot(snapshot_id, workspace_id=workspace_id)
         if snapshot is None or snapshot.model_id != model_id:
             raise TrainingError("dataset snapshot does not match the requested model/workspace")
+        if expected_model_version is not None and snapshot.model_version != expected_model_version:
+            raise TrainingError("dataset snapshot version does not match the investigated model version")
         adapter = self.adapters.get(adapter_id)
         if (
             adapter is None or getattr(adapter, "adapter_id", None) != adapter_id
@@ -728,6 +731,7 @@ class TrainingOrchestrator:
             raise ValueError("training config exceeds 64 KiB")
         return {
             "snapshot_id": snapshot_id,
+            "model_version": snapshot.model_version,
             "adapter_id": adapter.adapter_id,
             "adapter_version": adapter.version,
             "candidate_version": candidate_version,
@@ -786,10 +790,14 @@ class TrainingOrchestrator:
             if request is None or request["status"] != "approved":
                 raise TrainingError("retraining approval is no longer active")
             self._require_active_approved_policy(request)
+            snapshot = self.store.get_snapshot(job["snapshot_id"], workspace_id=workspace_id)
+            if snapshot is None:
+                raise TrainingError("immutable dataset snapshot is missing")
             job_config = json.loads(job["config_json"])
             job_limits_json = json.loads(job["resource_limits_json"])
             expected_plan = {
                 "snapshot_id": job["snapshot_id"],
+                "model_version": snapshot.model_version,
                 "adapter_id": job["adapter_id"],
                 "adapter_version": job["adapter_version"],
                 "candidate_version": job["candidate_version"],
@@ -807,9 +815,6 @@ class TrainingOrchestrator:
                 or getattr(adapter, "enforces_resource_limits", False) is not True
             ):
                 raise TrainingError("registered isolated training adapter is unavailable")
-            snapshot = self.store.get_snapshot(job["snapshot_id"], workspace_id=workspace_id)
-            if snapshot is None:
-                raise TrainingError("immutable dataset snapshot is missing")
             workspace_key = hashlib.sha256(workspace_id.encode("utf-8")).hexdigest()
             output_parent = self.workspace_root / workspace_key
             output_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
