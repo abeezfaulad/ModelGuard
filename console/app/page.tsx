@@ -35,6 +35,7 @@ export default function Home() {
   const [retrainingPayload, setRetrainingPayload] = useState(JSON.stringify({request_id:"request-001",model_id:"risk",model_version:"1",investigation_id:"investigation-id"},null,2));
   const [approvalRequestId, setApprovalRequestId] = useState("request-001");
   const [approvalReason, setApprovalReason] = useState("");
+  const [approverKey, setApproverKey] = useState("");
   const [evaluationContractPayload, setEvaluationContractPayload] = useState(JSON.stringify({
     contract_id: "production-v1",
     contract: {
@@ -133,13 +134,13 @@ export default function Home() {
     if (key.length >= 32) void refresh();
   }, [key, workspace, refresh]);
 
-  const runJsonOperation = async (title: string, path: string, raw: string) => {
+  const runJsonOperation = async (title: string, path: string, raw: string, requestKey = key) => {
     setOperationBusy(title);
     setOperationResult(null);
     try {
       const body: unknown = JSON.parse(raw);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Request body must be a JSON object.");
-      const response = await api(path, key, workspace, { method: "POST", body: JSON.stringify(body) });
+      const response = await api(path, requestKey, workspace, { method: "POST", body: JSON.stringify(body) });
       setOperationResult({title,data:response});
       setStatus(`${title} completed. Review the API evidence below.`);
     } catch (error) {
@@ -510,7 +511,9 @@ export default function Home() {
           </div>
           <label>Request ID to approve<input value={approvalRequestId} onChange={e=>setApprovalRequestId(e.target.value)} /></label>
           <label>Approval reason<input value={approvalReason} onChange={e=>setApprovalReason(e.target.value)} placeholder="Explain why this retraining request is approved" /></label>
-          <button disabled={!connected || Boolean(operationBusy) || !approvalRequestId.trim() || !approvalReason.trim()} onClick={()=>void runJsonOperation("Approve retraining request",`/api/v1/lifecycle/retraining/${encodeURIComponent(approvalRequestId)}/approve`,JSON.stringify({reason:approvalReason}))}>Approve request</button>
+          <label>Independent approver API key<input type="password" value={approverKey} onChange={e=>setApproverKey(e.target.value)} placeholder="Use a different admin credential" autoComplete="off" /></label>
+          <p className="privacy-note">The approver must be a different principal from the requester. This key is held in page memory only and is not stored.</p>
+          <button disabled={!connected || Boolean(operationBusy) || !approvalRequestId.trim() || !approvalReason.trim() || approverKey.length < 32} onClick={()=>void runJsonOperation("Approve retraining request",`/api/v1/lifecycle/retraining/${encodeURIComponent(approvalRequestId)}/approve`,JSON.stringify({reason:approvalReason}),approverKey)}>Approve request</button>
 
           <div className="subsection-heading"><div className="eyebrow">CANDIDATE EVALUATION</div><h3>Validate candidate against incumbent</h3></div>
           <p className="section-copy">Compare persisted incumbent/candidate evaluation run IDs. Both runs must have matching contract, task, time window, label cutoff and cohort, plus trusted evaluator signatures and sufficient samples. Raw caller-supplied metrics are not eligible.</p>
