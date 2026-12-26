@@ -2208,7 +2208,7 @@ class SQLiteEventStore:
         self, *, workspace_id: str, data_class: str, policy_version: str,
         retention_days: int, enabled: bool, created_at: str, created_by: str,
     ) -> bool:
-        if data_class not in {"prediction_events", "operational_events"}:
+        if data_class not in {"prediction_events", "feature_payloads", "operational_events"}:
             raise ValueError("unsupported retention data class")
         if type(retention_days) is not int or retention_days < 1:
             raise ValueError("retention_days must be a positive integer")
@@ -2335,6 +2335,22 @@ class SQLiteEventStore:
                     )
                     self._connection.execute(
                         f"DELETE FROM prediction_events WHERE event_id IN ({marks})", identifiers,
+                    )
+            elif data_class == "feature_payloads":
+                rows = self._connection.execute(
+                    "SELECT p.event_id FROM prediction_events p JOIN models m ON m.model_id=p.model_id "
+                    "WHERE m.workspace_id=? AND p.occurred_at < ? AND p.features_json IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM retention_holds h WHERE h.workspace_id=? "
+                    "AND h.event_id=p.event_id AND h.released_at IS NULL) ORDER BY p.event_id",
+                    (workspace_id, cutoff, workspace_id),
+                ).fetchall()
+                identifiers = [row["event_id"] for row in rows]
+                if identifiers:
+                    marks = ",".join("?" for _ in identifiers)
+                    self._connection.execute(
+                        f"UPDATE prediction_events SET features_json=NULL, schema_version=NULL "
+                        f"WHERE event_id IN ({marks})",
+                        identifiers,
                     )
             else:
                 rows = self._connection.execute(
