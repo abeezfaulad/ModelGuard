@@ -136,6 +136,7 @@ class TrainingResourceLimits:
     memory_mb: int = 2048
     timeout_seconds: int = 1800
     max_attempts: int = 2
+    max_artifact_bytes: int = 1_073_741_824
     network_access: bool = False
 
     def __post_init__(self) -> None:
@@ -147,6 +148,11 @@ class TrainingResourceLimits:
             raise ValueError("timeout_seconds must be an integer from 30 to 3500 to fit the worker lease")
         if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 5:
             raise ValueError("max_attempts must be an integer from 1 to 5")
+        if (
+            type(self.max_artifact_bytes) is not int
+            or not 1024 <= self.max_artifact_bytes <= 10 * 1024 * 1024 * 1024
+        ):
+            raise ValueError("max_artifact_bytes must be between 1 KiB and 10 GiB")
         if self.network_access is not False:
             raise ValueError("training workers must not have network access")
 
@@ -670,6 +676,7 @@ class TrainingOrchestrator:
                 or job_limits.memory_mb > self.resource_limits.memory_mb
                 or job_limits.timeout_seconds > self.resource_limits.timeout_seconds
                 or job_limits.max_attempts > self.resource_limits.max_attempts
+                or job_limits.max_artifact_bytes > self.resource_limits.max_artifact_bytes
                 or job_limits.network_access
             ):
                 raise TrainingError("job resource policy exceeds this worker's configured limits")
@@ -687,6 +694,8 @@ class TrainingOrchestrator:
                 raise TrainingError("training artifact must be written inside its isolated output directory") from exc
             if not artifact.is_file():
                 raise TrainingError("training adapter did not produce a regular artifact file")
+            if artifact.stat().st_size > job_limits.max_artifact_bytes:
+                raise TrainingError("training artifact exceeds the configured size limit")
             metrics: dict[str, float | int] = {}
             for name, value in result.metrics.items():
                 if (
