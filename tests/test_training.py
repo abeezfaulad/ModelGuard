@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 
 import pytest
 
@@ -231,6 +232,10 @@ def test_training_worker_lease_fences_stale_worker(tmp_path):
             "job-lease", workspace_id="default", worker_id="worker-b",
             error_code="adapter_failed", retryable=False,
         ) == "failed"
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            orchestrator.store.db.execute(
+                "UPDATE training_job_events SET event_json='{}' WHERE job_id='job-lease'"
+            )
     finally:
         orchestrator.close()
         controller.close()
