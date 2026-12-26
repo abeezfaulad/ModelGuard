@@ -932,3 +932,32 @@ def test_backpressure_rejects_unsupported_overflow_policy(tmp_path, policy):
             buffer_path=tmp_path / "invalid-policy.db",
             backpressure_policy=policy,
         )
+
+
+def test_sdk_registers_feature_schema_and_preserves_lifecycle_prediction_bindings(monkeypatch):
+    client = ModelGuardClient("https://modelguard.example", "risk", "v2")
+    calls = []
+    monkeypatch.setattr(client, "_post", lambda path, payload: calls.append((path, payload)) or {})
+    schema = {
+        "type": "object",
+        "required": ["amount"],
+        "properties": {"amount": {"type": "number", "minimum": 0}},
+    }
+    client.register_feature_schema(schema_version="features-v1", schema=schema)
+    prediction_id = client.log_prediction(
+        1,
+        prediction_id="prediction-1",
+        event_id="event-1",
+        features={"amount": 12.5},
+        schema_version="features-v1",
+        evaluation_contract_id="contract-v1",
+        cohort_member_fingerprint="sha256:" + "a" * 64,
+    )
+    assert prediction_id == "prediction-1"
+    assert calls[0][0] == "/api/v1/models/risk/versions/v2/feature-schemas"
+    assert calls[0][1] == {"schema_version": "features-v1", "schema": schema}
+    assert calls[1][0] == "/api/v1/predictions"
+    assert calls[1][1]["features"] == {"amount": 12.5}
+    assert calls[1][1]["schema_version"] == "features-v1"
+    assert calls[1][1]["evaluation_contract_id"] == "contract-v1"
+    assert calls[1][1]["cohort_member_fingerprint"] == "sha256:" + "a" * 64
