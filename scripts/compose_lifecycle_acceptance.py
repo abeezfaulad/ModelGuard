@@ -182,10 +182,14 @@ def run(base: str, keys_file: Path) -> None:
         },
     )
     assert retraining["status"] == "eligible_for_approval", retraining
+    _, approver_credential = request(
+        base, api_key, "POST", "/api/v1/security/api-keys", {"role": "admin"},
+    )
+    approver_key = approver_credential["api_key"]
     request(
-        base, api_key, "POST",
+        base, approver_key, "POST",
         "/api/v1/lifecycle/retraining/compose-retraining-request/approve",
-        {"reason": "clean Compose acceptance: approve persisted degraded evidence"},
+        {"reason": "clean Compose acceptance: independent approver reviewed persisted degraded evidence"},
     )
 
     artifact_digests = {}
