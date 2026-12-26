@@ -1,13 +1,16 @@
+import sqlite3
+
 from modelguard.api import create_app
 
 
 API_KEY = "integration-test-modelguard-key-with-32-bytes"
 
 
-def client_for(path, *, retraining_policy_enabled=True):
+def client_for(path, *, retraining_policy_enabled=True, training_adapters=None):
     from fastapi.testclient import TestClient
     return TestClient(create_app(
         str(path), api_key=API_KEY,
+        training_adapters=training_adapters,
         retraining_policy_id="integration-managed",
         retraining_policy_version="test-1",
         retraining_policy_enabled=retraining_policy_enabled,
@@ -773,3 +776,97 @@ def test_candidate_and_canary_api_reject_boolean_or_fractional_counts(tmp_path):
         },
     )
     assert invalid_canary.status_code == 422
+
+
+def test_retraining_authorization_binds_exact_dataset_and_adapter_plan(tmp_path):
+    class Adapter:
+        adapter_id = "cpu-tabular"
+        version = "1.0"
+        isolation_mode = "container"
+        network_access = False
+        enforces_resource_limits = True
+
+        def run(self, **kwargs):
+            raise AssertionError("API authorization test must not execute a trainer")
+
+    client = client_for(
+        tmp_path / "training-plan-api.db",
+        training_adapters={"cpu-tabular": Adapter()},
+    )
+    headers = setup_model(client)
+    snapshot = client.post("/api/v1/training/datasets", headers=headers, json={
+        "snapshot_id": "risk-dataset-1", "model_id": "risk", "model_version": "1",
+        "source_id": "warehouse/risk/2026-12-14",
+        "content_sha256": "sha256:" + "d" * 64, "sample_count": 250,
+        "window_start": "2026-12-01T00:00:00Z",
+        "window_end": "2026-12-14T00:00:00Z",
+        "label_cutoff": "2026-12-20T00:00:00Z",
+        "evaluation_contract_id": "eval-v1",
+    })
+    assert snapshot.status_code == 201
+    client.app.state.event_store.record_investigation(
+        investigation_id="inv-plan", model_id="risk", model_version="1",
+        created_at="2026-12-14T12:00:00Z",
+        window_start="2026-12-13T00:00:00Z",
+        window_end="2026-12-14T00:00:00Z", status="degraded",
+        rationale="persisted contract-bound performance degradation",
+        evidence={
+            "provenance": "server_recomputed_from_persisted_event_store_snapshot",
+            "evaluation_contract": {"status": "bound", "contract_id": "eval-v1"},
+            "performance": {"decision_state": "degraded", "labeled_count": 200, "contract_bound": True},
+        },
+    )
+    authorization = client.post("/api/v1/lifecycle/retraining/authorize", headers=headers, json={
+        "request_id": "train-plan-1", "model_id": "risk", "model_version": "1",
+        "investigation_id": "inv-plan",
+        "training_plan": {
+            "snapshot_id": "risk-dataset-1", "adapter_id": "cpu-tabular",
+            "candidate_version": "2", "config": {"max_depth": 3},
+        },
+    })
+    assert authorization.status_code == 201
+    assert authorization.json()["training_plan_bound"] is True
+    issued = client.post(
+        "/api/v1/security/api-keys", headers=headers, json={"role": "admin"},
+    )
+    assert issued.status_code == 201
+    approver_headers = {"Authorization": f"Bearer {issued.json()['api_key']}"}
+    approved = client.post(
+        "/api/v1/lifecycle/retraining/train-plan-1/approve",
+        headers=approver_headers, json={"reason": "approve exact training plan"},
+    )
+    assert approved.status_code == 200
+    queued = client.post(
+        "/api/v1/lifecycle/retraining/train-plan-1/jobs", headers=headers,
+        json={
+            "snapshot_id": "risk-dataset-1", "adapter_id": "cpu-tabular",
+            "candidate_version": "2", "idempotency_key": "risk-plan-job-1",
+            "config": {"max_depth": 3},
+        },
+    )
+    assert queued.status_code == 202
+    assert queued.json()["status"] == "queued"
+    changed = client.post(
+        "/api/v1/lifecycle/retraining/train-plan-1/jobs", headers=headers,
+        json={
+            "snapshot_id": "risk-dataset-1", "adapter_id": "cpu-tabular",
+            "candidate_version": "2", "idempotency_key": "risk-plan-job-2",
+            "config": {"max_depth": 4},
+        },
+    )
+    assert changed.status_code == 409
+    stored = client.app.state.lifecycle_ledger.get_retraining_request(
+        "train-plan-1", workspace_id="default",
+    )
+    assert stored["training_plan"]["config"] == {"max_depth": 3}
+    try:
+        client.app.state.lifecycle_ledger.db.execute(
+            "UPDATE retraining_requests SET training_plan_json='{}' "
+            "WHERE request_id='train-plan-1'"
+        )
+        raise AssertionError("approved training plan must be immutable")
+    except sqlite3.IntegrityError as exc:
+        assert "immutable" in str(exc)
+    finally:
+        client.app.state.lifecycle_ledger.db.rollback()
+    assert client.app.state.lifecycle_ledger.verify_audit_chain() is True

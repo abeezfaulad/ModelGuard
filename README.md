@@ -186,7 +186,7 @@ GitHub Actions runs this suite on Python 3.12, 3.13 and 3.14, with a strict reso
 - Policy-gated retraining authorization, persisted candidate validation and local canary/approval/rollback controls are implemented foundations. Actual training-job orchestration, MLflow integration, a complete web console, distributed workers, cloud mode and live-traffic staged rollouts remain roadmap work.
 - The historical local prototype has not been recovered or reconciled with this repository.
 
-See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), [the threat model](docs/THREAT_MODEL.md), and [the lifecycle API guide](docs/LIFECYCLE_API.md).
+See [the development roadmap](docs/ROADMAP.md), [the safety model](docs/SAFETY_MODEL.md), [the target architecture](docs/ARCHITECTURE.md), [the threat model](docs/THREAT_MODEL.md), [the lifecycle API guide](docs/LIFECYCLE_API.md), [controlled training orchestration](docs/TRAINING_ORCHESTRATION.md), and the [release qualification checklist](docs/RELEASE_CHECKLIST.md).
 
 
 ### Service identities and workspace access
