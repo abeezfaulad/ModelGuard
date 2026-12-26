@@ -303,7 +303,7 @@ class TrainingJobStore:
             if existing is not None:
                 if existing["snapshot_json"] == serialized:
                     return False
-                raise TrainingConflictError("dataset snapshot ID already exists with different content")
+                raise TrainingConflictError("dataset snapshot is immutable and its ID already exists with different content")
             self.db.execute(
                 "INSERT INTO training_dataset_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
