@@ -204,6 +204,16 @@ class LifecycleLedger:
             self.db.execute(
                 "ALTER TABLE retraining_requests ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'"
             )
+        if "training_plan_json" not in retraining_columns:
+            self.db.execute(
+                "ALTER TABLE retraining_requests ADD COLUMN training_plan_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        self.db.execute("""
+            CREATE TRIGGER IF NOT EXISTS retraining_training_plan_immutable
+            BEFORE UPDATE OF training_plan_json ON retraining_requests
+            WHEN OLD.training_plan_json != NEW.training_plan_json
+            BEGIN SELECT RAISE(ABORT, 'retraining training plan is immutable'); END
+        """)
         if "decision_context_json" not in columns:
             self.db.execute(
                 "ALTER TABLE candidate_validations "
@@ -231,11 +241,39 @@ class LifecycleLedger:
         return digest
 
     @_serialized
+    @staticmethod
+    def _training_plan_json(training_plan: Mapping[str, object] | None) -> str:
+        if training_plan is None:
+            training_plan = {}
+        if not isinstance(training_plan, Mapping):
+            raise LifecyclePolicyError("training plan must be an object")
+        forbidden = ("password", "token", "api_key", "credential", "private_key", "secret")
+        def inspect(value: object) -> None:
+            if isinstance(value, Mapping):
+                for key, nested in value.items():
+                    if any(part in str(key).casefold() for part in forbidden):
+                        raise LifecyclePolicyError("training plan must not contain credentials or secret material")
+                    inspect(nested)
+            elif isinstance(value, (list, tuple)):
+                for nested in value:
+                    inspect(nested)
+        inspect(training_plan)
+        try:
+            serialized = json.dumps(
+                dict(training_plan), sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
+        except (TypeError, ValueError) as exc:
+            raise LifecyclePolicyError("training plan must be finite JSON data") from exc
+        if len(serialized.encode("utf-8")) > 65536:
+            raise LifecyclePolicyError("training plan exceeds 64 KiB")
+        return serialized
+
     def authorize_retraining(
         self, *, request_id: str, workspace_id: str, model_id: str,
         investigation_id: str, requested_by: str, policy: RetrainingPolicy,
         investigation_status: str, performance_status: str,
         labeled_samples: int, last_retraining_at: str | None = None,
+        training_plan: Mapping[str, object] | None = None,
     ) -> RetrainingDecision:
         reasons: list[str] = []
         if not policy.enabled:
@@ -267,14 +305,16 @@ class LifecycleLedger:
             policy_json = json.dumps(
                 policy.snapshot(), sort_keys=True, separators=(",", ":"), allow_nan=False,
             )
+            training_plan_json = self._training_plan_json(training_plan)
             self.db.execute(
                 "INSERT INTO retraining_requests("
                 "request_id,workspace_id,model_id,investigation_id,policy_id,policy_version,"
-                "status,reasons_json,requested_by,approved_by,created_at,approved_at,policy_json"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "status,reasons_json,requested_by,approved_by,created_at,approved_at,policy_json,"
+                "training_plan_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (request_id, workspace_id, model_id, investigation_id, policy.policy_id,
                  policy.version, status, json.dumps(reasons), requested_by, None,
-                 datetime.now(timezone.utc).isoformat(), None, policy_json),
+                 datetime.now(timezone.utc).isoformat(), None, policy_json, training_plan_json),
             )
             self._append(
                 actor=requested_by, action="retraining.authorization_evaluated",
@@ -283,7 +323,8 @@ class LifecycleLedger:
                          "investigation_id": investigation_id, "policy_id": policy.policy_id,
                          "policy_version": policy.version, "policy": policy.snapshot(),
                          "status": status, "reasons": reasons,
-                         "labeled_samples": labeled_samples},
+                         "labeled_samples": labeled_samples,
+                         "training_plan_sha256": hashlib.sha256(training_plan_json.encode("utf-8")).hexdigest()},
             )
             self.db.execute("COMMIT")
         except Exception:
@@ -304,7 +345,7 @@ class LifecycleLedger:
     def get_retraining_request(self, request_id: str, *, workspace_id: str) -> dict[str, object] | None:
         row = self.db.execute(
             "SELECT request_id, workspace_id, model_id, investigation_id, status, "
-            "policy_id, policy_version, policy_json "
+            "policy_id, policy_version, policy_json, training_plan_json "
             "FROM retraining_requests WHERE request_id=? AND workspace_id=?",
             (request_id, workspace_id),
         ).fetchone()
@@ -312,6 +353,7 @@ class LifecycleLedger:
             return None
         result = dict(row)
         result["policy_snapshot"] = json.loads(result.pop("policy_json"))
+        result["training_plan"] = json.loads(result.pop("training_plan_json"))
         return result
 
     @_serialized
@@ -325,7 +367,7 @@ class LifecycleLedger:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute(
-                "SELECT status, requested_by, model_id, policy_id, policy_version, policy_json "
+                "SELECT status, requested_by, model_id, policy_id, policy_version, policy_json, training_plan_json "
                 "FROM retraining_requests WHERE request_id=? AND workspace_id=?",
                 (request_id, workspace_id),
             ).fetchone()
@@ -373,7 +415,10 @@ class LifecycleLedger:
                          details={"workspace_id": workspace_id, "reason": reason,
                                   "policy_id": policy.policy_id,
                                   "policy_version": policy.version,
-                                  "policy": policy.snapshot()})
+                                  "policy": policy.snapshot(),
+                                  "training_plan_sha256": hashlib.sha256(
+                                      row["training_plan_json"].encode("utf-8")
+                                  ).hexdigest()})
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
