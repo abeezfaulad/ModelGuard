@@ -335,6 +335,12 @@ class TrainingJobStore:
             );
             CREATE INDEX IF NOT EXISTS idx_training_job_events
                 ON training_job_events(workspace_id, job_id, sequence);
+            CREATE TRIGGER IF NOT EXISTS training_job_events_no_update
+                BEFORE UPDATE ON training_job_events
+                BEGIN SELECT RAISE(ABORT, 'training job events are append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS training_job_events_no_delete
+                BEFORE DELETE ON training_job_events
+                BEGIN SELECT RAISE(ABORT, 'training job events are append-only'); END;
         """)
 
     def _append_event(
@@ -473,12 +479,22 @@ class TrainingJobStore:
         lease_until = (now + timedelta(seconds=lease_seconds)).isoformat().replace("+00:00", "Z")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute(
-                "UPDATE training_jobs SET status='failed',finished_at=?,error_code='attempts_exhausted',"
-                "lease_owner=NULL,lease_until=NULL WHERE status='running' AND lease_until < ? "
-                "AND attempt >= max_attempts",
-                (now_text, now_text),
-            )
+            exhausted = self.db.execute(
+                "SELECT job_id,workspace_id FROM training_jobs WHERE status='running' "
+                "AND lease_until < ? AND attempt >= max_attempts",
+                (now_text,),
+            ).fetchall()
+            for expired in exhausted:
+                self.db.execute(
+                    "UPDATE training_jobs SET status='failed',finished_at=?,"
+                    "error_code='attempts_exhausted',lease_owner=NULL,lease_until=NULL "
+                    "WHERE job_id=?",
+                    (now_text, expired["job_id"]),
+                )
+                self._append_event(
+                    job_id=expired["job_id"], workspace_id=expired["workspace_id"],
+                    event={"action": "training_job.failed", "error_code": "attempts_exhausted"},
+                )
             row = self.db.execute(
                 "SELECT * FROM training_jobs WHERE status='queued' OR "
                 "(status='running' AND lease_until < ? AND attempt < max_attempts) "
