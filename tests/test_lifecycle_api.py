@@ -734,3 +734,37 @@ def test_feature_payload_retention_is_independent_and_respects_legal_holds(tmp_p
     ).fetchone()[0]
     assert total == 2
     assert client.get("/api/v1/security/audit/verify", headers=headers).json()["valid"] is True
+
+
+def test_candidate_and_canary_api_reject_boolean_or_fractional_counts(tmp_path):
+    client = client_for(tmp_path / "strict-lifecycle-inputs.db")
+    headers = setup_model(client)
+    invalid_candidate = client.post(
+        "/api/v1/lifecycle/candidates/validate",
+        headers=headers,
+        json={
+            "candidate_id": "bool-sample", "model_id": "risk",
+            "incumbent_metrics": {"accuracy": 0.9},
+            "candidate_metrics": {"accuracy": 0.95},
+            "constraints": {"accuracy": {"minimum": 0.8}},
+            "candidate_sample_size": True, "minimum_sample_size": 10,
+        },
+    )
+    assert invalid_candidate.status_code == 422
+    invalid_canary = client.post(
+        "/api/v1/lifecycle/canary/check",
+        headers=headers,
+        json={
+            "deployment_id": "fractional-requests", "model_id": "risk",
+            "model_version": "1", "window_start": "2026-12-14T00:00:00Z",
+            "window_end": "2026-12-15T00:00:00Z", "minimum_requests": 1,
+            "maximum_error_rate": 0.1, "maximum_p95_latency_ms": 100,
+            "maximum_regression": 0.1, "requests": 1.5, "errors": 0,
+            "p95_latency_ms": 10, "regression": 0,
+            "telemetry_attestation": {
+                "key_id": "not-used", "signature": "not-used",
+                "agent_version": "test", "agent_image_digest": "sha256:" + "a" * 64,
+            },
+        },
+    )
+    assert invalid_canary.status_code == 422
