@@ -133,7 +133,7 @@ class TrainingResourceLimits:
 
     cpu_cores: int = 1
     memory_mb: int = 2048
-    timeout_seconds: int = 3600
+    timeout_seconds: int = 1800
     max_attempts: int = 2
     network_access: bool = False
 
@@ -200,7 +200,7 @@ class TrainingJobStore:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS training_dataset_snapshots (
-                snapshot_id TEXT PRIMARY KEY,
+                snapshot_id TEXT NOT NULL,
                 workspace_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 model_version TEXT NOT NULL,
@@ -215,7 +215,7 @@ class TrainingJobStore:
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 snapshot_json TEXT NOT NULL,
-                UNIQUE(workspace_id, snapshot_id),
+                PRIMARY KEY(workspace_id, snapshot_id),
                 FOREIGN KEY(model_id, model_version)
                     REFERENCES model_versions(model_id, version)
             );
@@ -252,7 +252,7 @@ class TrainingJobStore:
                 error_code TEXT,
                 UNIQUE(workspace_id, idempotency_key),
                 UNIQUE(workspace_id, model_id, candidate_version),
-                FOREIGN KEY(snapshot_id) REFERENCES training_dataset_snapshots(snapshot_id)
+                FOREIGN KEY(workspace_id, snapshot_id) REFERENCES training_dataset_snapshots(workspace_id, snapshot_id)
             );
             CREATE INDEX IF NOT EXISTS idx_training_jobs_claim
                 ON training_jobs(status, lease_until, created_at);
@@ -477,6 +477,7 @@ class TrainingJobStore:
         return status
 
     def cancel_job(self, job_id: str, *, workspace_id: str, actor: str) -> None:
+        _valid_id(actor, "actor")
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         with self.db:
             row = self.db.execute(
@@ -699,10 +700,12 @@ class TrainingOrchestrator:
                 },
             )
             controller = self.deployment_controller_for(workspace_id)
-            controller.register_artifact(
+            published_digest = controller.register_artifact(
                 job["model_id"], job["candidate_version"], artifact,
                 config={"training_job_id": job_id, "dataset_snapshot_id": snapshot.snapshot_id},
             )
+            if published_digest != artifact_digest:
+                raise TrainingError("published candidate artifact digest does not match training output")
             self.store.finish_job(
                 job_id, workspace_id=workspace_id, worker_id=worker_id,
                 artifact_sha256=artifact_digest, result=result_json,
