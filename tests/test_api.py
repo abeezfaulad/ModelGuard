@@ -1662,7 +1662,7 @@ def test_feature_schema_get_and_features_schema_pair_are_enforced(tmp_path):
     missing_features = client.post(
         "/api/v1/predictions",
         json={**event, "event_id": "schema-pair-event-2",
-              "prediction_id": "schema-pair-pred-2", "schema_version": "v2"},
+              "prediction_id": "schema-pair-pred-2", "features": None, "schema_version": "v2"},
         headers=headers,
     )
     assert missing_features.status_code == 422
