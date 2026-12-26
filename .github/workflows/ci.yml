@@ -31,7 +31,7 @@ jobs:
           CHECKOUT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$CHECKOUT_SHA"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -42,7 +42,7 @@ jobs:
           python -m pytest --junitxml=artifacts/pytest-${{ matrix.python-version }}.xml
       - name: Upload test and measured recovery evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: modelguard-test-evidence-python-${{ matrix.python-version }}
           path: artifacts/*.xml
@@ -64,7 +64,7 @@ jobs:
           CHECKOUT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$CHECKOUT_SHA"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install application and audit tool
@@ -88,7 +88,7 @@ jobs:
           CHECKOUT_SHA="${{ github.sha }}"
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" fetch --depth=1 origin "$CHECKOUT_SHA"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Prepare ephemeral trusted keys and Compose environment
