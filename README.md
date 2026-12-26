@@ -157,7 +157,7 @@ python -m compileall -q src tests
 python -m ruff check src tests
 ```
 
-GitHub Actions runs this suite on Python 3.10, 3.11 and 3.12.
+GitHub Actions runs this suite on Python 3.12, 3.13 and 3.14, matching the package's supported Python range.
 
 ## Known limitations and next milestones
 
