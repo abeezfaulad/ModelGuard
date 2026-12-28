@@ -38,7 +38,7 @@ Statistical outputs are measurements, not universal thresholds. The KS implement
 
 ## Quick start: core library
 
-Python 3.10 or newer:
+Python 3.12 or newer:
 
 ```bash
 python -m venv .venv
